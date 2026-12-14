@@ -1,0 +1,349 @@
+use std::collections::{BTreeMap, HashMap};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{NcxError, Result};
+use crate::mcp::protocol::{
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MAX_MCP_FRAME_BYTES,
+};
+use crate::security::sanitized_child_env;
+use crate::vault::{OsKeyringVault, SecretVault};
+
+type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
+
+/// Native JSON-RPC 2.0 `stdio` MCP transport.
+///
+/// Security invariants:
+/// - Launches `command` directly via `Command::new(command).args(args)` (NEVER via `cmd /C` or `sh -c`).
+/// - Starts from `env_clear()` + allowlisted safe OS env + explicit server env overrides.
+/// - Resolves `${keyring:<account>}` env placeholders at spawn time so secrets never touch `mcp.json`.
+/// - Caps incoming JSON-RPC frames at 4 MiB and cleans up child processes on disconnect (`kill_on_drop`).
+pub struct StdioMcpTransport {
+    next_id: AtomicU64,
+    stdin: AsyncMutex<Option<ChildStdin>>,
+    child: AsyncMutex<Option<Child>>,
+    pending: PendingMap,
+    reader_task: tokio::task::JoinHandle<()>,
+    stderr_task: tokio::task::JoinHandle<()>,
+    recent_stderr: Arc<Mutex<String>>,
+}
+
+impl StdioMcpTransport {
+    pub async fn spawn(
+        command: &str,
+        args: &[String],
+        env_overrides: &BTreeMap<String, String>,
+        vault: &Arc<dyn SecretVault>,
+    ) -> Result<Self> {
+        let trimmed_cmd = command.trim();
+        if trimmed_cmd.is_empty() {
+            return Err(NcxError::Mcp(
+                "MCP stdio command must not be empty".to_owned(),
+            ));
+        }
+        if trimmed_cmd.bytes().any(|b| b == 0 || b < 0x20) {
+            return Err(NcxError::Security(
+                "MCP stdio command contains illegal control characters".to_owned(),
+            ));
+        }
+        for arg in args {
+            if arg.bytes().any(|b| b == 0) {
+                return Err(NcxError::Security(
+                    "MCP stdio argument contains illegal NUL byte".to_owned(),
+                ));
+            }
+        }
+
+        // Build clean environment and resolve any `${keyring:<account>}` secrets securely.
+        let mut child_env = sanitized_child_env();
+        for (k, v) in env_overrides {
+            if k.is_empty() || k.contains('=') || k.bytes().any(|b| b == 0) {
+                return Err(NcxError::Security(format!(
+                    "invalid MCP environment variable name '{k}'"
+                )));
+            }
+            let resolved = resolve_vault_placeholder(v, vault).await?;
+            child_env.insert(k.clone(), resolved);
+        }
+
+        let mut cmd = Command::new(trimmed_cmd);
+        cmd.args(args)
+            .env_clear()
+            .envs(child_env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            NcxError::Mcp(format!(
+                "failed to spawn MCP executable '{trimmed_cmd}': {e}"
+            ))
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| NcxError::Mcp("failed to attach MCP stdin pipe".to_owned()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| NcxError::Mcp("failed to attach MCP stdout pipe".to_owned()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| NcxError::Mcp("failed to attach MCP stderr pipe".to_owned()))?;
+
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_reader = Arc::clone(&pending);
+
+        let reader_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout);
+            let mut buf: Vec<u8> = Vec::with_capacity(4096);
+            loop {
+                buf.clear();
+                match read_bounded_line(&mut reader, &mut buf, MAX_MCP_FRAME_BYTES).await {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(trimmed)
+                            && let Some(id_num) = resp.id.as_ref().and_then(Value::as_u64)
+                        {
+                            let tx = pending_reader
+                                .lock()
+                                .ok()
+                                .and_then(|mut map| map.remove(&id_num));
+                            if let Some(tx) = tx {
+                                let result = if let Some(err) = resp.error {
+                                    Err(NcxError::Mcp(format!(
+                                        "JSON-RPC error {}: {}",
+                                        err.code, err.message
+                                    )))
+                                } else {
+                                    Ok(resp.result.unwrap_or(Value::Null))
+                                };
+                                let _ = tx.send(result);
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            // Fail any remaining waiters if the MCP server exited unexpectedly.
+            if let Ok(mut map) = pending_reader.lock() {
+                for (_, tx) in map.drain() {
+                    let _ = tx.send(Err(NcxError::Mcp(
+                        "MCP stdio server closed stdout stream".to_owned(),
+                    )));
+                }
+            }
+        });
+
+        let recent_stderr = Arc::new(Mutex::new(String::new()));
+        let stderr_buf_ref = Arc::clone(&recent_stderr);
+        let stderr_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Ok(mut guard) = stderr_buf_ref.lock() {
+                            if guard.len() > 4096 {
+                                let drain_to = guard.len() - 2048;
+                                let split = guard.ceil_char_boundary(drain_to);
+                                guard.drain(..split);
+                            }
+                            guard.push_str(&line);
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            next_id: AtomicU64::new(1),
+            stdin: AsyncMutex::new(Some(stdin)),
+            child: AsyncMutex::new(Some(child)),
+            pending,
+            reader_task,
+            stderr_task,
+            recent_stderr,
+        })
+    }
+
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let req = JsonRpcRequest::new(id, method, params);
+        let mut payload = serde_json::to_string(&req)
+            .map_err(|e| NcxError::Mcp(format!("failed to serialize MCP request: {e}")))?;
+        payload.push('\n');
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = self
+                .pending
+                .lock()
+                .map_err(|_| NcxError::Mcp("MCP pending map lock poisoned".to_owned()))?;
+            map.insert(id, tx);
+        }
+
+        if let Err(err) = self.write_line(payload.as_bytes()).await {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&id);
+            }
+            return Err(err);
+        }
+
+        let res = tokio::select! {
+            _ = cancel.cancelled() => {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&id);
+                }
+                return Err(NcxError::Cancelled);
+            }
+            outcome = tokio::time::timeout(timeout, rx) => outcome,
+        };
+
+        match res {
+            Ok(Ok(inner)) => inner,
+            Ok(Err(_)) => Err(NcxError::Mcp(format!(
+                "MCP server terminated while awaiting '{method}' (stderr: {})",
+                self.stderr_tail()
+            ))),
+            Err(_) => {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&id);
+                }
+                Err(NcxError::Timeout(timeout.as_secs()))
+            }
+        }
+    }
+
+    pub async fn notify(&self, method: &str, params: Option<Value>) -> Result<()> {
+        let notif = JsonRpcNotification::new(method, params);
+        let mut payload = serde_json::to_string(&notif)
+            .map_err(|e| NcxError::Mcp(format!("failed to serialize MCP notification: {e}")))?;
+        payload.push('\n');
+        self.write_line(payload.as_bytes()).await
+    }
+
+    async fn write_line(&self, bytes: &[u8]) -> Result<()> {
+        let mut guard = self.stdin.lock().await;
+        let Some(stdin) = guard.as_mut() else {
+            return Err(NcxError::Mcp("MCP stdio pipe is already closed".to_owned()));
+        };
+        stdin
+            .write_all(bytes)
+            .await
+            .map_err(|e| NcxError::Mcp(format!("failed writing to MCP stdin: {e}")))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| NcxError::Mcp(format!("failed flushing MCP stdin: {e}")))?;
+        Ok(())
+    }
+
+    pub fn stderr_tail(&self) -> String {
+        self.recent_stderr
+            .lock()
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// Gracefully shuts down the MCP subprocess (close stdin -> wait 2s -> kill).
+    pub async fn shutdown(&self) {
+        {
+            let mut stdin_guard = self.stdin.lock().await;
+            stdin_guard.take();
+        }
+        {
+            let mut child_guard = self.child.lock().await;
+            if let Some(mut child) = child_guard.take()
+                && tokio::time::timeout(Duration::from_secs(2), child.wait())
+                    .await
+                    .is_err()
+            {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
+        self.reader_task.abort();
+        self.stderr_task.abort();
+    }
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    let mut total = 0;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "MCP JSON-RPC frame exceeded max byte limit",
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            total += take;
+            return Ok(total);
+        } else {
+            let len = available.len();
+            if buf.len().saturating_add(len) > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "MCP JSON-RPC frame exceeded max byte limit",
+                ));
+            }
+            buf.extend_from_slice(available);
+            reader.consume(len);
+            total += len;
+        }
+    }
+}
+
+async fn resolve_vault_placeholder(raw: &str, vault: &Arc<dyn SecretVault>) -> Result<String> {
+    if let Some(inner) = raw
+        .strip_prefix("${keyring:")
+        .and_then(|s| s.strip_suffix('}'))
+    {
+        let secret = OsKeyringVault::get_secret_async(Arc::clone(vault), inner.to_owned()).await?;
+        match secret {
+            Some(s) => Ok(s.expose_secret().to_owned()),
+            None => Err(NcxError::Vault(format!(
+                "MCP server references OS vault key '{inner}', which is not set"
+            ))),
+        }
+    } else {
+        Ok(raw.to_owned())
+    }
+}

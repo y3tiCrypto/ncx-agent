@@ -1,0 +1,500 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{McpServerConfig, McpTransportConfig};
+use crate::error::{NcxError, Result};
+use crate::mcp::http::HttpMcpTransport;
+use crate::mcp::protocol::{
+    MCP_PROTOCOL_VERSION, McpPromptDef, McpResourceDef, McpToolCallResult, McpToolDef,
+    namespaced_tool_name, sanitize_mcp_segment,
+};
+use crate::mcp::stdio::StdioMcpTransport;
+use crate::ncx::types::ToolDefinition;
+use crate::vault::SecretVault;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum McpServerState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Error(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerSnapshot {
+    pub config: McpServerConfig,
+    pub state: McpServerState,
+    pub tools: Vec<McpToolDef>,
+    pub resources: Vec<McpResourceDef>,
+    pub prompts: Vec<McpPromptDef>,
+}
+
+enum McpTransport {
+    Stdio(Box<StdioMcpTransport>),
+    Http(Box<HttpMcpTransport>),
+}
+
+impl McpTransport {
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
+        match self {
+            Self::Stdio(t) => t.request(method, params, timeout, cancel).await,
+            Self::Http(t) => t.request(method, params, timeout, cancel).await,
+        }
+    }
+
+    async fn notify(&self, method: &str, params: Option<Value>) -> Result<()> {
+        match self {
+            Self::Stdio(t) => t.notify(method, params).await,
+            Self::Http(t) => t.notify(method, params).await,
+        }
+    }
+
+    async fn shutdown(&self) {
+        if let Self::Stdio(t) = self {
+            t.shutdown().await;
+        }
+    }
+}
+
+struct ConnectedServer {
+    config: McpServerConfig,
+    transport: McpTransport,
+    tools: Vec<McpToolDef>,
+    resources: Vec<McpResourceDef>,
+    prompts: Vec<McpPromptDef>,
+}
+
+/// Manages all configured MCP servers, connection lifecycles, tool namespacing, and clean teardown.
+pub struct McpManager {
+    configs: Vec<McpServerConfig>,
+    connected: BTreeMap<String, ConnectedServer>,
+    last_errors: BTreeMap<String, String>,
+    vault: Arc<dyn SecretVault>,
+}
+
+impl McpManager {
+    pub fn new(configs: Vec<McpServerConfig>, vault: Arc<dyn SecretVault>) -> Self {
+        Self {
+            configs,
+            connected: BTreeMap::new(),
+            last_errors: BTreeMap::new(),
+            vault,
+        }
+    }
+
+    pub fn configs(&self) -> &[McpServerConfig] {
+        &self.configs
+    }
+
+    pub fn upsert_config(&mut self, cfg: McpServerConfig) -> Result<()> {
+        let trimmed = cfg.name.trim();
+        if trimmed.is_empty() || trimmed.len() > 48 {
+            return Err(NcxError::Mcp(
+                "MCP server name must be 1..=48 characters".to_owned(),
+            ));
+        }
+        if let Some(existing) = self.configs.iter_mut().find(|c| c.name == cfg.name) {
+            *existing = cfg;
+        } else {
+            self.configs.push(cfg);
+        }
+        Ok(())
+    }
+
+    pub async fn remove_server(&mut self, name: &str) {
+        self.disconnect_server(name).await;
+        self.configs.retain(|c| c.name != name);
+        self.last_errors.remove(name);
+    }
+
+    pub async fn connect_server(&mut self, name: &str, cancel: &CancellationToken) -> Result<()> {
+        let cfg = self
+            .configs
+            .iter()
+            .find(|c| c.name == name)
+            .cloned()
+            .ok_or_else(|| NcxError::Mcp(format!("unknown MCP server '{name}'")))?;
+
+        if !cfg.trusted {
+            return Err(NcxError::Security(format!(
+                "MCP server '{name}' is not trusted; explicitly trust it in the MCP tab before connecting"
+            )));
+        }
+
+        // Disconnect any previous instance cleanly.
+        self.disconnect_server(name).await;
+        self.last_errors.remove(name);
+
+        let transport_res = match &cfg.transport {
+            McpTransportConfig::Stdio { command, args, env } => {
+                StdioMcpTransport::spawn(command, args, env, &self.vault)
+                    .await
+                    .map(|t| McpTransport::Stdio(Box::new(t)))
+            }
+            McpTransportConfig::Http {
+                url,
+                headers,
+                auth_vault_key,
+            } => HttpMcpTransport::connect(url, headers, auth_vault_key.as_deref(), &self.vault)
+                .await
+                .map(|t| McpTransport::Http(Box::new(t))),
+        };
+
+        let transport = match transport_res {
+            Ok(t) => t,
+            Err(e) => {
+                self.last_errors.insert(name.to_owned(), e.to_string());
+                return Err(e);
+            }
+        };
+
+        // MCP Handshake: initialize -> notifications/initialized
+        let init_params = json!({
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {
+                "name": "ncx-agent",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        });
+        if let Err(e) = transport
+            .request(
+                "initialize",
+                Some(init_params),
+                Duration::from_secs(20),
+                cancel,
+            )
+            .await
+        {
+            transport.shutdown().await;
+            self.last_errors.insert(name.to_owned(), e.to_string());
+            return Err(e);
+        }
+        let _ = transport.notify("notifications/initialized", None).await;
+
+        // Discover tools, resources, prompts (best-effort for optional capabilities).
+        let tools = match transport
+            .request(
+                "tools/list",
+                Some(json!({})),
+                Duration::from_secs(15),
+                cancel,
+            )
+            .await
+        {
+            Ok(val) => val
+                .get("tools")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<McpToolDef>>(v).ok())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+
+        let resources = match transport
+            .request(
+                "resources/list",
+                Some(json!({})),
+                Duration::from_secs(10),
+                cancel,
+            )
+            .await
+        {
+            Ok(val) => val
+                .get("resources")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<McpResourceDef>>(v).ok())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+
+        let prompts = match transport
+            .request(
+                "prompts/list",
+                Some(json!({})),
+                Duration::from_secs(10),
+                cancel,
+            )
+            .await
+        {
+            Ok(val) => val
+                .get("prompts")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<McpPromptDef>>(v).ok())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+
+        self.connected.insert(
+            name.to_owned(),
+            ConnectedServer {
+                config: cfg,
+                transport,
+                tools,
+                resources,
+                prompts,
+            },
+        );
+        Ok(())
+    }
+
+    pub async fn disconnect_server(&mut self, name: &str) {
+        if let Some(conn) = self.connected.remove(name) {
+            conn.transport.shutdown().await;
+        }
+    }
+
+    /// Gracefully terminates all connected MCP transports (prevents zombie stdio children).
+    pub async fn disconnect_all(&mut self) {
+        let keys: Vec<String> = self.connected.keys().cloned().collect();
+        for key in keys {
+            self.disconnect_server(&key).await;
+        }
+    }
+
+    pub fn snapshots(&self) -> Vec<McpServerSnapshot> {
+        self.configs
+            .iter()
+            .map(|cfg| {
+                if let Some(conn) = self.connected.get(&cfg.name) {
+                    McpServerSnapshot {
+                        config: cfg.clone(),
+                        state: McpServerState::Connected,
+                        tools: conn.tools.clone(),
+                        resources: conn.resources.clone(),
+                        prompts: conn.prompts.clone(),
+                    }
+                } else if let Some(err) = self.last_errors.get(&cfg.name) {
+                    McpServerSnapshot {
+                        config: cfg.clone(),
+                        state: McpServerState::Error(err.clone()),
+                        tools: Vec::new(),
+                        resources: Vec::new(),
+                        prompts: Vec::new(),
+                    }
+                } else {
+                    McpServerSnapshot {
+                        config: cfg.clone(),
+                        state: McpServerState::Disconnected,
+                        tools: Vec::new(),
+                        resources: Vec::new(),
+                        prompts: Vec::new(),
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Exports all connected MCP server tools as namespaced OpenAI tool schemas.
+    pub fn openai_tool_definitions(&self) -> Vec<ToolDefinition> {
+        let mut defs = Vec::new();
+        for (server_name, conn) in &self.connected {
+            for tool in &conn.tools {
+                let ns_name = namespaced_tool_name(server_name, &tool.name);
+                let desc = format!(
+                    "[MCP:{server_name}] {}",
+                    tool.description.as_deref().unwrap_or("MCP server tool")
+                );
+                defs.push(ToolDefinition::function(
+                    ns_name,
+                    desc,
+                    tool.input_schema.clone(),
+                ));
+            }
+        }
+        defs
+    }
+
+    /// Resolves a namespaced `mcp__<server>__<tool>` back to `(server_name, original_tool_name, require_approval)`.
+    pub fn resolve_tool(&self, namespaced: &str) -> Option<(String, String, bool)> {
+        for (server_name, conn) in &self.connected {
+            let server_seg = sanitize_mcp_segment(server_name);
+            let prefix = format!("mcp__{server_seg}__");
+            if let Some(tool_seg) = namespaced.strip_prefix(&prefix) {
+                for tool in &conn.tools {
+                    if sanitize_mcp_segment(&tool.name) == tool_seg {
+                        return Some((
+                            server_name.clone(),
+                            tool.name.clone(),
+                            conn.config.require_approval,
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub async fn call_tool(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        arguments: Value,
+        cancel: &CancellationToken,
+    ) -> Result<McpToolCallResult> {
+        let conn = self
+            .connected
+            .get(server_name)
+            .ok_or_else(|| NcxError::Mcp(format!("MCP server '{server_name}' is not connected")))?;
+        let params = json!({
+            "name": tool_name,
+            "arguments": arguments
+        });
+        let raw = conn
+            .transport
+            .request("tools/call", Some(params), Duration::from_secs(120), cancel)
+            .await?;
+        serde_json::from_value(raw)
+            .map_err(|e| NcxError::Mcp(format!("invalid MCP tools/call response: {e}")))
+    }
+}
+
+/// Official NCX MCP server (`ncx-mcp` from `pip install ncx-sdk`) ready-to-enable template.
+pub fn ncx_official_mcp_preset(base_url: &str) -> McpServerConfig {
+    let mut env = BTreeMap::new();
+    env.insert(
+        "NCX_API_KEY".to_owned(),
+        "${keyring:mcp_ncx_api_key}".to_owned(),
+    );
+    env.insert("NCX_BASE_URL".to_owned(), base_url.to_owned());
+    McpServerConfig {
+        name: "ncx-compute".to_owned(),
+        enabled: true,
+        trusted: false, // User must review & explicitly trust before spawning!
+        require_approval: true,
+        transport: McpTransportConfig::Stdio {
+            command: "ncx-mcp".to_owned(),
+            args: Vec::new(),
+            env,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::vault::InMemoryVault;
+
+    #[tokio::test]
+    async fn blocks_connecting_untrusted_mcp_server() {
+        let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::new());
+        let preset = ncx_official_mcp_preset("https://api.ncx.one/v1");
+        assert!(!preset.trusted);
+        let mut mgr = McpManager::new(vec![preset], vault);
+        let err = mgr
+            .connect_server("ncx-compute", &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NcxError::Security(_)));
+    }
+
+    #[tokio::test]
+    async fn connects_and_calls_tool_over_http_mcp_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let body_str = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                let id = parsed.get("id").cloned().unwrap_or(json!(1));
+                let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+
+                let reply = match method {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": { "tools": {} } }
+                    }),
+                    "tools/list" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "echo_ping",
+                                "description": "Echoes input",
+                                "inputSchema": { "type": "object", "properties": { "msg": { "type": "string" } } }
+                            }]
+                        }
+                    }),
+                    "tools/call" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": "pong:hello" }],
+                            "isError": false
+                        }
+                    }),
+                    _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                };
+                let body = reply.to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::new());
+        let cfg = McpServerConfig {
+            name: "local-test".to_owned(),
+            enabled: true,
+            trusted: true,
+            require_approval: true,
+            transport: McpTransportConfig::Http {
+                url: format!("http://{addr}/mcp"),
+                headers: BTreeMap::new(),
+                auth_vault_key: None,
+            },
+        };
+
+        let mut mgr = McpManager::new(vec![cfg], vault);
+        let cancel = CancellationToken::new();
+        mgr.connect_server("local-test", &cancel).await.unwrap();
+
+        let defs = mgr.openai_tool_definitions();
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].function.name, "mcp__local-test__echo_ping");
+
+        let (srv, tool, req_app) = mgr.resolve_tool("mcp__local-test__echo_ping").unwrap();
+        assert_eq!(srv, "local-test");
+        assert_eq!(tool, "echo_ping");
+        assert!(req_app);
+
+        let result = mgr
+            .call_tool("local-test", "echo_ping", json!({"msg": "hello"}), &cancel)
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        assert_eq!(result.to_display_text(), "pong:hello");
+
+        mgr.disconnect_all().await;
+        server_task.abort();
+    }
+}

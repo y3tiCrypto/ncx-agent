@@ -2,8 +2,10 @@
 
 pub mod config;
 pub mod error;
+pub mod mcp;
 pub mod ncx;
 pub mod security;
+pub mod skills;
 pub mod storage;
 pub mod tools;
 pub mod vault;
@@ -13,6 +15,10 @@ pub use config::{
     PrivacyShieldMode, ProfileKind, ReasoningEffort, ThemeMode,
 };
 pub use error::{NcxError, Result};
+pub use mcp::{
+    McpManager, McpPromptDef, McpResourceDef, McpServerSnapshot, McpServerState, McpToolCallResult,
+    McpToolDef, ncx_official_mcp_preset,
+};
 pub use ncx::{
     ChatCompletionRequest, ChatMessage, ChatStreamEvent, ConnectionProbe, ModelInfo, NcxClient,
     PlatformStatusResponse, ReceiptLookup, ResponseMeta, StatsMetricsResponse, TokenUsage,
@@ -21,6 +27,10 @@ pub use ncx::{
 pub use security::{
     ApprovalDecision, ApprovalRequest, CommandAssessment, CommandOutput, PolicyVerdict, RiskLevel,
     WorkspacePathGuard, evaluate_tool_policy,
+};
+pub use skills::{
+    SkillSource, SkillSummary, create_skill, discover_skills, discover_skills_async,
+    format_skills_for_prompt, load_skill_body, load_skill_raw_async, validate_skill_slug,
 };
 pub use storage::AppStorage;
 pub use tools::{
