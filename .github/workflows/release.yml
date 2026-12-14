@@ -1,0 +1,153 @@
+name: Release — Cross-Platform Binaries
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing Git tag to build and attach artifacts to (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Format, Clippy & CVE Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libx11-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libkeyutils-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit --deny warnings
+
+  build:
+    name: Build Release (${{ matrix.label }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x86_64
+            os: windows-latest
+            artifact_name: ncx-agent-windows-x86_64
+            binary_name: ncx-agent.exe
+          - label: Linux x86_64
+            os: ubuntu-latest
+            artifact_name: ncx-agent-linux-x86_64
+            binary_name: ncx-agent
+          - label: macOS ARM64
+            os: macos-latest
+            artifact_name: ncx-agent-macos-aarch64
+            binary_name: ncx-agent
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libx11-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libkeyutils-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release --bin ncx-agent
+
+      - name: Package Windows release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = "dist/${{ matrix.artifact_name }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/${{ matrix.binary_name }}" "$stage/"
+          Copy-Item "README.md", "LICENSE", "docs/CHANGE_LOG.md" "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/${{ matrix.artifact_name }}.zip" -Force
+          $hash = (Get-FileHash "dist/${{ matrix.artifact_name }}.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  ${{ matrix.artifact_name }}.zip" | Set-Content "dist/${{ matrix.artifact_name }}.zip.sha256"
+
+      - name: Package Unix release
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          stage="dist/${{ matrix.artifact_name }}"
+          mkdir -p "$stage"
+          cp "target/release/${{ matrix.binary_name }}" "$stage/"
+          cp README.md LICENSE docs/CHANGE_LOG.md "$stage/"
+          tar -czf "dist/${{ matrix.artifact_name }}.tar.gz" -C dist "${{ matrix.artifact_name }}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${{ matrix.artifact_name }}.tar.gz" > "${{ matrix.artifact_name }}.tar.gz.sha256")
+          else
+            (cd dist && shasum -a 256 "${{ matrix.artifact_name }}.tar.gz" > "${{ matrix.artifact_name }}.tar.gz.sha256")
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact_name }}
+          path: |
+            dist/${{ matrix.artifact_name }}.zip
+            dist/${{ matrix.artifact_name }}.zip.sha256
+            dist/${{ matrix.artifact_name }}.tar.gz
+            dist/${{ matrix.artifact_name }}.tar.gz.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS
+        run: |
+          cat artifacts/*.sha256 > artifacts/SHA256SUMS.txt
+          cat artifacts/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "NCX-Agent ${{ inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          body: |
+            Cross-platform pure-Rust release binaries for **Windows (`x86_64`)**, **Linux (`x86_64`)**, and **macOS (`aarch64`)**.
+
+            See [`docs/CHANGE_LOG.md`](https://github.com/y3tiCrypto/ncx-agent/blob/main/docs/CHANGE_LOG.md) for full release notes and [`docs/SECURITY_AUDIT.md`](https://github.com/y3tiCrypto/ncx-agent/blob/main/docs/SECURITY_AUDIT.md) for the security & RCE audit report.
+          files: |
+            artifacts/*.zip
+            artifacts/*.tar.gz
+            artifacts/*.sha256
+            artifacts/SHA256SUMS.txt
