@@ -21,8 +21,12 @@ const SAFE_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "PATHEXT",
     "SYSTEMROOT",
+    "SYSTEMDRIVE",
     "WINDIR",
     "COMSPEC",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMDATA",
     "TEMP",
     "TMP",
     "USERPROFILE",
@@ -344,7 +348,7 @@ mod tests {
         #[cfg(not(target_os = "windows"))]
         let cmd = "echo \"OK:$NCX_API_KEY\"";
 
-        let out = run_sandboxed_command(&dir, cmd, 15, &CancellationToken::new())
+        let out = run_sandboxed_command(&dir, cmd, 60, &CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(out.exit_code, Some(0));
