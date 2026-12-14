@@ -1,18 +1,25 @@
 #![forbid(unsafe_code)]
 
+pub mod agent;
 pub mod config;
 pub mod error;
 pub mod mcp;
 pub mod ncx;
+pub mod runtime;
 pub mod security;
 pub mod skills;
 pub mod storage;
 pub mod tools;
 pub mod vault;
 
+pub use agent::{
+    AgentEventSink, AgentTurnConfig, ApprovalBroker, AssistantTurn, Conversation,
+    ConversationSummary, ConversationTurn, SessionUsageTotals, SlashCommand, ToolInvocationRecord,
+    ToolStatus, parse_slash_command, run_agent_turn,
+};
 pub use config::{
-    AgentMode, AppConfig, ApprovalPolicy, ConnectionProfile, McpServerConfig, McpTransportConfig,
-    PrivacyShieldMode, ProfileKind, ReasoningEffort, ThemeMode,
+    AgentMode, AppConfig, ApprovalPolicy, ConnectionProfile, InferenceDefaults, McpServerConfig,
+    McpTransportConfig, PrivacyShieldMode, ProfileKind, ReasoningEffort, ThemeMode,
 };
 pub use error::{NcxError, Result};
 pub use mcp::{
@@ -24,6 +31,7 @@ pub use ncx::{
     PlatformStatusResponse, ReceiptLookup, ResponseMeta, StatsMetricsResponse, TokenUsage,
     ToolCall, ToolDefinition, UsageQuery, UsageReport,
 };
+pub use runtime::{ConnectionStatusSnapshot, CoreEvent, NcxRuntime, ToastLevel, UiCommand};
 pub use security::{
     ApprovalDecision, ApprovalRequest, CommandAssessment, CommandOutput, PolicyVerdict, RiskLevel,
     WorkspacePathGuard, evaluate_tool_policy,
