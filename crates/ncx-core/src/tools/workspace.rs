@@ -589,6 +589,14 @@ fn read_utf8_bounded(path: &Path) -> Result<String> {
 }
 
 fn write_text_atomic(path: &Path, content: &str) -> Result<()> {
+    // Re-check right before writing that the destination is not a symlink (reduces TOCTOU window).
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(NcxError::Security(
+            "refusing to overwrite a symlink target".to_owned(),
+        ));
+    }
     let parent = path
         .parent()
         .ok_or_else(|| NcxError::Tool("target file has no parent directory".to_owned()))?;

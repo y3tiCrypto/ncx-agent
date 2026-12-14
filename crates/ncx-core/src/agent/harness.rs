@@ -460,6 +460,7 @@ async fn execute_single_tool_call(
     let verdict = evaluate_tool_policy(
         cfg.agent_mode,
         cfg.approval_policy,
+        &call.function.name,
         approval_req.risk,
         is_mcp,
         mcp_require_approval,
@@ -524,7 +525,10 @@ async fn execute_single_tool_call(
             match decision {
                 ApprovalDecision::ApproveOnce => {}
                 ApprovalDecision::ApproveSession => {
-                    if let Ok(mut set) = session_approved_tools.lock() {
+                    // Never persist session auto-approval for arbitrary shell execution (AUDIT-01).
+                    if call.function.name != "run_command"
+                        && let Ok(mut set) = session_approved_tools.lock()
+                    {
                         set.insert(call.function.name.clone());
                     }
                 }
@@ -689,11 +693,28 @@ fn parse_keep_alive(raw: &str) -> Value {
 }
 
 /// Optional fallback parser for models that emit `<tool_call>{"name":"...","arguments":{...}}</tool_call>`.
+/// Strips fenced Markdown code blocks first so quoted examples never trigger tool calls (AUDIT-04),
+/// and caps fallback calls to 4 per step.
 fn parse_fallback_tool_calls(content: &str) -> Vec<ToolCall> {
+    let mut outside_code = String::with_capacity(content.len());
+    let mut in_fence = false;
+    for line in content.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            outside_code.push_str(line);
+            outside_code.push('\n');
+        }
+    }
+
     let mut out = Vec::new();
-    let mut rest = content;
+    let mut rest = outside_code.as_str();
     let mut idx = 0usize;
-    while let Some(start) = rest.find("<tool_call>") {
+    while out.len() < 4
+        && let Some(start) = rest.find("<tool_call>")
+    {
         rest = &rest[start + "<tool_call>".len()..];
         let Some(end) = rest.find("</tool_call>") else {
             break;
@@ -745,7 +766,10 @@ mod tests {
     }
 
     #[test]
-    fn parses_fallback_tool_call_blocks() {
+    fn parses_fallback_tool_call_blocks_and_ignores_fenced_examples() {
+        let quoted = "Example:\n```xml\n<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"whoami\"}}</tool_call>\n```\nDone.";
+        assert!(parse_fallback_tool_calls(quoted).is_empty());
+
         let text = "Checking file...\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}</tool_call>";
         let calls = parse_fallback_tool_calls(text);
         assert_eq!(calls.len(), 1);

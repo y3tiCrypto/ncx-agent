@@ -15,7 +15,17 @@ use crate::error::{NcxError, Result};
 use crate::mcp::protocol::{
     JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MAX_MCP_FRAME_BYTES,
 };
+use crate::mcp::stdio::normalize_mcp_vault_key;
 use crate::vault::{OsKeyringVault, SecretString, SecretVault};
+
+const FORBIDDEN_MCP_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "proxy-authorization",
+    "upgrade",
+];
 
 /// Native MCP Streamable HTTP / SSE JSON-RPC 2.0 transport.
 pub struct HttpMcpTransport {
@@ -50,7 +60,8 @@ impl HttpMcpTransport {
 
         let bearer_secret = if let Some(key_name) = auth_vault_key.filter(|s| !s.trim().is_empty())
         {
-            OsKeyringVault::get_secret_async(Arc::clone(vault), key_name.trim().to_owned()).await?
+            let scoped = normalize_mcp_vault_key(key_name)?;
+            OsKeyringVault::get_secret_async(Arc::clone(vault), scoped).await?
         } else {
             None
         };
@@ -83,6 +94,11 @@ impl HttpMcpTransport {
         );
 
         for (k, v) in &self.extra_headers {
+            if FORBIDDEN_MCP_HEADERS.contains(&k.trim().to_ascii_lowercase().as_str()) {
+                return Err(NcxError::Security(format!(
+                    "MCP HTTP header '{k}' is forbidden (request smuggling protection)"
+                )));
+            }
             let name = HeaderName::from_bytes(k.as_bytes())
                 .map_err(|_| NcxError::Security(format!("invalid MCP header name '{k}'")))?;
             let val = HeaderValue::from_str(v)

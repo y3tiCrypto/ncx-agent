@@ -61,6 +61,7 @@ pub enum PolicyVerdict {
 pub fn evaluate_tool_policy(
     mode: AgentMode,
     policy: ApprovalPolicy,
+    tool_name: &str,
     risk: RiskLevel,
     is_mcp: bool,
     mcp_require_approval: bool,
@@ -80,8 +81,15 @@ pub fn evaluate_tool_policy(
         AgentMode::Agent => {}
     }
 
+    // Security invariant (AUDIT-01): Shell execution (`run_command`) accepts arbitrary command
+    // strings and MUST NEVER be auto-approved for the entire session, preventing indirect
+    // prompt-injection RCE escalation after a benign command approval.
+    if tool_name == "run_command" {
+        return PolicyVerdict::RequireApproval;
+    }
+
     if session_approved {
-        // High-risk commands always prompt unless explicitly approved once.
+        // High-risk actions (e.g. writes to .git/.env/keys) always prompt individually.
         if risk == RiskLevel::HighRisk {
             return PolicyVerdict::RequireApproval;
         }
@@ -105,5 +113,52 @@ pub fn evaluate_tool_policy(
                 PolicyVerdict::RequireApproval
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_command_never_auto_approves_even_if_session_approved() {
+        let verdict = evaluate_tool_policy(
+            AgentMode::Agent,
+            ApprovalPolicy::AutoReadAskMutate,
+            "run_command",
+            RiskLevel::Standard,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(verdict, PolicyVerdict::RequireApproval);
+    }
+
+    #[test]
+    fn plan_mode_blocks_mutating_shell_and_mcp_tools() {
+        assert!(matches!(
+            evaluate_tool_policy(
+                AgentMode::Plan,
+                ApprovalPolicy::AutoReadAskMutate,
+                "write_file",
+                RiskLevel::Standard,
+                false,
+                false,
+                true,
+            ),
+            PolicyVerdict::Deny(_)
+        ));
+        assert!(matches!(
+            evaluate_tool_policy(
+                AgentMode::Plan,
+                ApprovalPolicy::AutoReadAskMutate,
+                "mcp__srv__tool",
+                RiskLevel::ReadOnly,
+                true,
+                false,
+                true,
+            ),
+            PolicyVerdict::Deny(_)
+        ));
     }
 }

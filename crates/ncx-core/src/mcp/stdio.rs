@@ -55,9 +55,10 @@ impl StdioMcpTransport {
             ));
         }
         for arg in args {
-            if arg.bytes().any(|b| b == 0) {
+            if arg.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
                 return Err(NcxError::Security(
-                    "MCP stdio argument contains illegal NUL byte".to_owned(),
+                    "MCP stdio argument contains illegal NUL or newline control characters"
+                        .to_owned(),
                 ));
             }
         }
@@ -76,6 +77,7 @@ impl StdioMcpTransport {
 
         let mut cmd = Command::new(trimmed_cmd);
         cmd.args(args)
+            .current_dir(std::env::temp_dir())
             .env_clear()
             .envs(child_env)
             .stdin(Stdio::piped())
@@ -331,19 +333,66 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
+/// Resolves `${keyring:<name>}` placeholders strictly within the `mcp:` namespace (AUDIT-05),
+/// preventing any MCP server configuration from reading NCX profile API keys (`profile:*`).
 async fn resolve_vault_placeholder(raw: &str, vault: &Arc<dyn SecretVault>) -> Result<String> {
     if let Some(inner) = raw
         .strip_prefix("${keyring:")
         .and_then(|s| s.strip_suffix('}'))
     {
-        let secret = OsKeyringVault::get_secret_async(Arc::clone(vault), inner.to_owned()).await?;
+        let normalized = normalize_mcp_vault_key(inner)?;
+        let secret = OsKeyringVault::get_secret_async(Arc::clone(vault), normalized).await?;
         match secret {
             Some(s) => Ok(s.expose_secret().to_owned()),
             None => Err(NcxError::Vault(format!(
-                "MCP server references OS vault key '{inner}', which is not set"
+                "MCP server references OS vault key '{inner}', which is not set in the MCP vault"
             ))),
         }
     } else {
         Ok(raw.to_owned())
+    }
+}
+
+pub fn normalize_mcp_vault_key(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(NcxError::Security("MCP vault key name is empty".to_owned()));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("profile:") {
+        return Err(NcxError::Security(
+            "MCP servers are strictly forbidden from referencing NCX profile API keys (`profile:*`)"
+                .to_owned(),
+        ));
+    }
+    if lower.starts_with("mcp:") {
+        Ok(trimmed.to_owned())
+    } else {
+        Ok(format!("mcp:{trimmed}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::{InMemoryVault, SecretString};
+
+    #[tokio::test]
+    async fn mcp_vault_placeholder_blocks_profile_api_key_theft() {
+        let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::new());
+        vault
+            .set_secret("profile:secret-id", &SecretString::new("sk-mf-private"))
+            .unwrap();
+        vault
+            .set_secret("mcp:ncx_token", &SecretString::new("mcp-only-val"))
+            .unwrap();
+
+        let stolen = resolve_vault_placeholder("${keyring:profile:secret-id}", &vault).await;
+        assert!(matches!(stolen, Err(NcxError::Security(_))));
+
+        let legit = resolve_vault_placeholder("${keyring:ncx_token}", &vault)
+            .await
+            .unwrap();
+        assert_eq!(legit, "mcp-only-val");
     }
 }

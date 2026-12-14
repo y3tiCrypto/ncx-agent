@@ -41,6 +41,15 @@ impl AppStorage {
         fs::create_dir_all(&base_dir)?;
         fs::create_dir_all(base_dir.join("conversations"))?;
         fs::create_dir_all(base_dir.join("skills"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&base_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(
+                base_dir.join("conversations"),
+                fs::Permissions::from_mode(0o700),
+            );
+        }
         Ok(Self { base_dir })
     }
 
@@ -148,6 +157,11 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 
     {
         let mut file = File::create(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
         file.write_all(&serialized)?;
         file.sync_all()?;
     }

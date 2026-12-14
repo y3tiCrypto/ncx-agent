@@ -588,35 +588,50 @@ impl BackendActor {
                     .await;
             }
             UiCommand::SetVaultSecret { account, secret } => {
-                match OsKeyringVault::set_secret_async(
-                    Arc::clone(&self.vault),
-                    account.clone(),
-                    secret,
-                )
-                .await
-                {
-                    Ok(()) => {
-                        self.bridge
-                            .emit_async(CoreEvent::Toast {
-                                level: ToastLevel::Success,
-                                message: format!(
-                                    "Saved secret `{account}` in OS Credential Manager."
-                                ),
-                            })
-                            .await;
+                match crate::mcp::stdio::normalize_mcp_vault_key(&account) {
+                    Ok(scoped) => {
+                        match OsKeyringVault::set_secret_async(
+                            Arc::clone(&self.vault),
+                            scoped.clone(),
+                            secret,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                self.bridge
+                                    .emit_async(CoreEvent::Toast {
+                                        level: ToastLevel::Success,
+                                        message: format!(
+                                            "Saved MCP secret `{scoped}` in OS Credential Manager."
+                                        ),
+                                    })
+                                    .await;
+                            }
+                            Err(e) => {
+                                self.bridge
+                                    .emit_async(CoreEvent::Toast {
+                                        level: ToastLevel::Error,
+                                        message: format!("Failed saving secret: {e}"),
+                                    })
+                                    .await;
+                            }
+                        }
                     }
                     Err(e) => {
                         self.bridge
                             .emit_async(CoreEvent::Toast {
                                 level: ToastLevel::Error,
-                                message: format!("Failed saving secret: {e}"),
+                                message: e.to_string(),
                             })
                             .await;
                     }
                 }
             }
             UiCommand::DeleteVaultSecret(account) => {
-                let _ = OsKeyringVault::delete_secret_async(Arc::clone(&self.vault), account).await;
+                if let Ok(scoped) = crate::mcp::stdio::normalize_mcp_vault_key(&account) {
+                    let _ =
+                        OsKeyringVault::delete_secret_async(Arc::clone(&self.vault), scoped).await;
+                }
             }
             UiCommand::RefreshModels => self.spawn_refresh_models(),
             UiCommand::TestConnection => self.spawn_test_connection(),

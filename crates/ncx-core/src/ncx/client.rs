@@ -960,4 +960,18 @@ mod tests {
             .unwrap();
         assert!(!receipt.billed);
     }
+
+    #[tokio::test]
+    #[ignore = "hits live public https://api.ncx.one endpoints; run with -- --ignored"]
+    async fn live_ncx_public_models_and_status_smoke_test() {
+        let profile = ConnectionProfile::default_cloud();
+        let client = NcxClient::from_profile(&profile, None).unwrap();
+        let cancel = CancellationToken::new();
+
+        let models = client.list_models(&cancel).await.unwrap();
+        assert!(!models.is_empty(), "expected live NCX models catalog");
+
+        let status = client.get_platform_status(&cancel).await.unwrap();
+        assert!(!status.overall.status.is_empty());
+    }
 }

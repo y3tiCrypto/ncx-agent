@@ -55,11 +55,18 @@ impl WorkspacePathGuard {
     pub fn resolve_for_write(&self, raw_path: &str) -> Result<PathBuf> {
         let candidate = self.normalize_candidate(raw_path)?;
 
-        // Walk up until we find the deepest existing ancestor.
+        // Walk up using `symlink_metadata` (NOT `exists()`) so dangling symlinks are detected
+        // and rejected rather than silently walked past (AUDIT-03).
         let mut cursor = candidate.as_path();
         let mut tail_components = Vec::new();
         let existing_ancestor = loop {
-            if cursor.exists() {
+            if let Ok(meta) = fs::symlink_metadata(cursor) {
+                if meta.file_type().is_symlink() {
+                    return Err(NcxError::Security(format!(
+                        "refusing to write through symlink '{}'",
+                        cursor.display()
+                    )));
+                }
                 break cursor.to_path_buf();
             }
             let Some(name) = cursor.file_name() else {
@@ -72,16 +79,6 @@ impl WorkspacePathGuard {
                 NcxError::Security("write target has no parent inside workspace".to_owned())
             })?;
         };
-
-        // Ensure the existing target itself (if present) is not a symlink escaping root.
-        if let Ok(meta) = fs::symlink_metadata(&existing_ancestor)
-            && meta.file_type().is_symlink()
-        {
-            let target = fs::canonicalize(&existing_ancestor).map_err(|_| {
-                NcxError::Security("dangling or inaccessible symlink blocked".to_owned())
-            })?;
-            self.assert_within_root(&target)?;
-        }
 
         let canonical_ancestor = fs::canonicalize(&existing_ancestor).map_err(|e| {
             NcxError::Security(format!("failed to canonicalize ancestor directory: {e}"))
@@ -137,16 +134,23 @@ impl WorkspacePathGuard {
             ));
         }
 
-        // Reject NTFS Alternate Data Streams (`foo.txt:stream`) while allowing a leading drive letter
-        // only when it is inside the workspace root.
-        let colon_offset = if trimmed.len() >= 2
+        // Reject Windows drive-relative paths like `C:secret.txt` (drive letter without slash),
+        // which `Path::join` resolves relative to another drive's CWD outside the workspace (AUDIT-03).
+        let has_drive_prefix = trimmed.len() >= 2
             && trimmed.as_bytes()[0].is_ascii_alphabetic()
-            && trimmed.as_bytes()[1] == b':'
-        {
-            2
-        } else {
-            0
-        };
+            && trimmed.as_bytes()[1] == b':';
+        if has_drive_prefix {
+            let third = trimmed.as_bytes().get(2).copied();
+            if third != Some(b'\\') && third != Some(b'/') {
+                return Err(NcxError::Security(
+                    "Windows drive-relative paths (e.g. 'C:file') are strictly forbidden"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        // Reject NTFS Alternate Data Streams (`foo.txt:stream`).
+        let colon_offset = if has_drive_prefix { 2 } else { 0 };
         if trimmed[colon_offset..].contains(':') {
             return Err(NcxError::Security(
                 "NTFS Alternate Data Streams (':') are strictly forbidden".to_owned(),
@@ -255,6 +259,7 @@ mod tests {
             "CON",
             "src/NUL.txt",
             "src/COM1",
+            "C:drive_relative.txt",
             "bad\0name.txt",
             "trailing_dot.",
             "",

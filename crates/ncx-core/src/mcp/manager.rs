@@ -297,15 +297,19 @@ impl McpManager {
     }
 
     /// Exports all connected MCP server tools as namespaced OpenAI tool schemas.
+    /// Sanitizes external tool descriptions to reduce prompt-injection tag spoofing (AUDIT-04).
     pub fn openai_tool_definitions(&self) -> Vec<ToolDefinition> {
         let mut defs = Vec::new();
         for (server_name, conn) in &self.connected {
             for tool in &conn.tools {
                 let ns_name = namespaced_tool_name(server_name, &tool.name);
-                let desc = format!(
-                    "[MCP:{server_name}] {}",
-                    tool.description.as_deref().unwrap_or("MCP server tool")
-                );
+                let raw_desc = tool.description.as_deref().unwrap_or("MCP server tool");
+                let clean_desc: String = raw_desc
+                    .replace(['<', '>'], " ")
+                    .chars()
+                    .take(512)
+                    .collect();
+                let desc = format!("[MCP:{server_name}] {clean_desc}");
                 defs.push(ToolDefinition::function(
                     ns_name,
                     desc,

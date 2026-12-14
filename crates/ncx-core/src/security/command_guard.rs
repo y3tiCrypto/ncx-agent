@@ -126,6 +126,20 @@ pub fn classify_command(command: &str) -> CommandAssessment {
         ("git push", "Remote Git push"),
         ("npm publish", "Package registry publish"),
         ("cargo publish", "Crate registry publish"),
+        ("python -c", "Inline Python script execution"),
+        ("python3 -c", "Inline Python script execution"),
+        ("node -e", "Inline Node.js script execution"),
+        ("pwsh -c", "Nested PowerShell invocation"),
+        ("powershell -c", "Nested PowerShell invocation"),
+        ("cmd /c", "Nested cmd.exe invocation"),
+        ("start-process", "Spawns detached process (`Start-Process`)"),
+        (
+            "downloadstring",
+            "Downloads remote payload (`DownloadString`)",
+        ),
+        ("net.webclient", "Raw .NET network client (`Net.WebClient`)"),
+        ("eval ", "Dynamic shell evaluation (`eval`)"),
+        ("base64 -d", "Base64 payload decoding (`base64 -d`)"),
     ];
 
     for (pat, reason) in high_risk_patterns {
@@ -270,15 +284,18 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
 
 #[cfg(target_os = "windows")]
 fn build_os_shell_command(command: &str) -> Command {
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        command,
-    ]);
+    // Resolve absolute system PowerShell binary path (AUDIT-02) to eliminate CWD/PATH
+    // executable hijacking, and do NOT pass `-ExecutionPolicy Bypass`.
+    let system_root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let ps_path = system_root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let mut cmd = Command::new(ps_path);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", command]);
     cmd
 }
 

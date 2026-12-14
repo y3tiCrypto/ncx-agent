@@ -410,6 +410,7 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                             }
 
                             if req.risk != RiskLevel::HighRisk
+                                && req.tool_name != "run_command"
                                 && ui.button("Allow Tool for Session").clicked()
                             {
                                 app.pending_approvals.remove(0);

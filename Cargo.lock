@@ -1982,8 +1982,6 @@ dependencies = [
  "ncx-core",
  "rfd",
  "serde_json",
- "tokio",
- "tracing",
  "tracing-subscriber",
  "uuid",
 ]
