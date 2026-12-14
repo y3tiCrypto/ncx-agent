@@ -1,0 +1,471 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+use uuid::Uuid;
+
+use crate::error::{NcxError, Result};
+
+/// Official NCX Cloud gateway presets from NCX API v4.2.5 documentation.
+pub const CLOUD_GATEWAY_PRESETS: &[(&str, &str)] = &[
+    ("Global Anycast (Default)", "https://api.ncx.one/v1"),
+    (
+        "UK London Direct (600s Deep Reasoning)",
+        "https://api-lon-01.ncx.one/v1",
+    ),
+    ("US East Gateway", "https://api-us-01.ncx.one/v1"),
+    ("APAC Singapore Gateway", "https://api-sgp-01.ncx.one/v1"),
+    ("Edge US-SLC", "https://edge-slc-01.ncx.one/v1"),
+    ("Edge US-NYC", "https://edge-nyc-01.ncx.one/v1"),
+    ("Edge UK-LON", "https://edge-lon-01.ncx.one/v1"),
+    ("Edge EU-BUH", "https://edge-buh-01.ncx.one/v1"),
+];
+
+/// Available NCX routing modes documented in NCX API v4.2.5.
+pub const ROUTING_MODES: &[&str] = &[
+    "auto",
+    "vllm_speculative",
+    "moa_consensus",
+    "sharded_pipeline",
+    "slora_swarm",
+];
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyShieldMode {
+    #[default]
+    Redact,
+    Strict,
+    Off,
+}
+
+impl PrivacyShieldMode {
+    pub fn as_header_value(self) -> &'static str {
+        match self {
+            Self::Redact => "redact",
+            Self::Strict => "strict",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Redact => "Redact (Default)",
+            Self::Strict => "Strict (Block PII/Injections)",
+            Self::Off => "Off (Not Recommended)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    #[default]
+    Auto,
+    None,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::None => "Off",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
+    }
+
+    pub fn as_api_str(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::None => Some("none"),
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMode {
+    #[default]
+    Agent,
+    Plan,
+    Chat,
+}
+
+impl AgentMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Agent => "Agent",
+            Self::Plan => "Plan (Read-Only)",
+            Self::Chat => "Chat",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicy {
+    /// Prompt the user before every write, command, and MCP tool execution (safest default).
+    #[default]
+    AskAlways,
+    /// Allow read-only workspace tools automatically; prompt for writes, commands, and MCP calls.
+    AutoReadAskMutate,
+}
+
+impl ApprovalPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AskAlways => "Ask Before Every Tool",
+            Self::AutoReadAskMutate => "Auto-Read, Ask on Write/Shell/MCP (Recommended)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProfileKind {
+    Cloud {
+        /// Official HTTPS `*.ncx.one` gateway base URL (e.g. `https://api.ncx.one/v1`).
+        gateway_url: String,
+    },
+    OnPrem {
+        /// Local or LAN NCX orchestrator URL (e.g. `http://192.168.1.50:8080/v1`).
+        base_url: String,
+        /// Optional path to a custom PEM Root CA certificate for internal TLS.
+        custom_ca_pem_path: Option<PathBuf>,
+        /// Explicit opt-in for self-signed TLS on LAN. Strictly forbidden for Cloud profiles.
+        allow_insecure_tls: bool,
+        /// Whether unauthenticated calls are permitted if no API key is configured.
+        auth_optional: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnectionProfile {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: ProfileKind,
+}
+
+impl ConnectionProfile {
+    pub fn default_cloud() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: "NCX Cloud (Global)".to_owned(),
+            kind: ProfileKind::Cloud {
+                gateway_url: "https://api.ncx.one/v1".to_owned(),
+            },
+        }
+    }
+
+    pub fn default_on_prem() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: "NCX On-Prem (LAN)".to_owned(),
+            kind: ProfileKind::OnPrem {
+                base_url: "http://127.0.0.1:8080/v1".to_owned(),
+                custom_ca_pem_path: None,
+                allow_insecure_tls: false,
+                auth_optional: true,
+            },
+        }
+    }
+
+    /// Key identifier inside the OS Credential Manager (never the secret itself).
+    pub fn vault_account_key(&self) -> String {
+        format!("profile:{}", self.id)
+    }
+
+    pub fn is_cloud(&self) -> bool {
+        matches!(self.kind, ProfileKind::Cloud { .. })
+    }
+
+    pub fn raw_base_url(&self) -> &str {
+        match &self.kind {
+            ProfileKind::Cloud { gateway_url } => gateway_url,
+            ProfileKind::OnPrem { base_url, .. } => base_url,
+        }
+    }
+
+    /// Validates and normalizes the profile base URL according to strict Cloud vs On-Prem rules.
+    pub fn validated_base_url(&self) -> Result<Url> {
+        let raw = self.raw_base_url().trim().trim_end_matches('/');
+        if raw.is_empty() {
+            return Err(NcxError::Config("base URL must not be empty".to_owned()));
+        }
+
+        let parsed = Url::parse(raw)
+            .map_err(|e| NcxError::Config(format!("invalid base URL '{raw}': {e}")))?;
+
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(NcxError::Security(
+                "credentials must not be embedded in base URLs; use the OS Credential Vault"
+                    .to_owned(),
+            ));
+        }
+
+        match &self.kind {
+            ProfileKind::Cloud { .. } => {
+                if parsed.scheme() != "https" {
+                    return Err(NcxError::Security(
+                        "Cloud NCX profiles strictly require HTTPS".to_owned(),
+                    ));
+                }
+                let host = parsed.host_str().ok_or_else(|| {
+                    NcxError::Config("Cloud gateway URL missing hostname".to_owned())
+                })?;
+                let host_lower = host.to_ascii_lowercase();
+                if host_lower != "ncx.one" && !host_lower.ends_with(".ncx.one") {
+                    return Err(NcxError::Security(format!(
+                        "Cloud profile host '{host}' is not an official ncx.one gateway; use an On-Prem profile for custom hosts"
+                    )));
+                }
+            }
+            ProfileKind::OnPrem { .. } => {
+                if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                    return Err(NcxError::Security(format!(
+                        "On-Prem profile scheme '{}' is unsupported (only http/https allowed)",
+                        parsed.scheme()
+                    )));
+                }
+                if parsed.host_str().is_none() {
+                    return Err(NcxError::Config(
+                        "On-Prem URL must specify a hostname or IP address".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        Ok(parsed)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "transport", rename_all = "snake_case")]
+pub enum McpTransportConfig {
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        /// Explicit environment overrides. Supports `${keyring:<secret_name>}` placeholders
+        /// resolved from the OS Credential Vault at spawn time so plaintext secrets never touch disk.
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
+    Http {
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+        /// Optional OS vault key name whose value is sent as `Authorization: Bearer <secret>`.
+        #[serde(default)]
+        auth_vault_key: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpServerConfig {
+    pub name: String,
+    pub enabled: bool,
+    /// Must be explicitly trusted by the user before spawning a local executable or connecting.
+    pub trusted: bool,
+    /// Require user approval before invoking tools exposed by this server.
+    #[serde(default = "default_true")]
+    pub require_approval: bool,
+    pub transport: McpTransportConfig,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InferenceDefaults {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub max_tokens: u32,
+    /// Context window (`num_ctx`): defaults to 16_384, configurable 4_096..=131_072.
+    pub num_ctx: u32,
+    /// VRAM residency pinning (`-1`, `"1h"`, `"5m"`, `0`).
+    pub keep_alive: String,
+    pub routing_mode: String,
+    pub reasoning_effort: ReasoningEffort,
+    pub privacy_shield: PrivacyShieldMode,
+    /// Maximum agentic tool-call steps per user prompt to prevent runaway loops.
+    pub max_agent_steps: usize,
+    /// Maximum execution time (seconds) for a single `run_command` invocation.
+    pub command_timeout_secs: u64,
+}
+
+impl Default for InferenceDefaults {
+    fn default() -> Self {
+        Self {
+            temperature: 0.3,
+            top_p: 0.9,
+            max_tokens: 4096,
+            num_ctx: 16_384,
+            keep_alive: "-1".to_owned(),
+            routing_mode: "auto".to_owned(),
+            reasoning_effort: ReasoningEffort::Auto,
+            privacy_shield: PrivacyShieldMode::Redact,
+            max_agent_steps: 15,
+            command_timeout_secs: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub theme: ThemeMode,
+    pub profiles: Vec<ConnectionProfile>,
+    pub active_profile_id: Uuid,
+    pub selected_model_id: Option<Arc<str>>,
+    pub workspace_path: Option<PathBuf>,
+    pub agent_mode: AgentMode,
+    pub approval_policy: ApprovalPolicy,
+    pub inference: InferenceDefaults,
+    /// Canonical paths of workspace skills explicitly trusted by the user.
+    #[serde(default)]
+    pub trusted_workspace_skills: Vec<PathBuf>,
+    /// Names of skills currently enabled for system-prompt injection.
+    #[serde(default)]
+    pub enabled_skills: Vec<String>,
+    /// Whether the right-hand inspector panel is open.
+    #[serde(default = "default_true")]
+    pub show_inspector: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let cloud = ConnectionProfile::default_cloud();
+        let on_prem = ConnectionProfile::default_on_prem();
+        let active_profile_id = cloud.id;
+        Self {
+            theme: ThemeMode::Dark,
+            profiles: vec![cloud, on_prem],
+            active_profile_id,
+            selected_model_id: None,
+            workspace_path: None,
+            agent_mode: AgentMode::Agent,
+            approval_policy: ApprovalPolicy::AutoReadAskMutate,
+            inference: InferenceDefaults::default(),
+            trusted_workspace_skills: Vec::new(),
+            enabled_skills: Vec::new(),
+            show_inspector: true,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn active_profile(&self) -> Option<&ConnectionProfile> {
+        self.profiles
+            .iter()
+            .find(|p| p.id == self.active_profile_id)
+            .or_else(|| self.profiles.first())
+    }
+
+    pub fn active_profile_mut(&mut self) -> Option<&mut ConnectionProfile> {
+        let id = self.active_profile_id;
+        if self.profiles.iter().any(|p| p.id == id) {
+            self.profiles.iter_mut().find(|p| p.id == id)
+        } else {
+            self.profiles.first_mut()
+        }
+    }
+
+    /// Clamps configurable limits to safe boundaries after deserialization.
+    pub fn sanitize(&mut self) {
+        if self.profiles.is_empty() {
+            let cloud = ConnectionProfile::default_cloud();
+            self.active_profile_id = cloud.id;
+            self.profiles.push(cloud);
+        }
+        if !self.profiles.iter().any(|p| p.id == self.active_profile_id) {
+            self.active_profile_id = self.profiles[0].id;
+        }
+        self.inference.temperature = self.inference.temperature.clamp(0.0, 2.0);
+        self.inference.top_p = self.inference.top_p.clamp(0.01, 1.0);
+        self.inference.num_ctx = self.inference.num_ctx.clamp(2048, 131_072);
+        self.inference.max_tokens = self.inference.max_tokens.clamp(64, 65_536);
+        self.inference.max_agent_steps = self.inference.max_agent_steps.clamp(1, 50);
+        self.inference.command_timeout_secs = self.inference.command_timeout_secs.clamp(5, 300);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_profile_rejects_http_and_foreign_hosts() {
+        let http_cloud = ConnectionProfile {
+            id: Uuid::new_v4(),
+            name: "Bad".to_owned(),
+            kind: ProfileKind::Cloud {
+                gateway_url: "http://api.ncx.one/v1".to_owned(),
+            },
+        };
+        assert!(http_cloud.validated_base_url().is_err());
+
+        let spoofed_cloud = ConnectionProfile {
+            id: Uuid::new_v4(),
+            name: "Spoof".to_owned(),
+            kind: ProfileKind::Cloud {
+                gateway_url: "https://api.ncx.one.evil.com/v1".to_owned(),
+            },
+        };
+        assert!(spoofed_cloud.validated_base_url().is_err());
+
+        let valid = ConnectionProfile::default_cloud();
+        assert!(valid.validated_base_url().is_ok());
+    }
+
+    #[test]
+    fn profile_rejects_embedded_url_credentials() {
+        let embedded = ConnectionProfile {
+            id: Uuid::new_v4(),
+            name: "Leak".to_owned(),
+            kind: ProfileKind::OnPrem {
+                base_url: "http://user:pass@192.168.1.50:8080/v1".to_owned(),
+                custom_ca_pem_path: None,
+                allow_insecure_tls: false,
+                auth_optional: true,
+            },
+        };
+        assert!(embedded.validated_base_url().is_err());
+    }
+
+    #[test]
+    fn on_prem_allows_lan_http_and_https_but_blocks_file_scheme() {
+        let lan = ConnectionProfile::default_on_prem();
+        assert!(lan.validated_base_url().is_ok());
+
+        let file_scheme = ConnectionProfile {
+            id: Uuid::new_v4(),
+            name: "BadScheme".to_owned(),
+            kind: ProfileKind::OnPrem {
+                base_url: "file:///etc/passwd".to_owned(),
+                custom_ca_pem_path: None,
+                allow_insecure_tls: false,
+                auth_optional: true,
+            },
+        };
+        assert!(file_scheme.validated_base_url().is_err());
+    }
+}
