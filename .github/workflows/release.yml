@@ -22,7 +22,9 @@ jobs:
     name: Verify Format, Clippy & CVE Audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Install Linux build headers
         run: |
           sudo apt-get update
@@ -61,7 +63,9 @@ jobs:
             binary_name: ncx-agent
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Install Linux build headers
         if: runner.os == 'Linux'
@@ -108,7 +112,7 @@ jobs:
             (cd dist && shasum -a 256 "${{ matrix.artifact_name }}.tar.gz" > "${{ matrix.artifact_name }}.tar.gz.sha256")
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.artifact_name }}
           path: |
@@ -124,9 +128,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -137,7 +143,7 @@ jobs:
           cat artifacts/SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: "NCX-Agent ${{ inputs.tag || github.ref_name }}"
