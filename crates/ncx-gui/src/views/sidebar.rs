@@ -48,7 +48,12 @@ pub fn show_expanded(app: &mut NcxAgentApp, ui: &mut Ui) {
                 .strong()
                 .color(p.text_primary),
         );
-        pill_badge(ui, "Rust", p.accent_soft, p.accent);
+        pill_badge(
+            ui,
+            &format!("v{}", ncx_core::APP_VERSION),
+            p.accent_soft,
+            p.accent,
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button("<")

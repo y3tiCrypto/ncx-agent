@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+/// Semantic version of NCX-Agent sourced directly from `Cargo.toml`.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod agent;
 pub mod config;
 pub mod error;

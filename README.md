@@ -2,9 +2,11 @@
 
 **A 100% pure-Rust, Antigravity-inspired AI Agent Harness desktop application built for [NuCompute Exchange (NCX)](https://ncx.one/api-docs) Cloud and On-Premises orchestrators.**
 
+[![Version](https://img.shields.io/badge/Version-v0.1.0-6384FF.svg)](docs/CHANGE_LOG.md)
+[![CI](https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml)
+[![Release](https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml/badge.svg)](https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](https://www.rust-lang.org/)
 [![Unsafe Code Forbidden](https://img.shields.io/badge/unsafe__code-forbid-brightgreen.svg)](docs/SECURITY_MODEL.md)
-[![Zero WebView](https://img.shields.io/badge/UI-Pure%20Rust%20egui-blue.svg)](docs/ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ---
@@ -70,6 +72,18 @@ cargo run --release --bin ncx-agent
 
 ---
 
+## Version Control & Releases
+
+NCX-Agent follows **[Semantic Versioning 2.0.0](https://semver.org/)** (`vMAJOR.MINOR.PATCH`), sourced centrally from `[workspace.package].version` in [`Cargo.toml`](Cargo.toml):
+
+- **Current Version**: **`v0.1.0`** — see full release history in **[`docs/CHANGE_LOG.md`](docs/CHANGE_LOG.md)**.
+- **Branch & Commit Audit Trail**: `main` maintains conventional commits (`feat`, `fix`, `docs`, `chore`) with automated CI verification on every push and pull request.
+- **Automated Cross-Platform Builds (GitHub Actions)**:
+  - **[CI Workflow](.github/workflows/ci.yml)**: Runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo audit --deny warnings`, and compiles + tests on **Windows (`x86_64`)**, **Linux (`x86_64`)**, and **macOS (`aarch64`)**.
+  - **[Release Workflow](.github/workflows/release.yml)**: Pushing any semantic version tag (e.g., `git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`) automatically builds, checksums (`.sha256`), and attaches release binaries for Windows, Linux, and macOS to a GitHub Release.
+
+---
+
 ## Verification & Quality Gates
 
 ```bash
@@ -83,10 +97,11 @@ cargo audit --deny warnings
 
 ## Documentation
 
-All detailed guides and security documentation live inside [`docs/`](docs/):
+All detailed guides, changelog history, and security audits live inside [`docs/`](docs/):
 
 | Document | Description |
 |---|---|
+| [`docs/CHANGE_LOG.md`](docs/CHANGE_LOG.md) | Version history and release notes (Keep a Changelog / SemVer) |
 | [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md) | Installation, Cloud & On-Prem setup, OS Credential Manager, and daily workflow |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Crate layout, multi-threading/actor model, memory optimizations, and storage layout |
 | [`docs/NCX_API_INTEGRATION.md`](docs/NCX_API_INTEGRATION.md) | NCX API v4.2.5 endpoints, SSE streaming, reasoning controls, privacy shield, and usage stats |

@@ -535,6 +535,28 @@ pub fn show(app: &mut NcxAgentApp, ctx: &egui::Context, ui: &mut Ui) {
                     if config_dirty {
                         app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
                     }
+
+                    ui.add_space(10.0);
+
+                    // 5. About & Version Control Info
+                    card_frame(&p).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("NCX-Agent v{}", ncx_core::APP_VERSION))
+                                    .size(14.0)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                            pill_badge(ui, "Pure Rust • Zero Unsafe", p.accent_soft, p.accent);
+                        });
+                        ui.label(
+                            RichText::new(
+                                "Semantic Versioning (SemVer 2.0) • Changelog: docs/CHANGE_LOG.md • Security Audit: docs/SECURITY_AUDIT.md",
+                            )
+                            .size(11.5)
+                            .color(p.text_muted),
+                        );
+                    });
                 });
         });
 }

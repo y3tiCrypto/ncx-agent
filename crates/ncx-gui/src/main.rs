@@ -25,7 +25,10 @@ fn main() -> eframe::Result {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("NCX-Agent — AI Agent Harness")
+            .with_title(format!(
+                "NCX-Agent v{} — AI Agent Harness",
+                ncx_core::APP_VERSION
+            ))
             .with_inner_size([1400.0, 900.0])
             .with_min_inner_size([960.0, 640.0]),
         ..Default::default()
