@@ -77,8 +77,8 @@ fn ensure_os_keyring_store() -> Result<()> {
         }
         #[cfg(target_os = "linux")]
         {
-            let store = zbus_secret_service_keyring_store::Store::new()
-                .map_err(|e| format!("failed to initialize Linux Secret Service: {e}"))?;
+            let store = linux_keyutils_keyring_store::Store::new()
+                .map_err(|e| format!("failed to initialize Linux Kernel Keyutils store: {e}"))?;
             keyring_core::set_default_store(store);
             Ok(())
         }

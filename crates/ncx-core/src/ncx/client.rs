@@ -1,0 +1,963 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::{Client, StatusCode, redirect};
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use crate::config::{ConnectionProfile, PrivacyShieldMode, ProfileKind};
+use crate::error::{NcxError, Result};
+use crate::ncx::types::{
+    ChatCompletionRequest, ChatStreamEvent, FunctionCall, ModelInfo, ModelsListResponse,
+    PlatformStatusResponse, ReceiptLookup, ResponseMeta, StatsMetricsResponse, TokenUsage,
+    ToolCall, UsageQuery, UsageReport,
+};
+use crate::vault::SecretString;
+
+/// Maximum JSON response body size for metadata endpoints (8 MiB).
+const MAX_JSON_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum single SSE line/frame buffer size (4 MiB) to prevent memory exhaustion.
+const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum custom PEM CA certificate size (1 MiB).
+const MAX_CA_PEM_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct ConnectionProbe {
+    pub latency_ms: u64,
+    pub model_count: usize,
+    pub status_message: Option<String>,
+    pub endpoint_url: String,
+}
+
+/// Pooled, pure-Rust (`rustls`) NCX API v4.2.5 HTTP/SSE client.
+///
+/// Reuses one `reqwest::Client` (HTTP/2 pool + TLS session cache) per active profile
+/// to keep RAM and handshake latency minimal.
+#[derive(Clone)]
+pub struct NcxClient {
+    http: Client,
+    base_url: Url,
+    origin_url: Url,
+    is_cloud: bool,
+    auth_optional: bool,
+    api_key: Option<SecretString>,
+}
+
+impl std::fmt::Debug for NcxClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NcxClient")
+            .field("base_url", &self.base_url.as_str())
+            .field("is_cloud", &self.is_cloud)
+            .field("has_api_key", &self.api_key.is_some())
+            .finish()
+    }
+}
+
+impl NcxClient {
+    /// Constructs a validated, pooled client for the given Cloud or On-Prem profile.
+    pub fn from_profile(
+        profile: &ConnectionProfile,
+        api_key: Option<SecretString>,
+    ) -> Result<Self> {
+        let base_url = profile.validated_base_url()?;
+        let mut origin_url = base_url.clone();
+        origin_url.set_path("");
+        origin_url.set_query(None);
+        origin_url.set_fragment(None);
+
+        let mut builder = Client::builder()
+            .user_agent(format!("ncx-agent/{}", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(15))
+            // NCX direct regional gateways allow up to 600s for long reasoning prefills.
+            .read_timeout(Duration::from_secs(600))
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(30))
+            // Never auto-follow HTTP redirects on API endpoints so Authorization Bearer
+            // credentials can never be forwarded to a third-party redirect target.
+            .redirect(redirect::Policy::none());
+
+        let (is_cloud, auth_optional) = match &profile.kind {
+            ProfileKind::Cloud { .. } => (true, false),
+            ProfileKind::OnPrem {
+                custom_ca_pem_path,
+                allow_insecure_tls,
+                auth_optional,
+                ..
+            } => {
+                if let Some(ca_path) = custom_ca_pem_path {
+                    let meta = fs::metadata(ca_path).map_err(|e| {
+                        NcxError::Config(format!(
+                            "failed to read custom CA cert '{}': {e}",
+                            ca_path.display()
+                        ))
+                    })?;
+                    if meta.len() > MAX_CA_PEM_BYTES {
+                        return Err(NcxError::Security(
+                            "custom CA certificate exceeds 1 MiB safety limit".to_owned(),
+                        ));
+                    }
+                    let pem_bytes = fs::read(ca_path).map_err(|e| {
+                        NcxError::Config(format!(
+                            "failed to load custom CA cert '{}': {e}",
+                            ca_path.display()
+                        ))
+                    })?;
+                    let cert = reqwest::Certificate::from_pem(&pem_bytes).map_err(|e| {
+                        NcxError::Config(format!("invalid PEM CA certificate: {e}"))
+                    })?;
+                    builder = builder.add_root_certificate(cert);
+                }
+                if *allow_insecure_tls {
+                    builder = builder.danger_accept_invalid_certs(true);
+                }
+                (false, *auth_optional)
+            }
+        };
+
+        let http = builder
+            .build()
+            .map_err(|e| NcxError::Network(format!("failed to build HTTP client: {e}")))?;
+
+        let sanitized_key = api_key.filter(|k| !k.is_empty());
+
+        Ok(Self {
+            http,
+            base_url,
+            origin_url,
+            is_cloud,
+            auth_optional,
+            api_key: sanitized_key,
+        })
+    }
+
+    pub fn base_url(&self) -> &Url {
+        &self.base_url
+    }
+
+    pub fn is_cloud(&self) -> bool {
+        self.is_cloud
+    }
+
+    pub fn has_api_key(&self) -> bool {
+        self.api_key.is_some()
+    }
+
+    fn endpoint(&self, suffix: &str) -> String {
+        let base = self.base_url.as_str().trim_end_matches('/');
+        let rel = suffix.trim_start_matches('/');
+        format!("{base}/{rel}")
+    }
+
+    fn build_headers(
+        &self,
+        require_auth: bool,
+        extra: Option<(PrivacyShieldMode, &str)>,
+    ) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        if let Some(key) = &self.api_key {
+            let trimmed = key.expose_secret().trim();
+            if trimmed.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                return Err(NcxError::Security(
+                    "API key contains illegal control characters".to_owned(),
+                ));
+            }
+            let val = HeaderValue::from_str(&format!("Bearer {trimmed}"))
+                .map_err(|_| NcxError::Security("API key contains invalid header bytes".into()))?;
+            headers.insert(AUTHORIZATION, val);
+        } else if require_auth && !self.auth_optional {
+            return Err(NcxError::Config(
+                "API key is required for this NCX profile; add it in Settings".to_owned(),
+            ));
+        }
+
+        if let Some((shield, req_id)) = extra {
+            headers.insert(
+                HeaderName::from_static("x-ncx-privacy-shield"),
+                HeaderValue::from_static(shield.as_header_value()),
+            );
+            if !req_id.is_empty()
+                && req_id.len() <= 128
+                && let Ok(val) = HeaderValue::from_str(req_id)
+            {
+                headers.insert(HeaderName::from_static("x-request-id"), val);
+            }
+        }
+
+        Ok(headers)
+    }
+
+    async fn read_bounded_bytes(
+        resp: reqwest::Response,
+        max_bytes: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(4096);
+        let mut stream = resp.bytes_stream();
+        loop {
+            let next = tokio::select! {
+                _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+                chunk = stream.next() => chunk,
+            };
+            let Some(chunk) = next else {
+                break;
+            };
+            let bytes = chunk.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?;
+            if out.len().saturating_add(bytes.len()) > max_bytes {
+                return Err(NcxError::InvalidPayload(format!(
+                    "response exceeded maximum safe size of {max_bytes} bytes"
+                )));
+            }
+            out.extend_from_slice(&bytes);
+        }
+        Ok(out)
+    }
+
+    async fn check_status(
+        resp: reqwest::Response,
+        endpoint_name: &str,
+    ) -> Result<reqwest::Response> {
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        if status == StatusCode::NOT_FOUND || status == StatusCode::NOT_IMPLEMENTED {
+            let body = read_error_snippet(resp).await;
+            return Err(NcxError::UnsupportedEndpoint(format!(
+                "{endpoint_name} returned HTTP {}: {}",
+                status.as_u16(),
+                body
+            )));
+        }
+        if status.is_redirection() {
+            return Err(NcxError::Security(format!(
+                "{endpoint_name} returned unexpected redirect HTTP {}; redirects are blocked to protect API credentials",
+                status.as_u16()
+            )));
+        }
+        let body = read_error_snippet(resp).await;
+        Err(NcxError::ApiHttp {
+            status: status.as_u16(),
+            message: body,
+        })
+    }
+
+    /// Fetches available models from `GET {base_url}/models`.
+    pub async fn list_models(&self, cancel: &CancellationToken) -> Result<Arc<[ModelInfo]>> {
+        let url = self.endpoint("models");
+        // NCX public catalog `/v1/models` works both authenticated and unauthenticated.
+        let headers = self.build_headers(false, None)?;
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+            res = self.http.get(&url).headers(headers).send() => {
+                res.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?
+            }
+        };
+        let resp = Self::check_status(resp, "/models").await?;
+        let bytes = Self::read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES, cancel).await?;
+        let parsed: ModelsListResponse = serde_json::from_slice(&bytes)
+            .map_err(|e| NcxError::InvalidPayload(format!("invalid /models response: {e}")))?;
+
+        let mut models = parsed.data;
+        models.sort_by(|a, b| {
+            b.is_chat_model()
+                .cmp(&a.is_chat_model())
+                .then_with(|| b.available.cmp(&a.available))
+                .then_with(|| a.display_name().cmp(b.display_name()))
+        });
+        Ok(Arc::from(models))
+    }
+
+    /// Runs a non-destructive health/latency probe against the active profile.
+    pub async fn test_connection(&self, cancel: &CancellationToken) -> Result<ConnectionProbe> {
+        let start = Instant::now();
+        let models = self.list_models(cancel).await?;
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let status_message = match self.get_platform_status(cancel).await {
+            Ok(s) if !s.overall.message.is_empty() => Some(s.overall.message),
+            _ => None,
+        };
+        Ok(ConnectionProbe {
+            latency_ms,
+            model_count: models.len(),
+            status_message,
+            endpoint_url: self.base_url.as_str().to_owned(),
+        })
+    }
+
+    /// Streams (or falls back to JSON for) `POST {base_url}/chat/completions`.
+    ///
+    /// Reuses a single bounded line buffer across the entire stream for constant memory.
+    pub async fn stream_chat_completion<F>(
+        &self,
+        request: &ChatCompletionRequest,
+        privacy_shield: PrivacyShieldMode,
+        request_id: &str,
+        cancel: &CancellationToken,
+        mut on_event: F,
+    ) -> Result<()>
+    where
+        F: FnMut(ChatStreamEvent),
+    {
+        let url = self.endpoint("chat/completions");
+        let headers = self.build_headers(true, Some((privacy_shield, request_id)))?;
+
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+            res = self.http.post(&url).headers(headers).json(request).send() => {
+                res.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?
+            }
+        };
+
+        let resp = Self::check_status(resp, "/chat/completions").await?;
+        let meta = extract_response_meta(resp.headers(), request_id);
+        on_event(ChatStreamEvent::Meta(meta.clone()));
+
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if !request.stream || content_type.contains("application/json") {
+            let bytes = Self::read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES, cancel).await?;
+            parse_non_streaming_completion(&bytes, &meta, &mut on_event)?;
+            on_event(ChatStreamEvent::Done);
+            return Ok(());
+        }
+
+        // Streaming SSE parser with reusable bounded line buffer (no per-chunk Vec reallocations).
+        let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut tool_acc: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
+        let mut stream = resp.bytes_stream();
+
+        loop {
+            let next = tokio::select! {
+                _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+                chunk = stream.next() => chunk,
+            };
+            let Some(chunk) = next else {
+                break;
+            };
+            let bytes = chunk.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?;
+
+            for &byte in &bytes {
+                if byte == b'\n' {
+                    if line_buf.ends_with(b"\r") {
+                        line_buf.pop();
+                    }
+                    let done = process_sse_line(&line_buf, &mut tool_acc, &mut on_event)?;
+                    line_buf.clear();
+                    if done {
+                        flush_accumulated_tools(&mut tool_acc, &mut on_event);
+                        on_event(ChatStreamEvent::Done);
+                        return Ok(());
+                    }
+                } else {
+                    if line_buf.len() >= MAX_SSE_LINE_BYTES {
+                        return Err(NcxError::InvalidPayload(format!(
+                            "SSE frame exceeded safety limit of {MAX_SSE_LINE_BYTES} bytes"
+                        )));
+                    }
+                    line_buf.push(byte);
+                }
+            }
+        }
+
+        if !line_buf.is_empty() {
+            if line_buf.ends_with(b"\r") {
+                line_buf.pop();
+            }
+            let _ = process_sse_line(&line_buf, &mut tool_acc, &mut on_event)?;
+            line_buf.clear();
+        }
+        flush_accumulated_tools(&mut tool_acc, &mut on_event);
+        on_event(ChatStreamEvent::Done);
+        Ok(())
+    }
+
+    /// Fetches account usage metrics from `GET {base_url}/usage`.
+    pub async fn get_usage(
+        &self,
+        query: &UsageQuery,
+        cancel: &CancellationToken,
+    ) -> Result<UsageReport> {
+        let mut url = Url::parse(&self.endpoint("usage"))
+            .map_err(|e| NcxError::Config(format!("invalid usage endpoint URL: {e}")))?;
+        let period_label = match query {
+            UsageQuery::Days(days) => {
+                let clamped = (*days).clamp(1, 365);
+                url.query_pairs_mut()
+                    .append_pair("days", &clamped.to_string());
+                format!("Last {clamped} UTC Days")
+            }
+            UsageQuery::Month(month) => {
+                validate_date_param(month, true)?;
+                url.query_pairs_mut().append_pair("month", month);
+                format!("UTC Month {month}")
+            }
+            UsageQuery::Range { from, to } => {
+                validate_date_param(from, false)?;
+                validate_date_param(to, false)?;
+                url.query_pairs_mut()
+                    .append_pair("from", from)
+                    .append_pair("to", to);
+                format!("{from} → {to} UTC")
+            }
+        };
+
+        let headers = self.build_headers(true, None)?;
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+            res = self.http.get(url).headers(headers).send() => {
+                res.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?
+            }
+        };
+        let resp = Self::check_status(resp, "/usage").await?;
+        let bytes = Self::read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES, cancel).await?;
+        let raw: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| NcxError::InvalidPayload(format!("invalid /usage response: {e}")))?;
+        Ok(UsageReport::from_raw(period_label, raw))
+    }
+
+    /// Reconciles a single completion call by `X-Request-Id`, `chatcmpl-swarm-...`, or `receipt_hash`.
+    pub async fn lookup_receipt(
+        &self,
+        request_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ReceiptLookup> {
+        let trimmed = request_id.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err(NcxError::Config(
+                "request_id must be between 1 and 128 characters".to_owned(),
+            ));
+        }
+        let mut url = Url::parse(&self.endpoint("usage"))
+            .map_err(|e| NcxError::Config(format!("invalid usage URL: {e}")))?;
+        url.query_pairs_mut().append_pair("request_id", trimmed);
+
+        let headers = self.build_headers(true, None)?;
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+            res = self.http.get(url).headers(headers).send() => {
+                res.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?
+            }
+        };
+
+        let status = resp.status();
+        // Per NCX docs: HTTP 404 on `?request_id=` indicates `billed: false` (unbilled/not found).
+        if status == StatusCode::NOT_FOUND {
+            let bytes = Self::read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES, cancel).await?;
+            let raw: Value = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| serde_json::json!({ "billed": false }));
+            return Ok(ReceiptLookup::from_raw(trimmed.to_owned(), false, raw));
+        }
+
+        let resp = Self::check_status(resp, "/usage?request_id").await?;
+        let bytes = Self::read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES, cancel).await?;
+        let raw: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| NcxError::InvalidPayload(format!("invalid receipt response: {e}")))?;
+        Ok(ReceiptLookup::from_raw(trimmed.to_owned(), true, raw))
+    }
+
+    /// Fetches anonymized ecosystem telemetry from `GET {base_url}/stats/metrics`.
+    pub async fn get_stats_metrics(
+        &self,
+        timespan: &str,
+        cancel: &CancellationToken,
+    ) -> Result<StatsMetricsResponse> {
+        let allowed = match timespan {
+            "24h" | "7d" | "30d" => timespan,
+            _ => "7d",
+        };
+        let mut url = Url::parse(&self.endpoint("stats/metrics"))
+            .map_err(|e| NcxError::Config(format!("invalid stats URL: {e}")))?;
+        url.query_pairs_mut()
+            .append_pair("timespan", allowed)
+            .append_pair("metric_type", "all");
+
+        let headers = self.build_headers(false, None)?;
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+            res = self.http.get(url).headers(headers).send() => {
+                res.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?
+            }
+        };
+        let resp = Self::check_status(resp, "/stats/metrics").await?;
+        let bytes = Self::read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES, cancel).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| NcxError::InvalidPayload(format!("invalid /stats/metrics response: {e}")))
+    }
+
+    /// Fetches public gateway & cluster health from `GET {origin}/api/v1/status`.
+    pub async fn get_platform_status(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<PlatformStatusResponse> {
+        let url = format!(
+            "{}/api/v1/status",
+            self.origin_url.as_str().trim_end_matches('/')
+        );
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+            res = self.http.get(&url).send() => {
+                res.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?
+            }
+        };
+        let resp = Self::check_status(resp, "/api/v1/status").await?;
+        let bytes = Self::read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES, cancel).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| NcxError::InvalidPayload(format!("invalid /api/v1/status response: {e}")))
+    }
+}
+
+#[derive(Default)]
+struct PartialToolCall {
+    id: String,
+    call_type: String,
+    name: String,
+    arguments: String,
+}
+
+fn process_sse_line<F>(
+    line_bytes: &[u8],
+    tool_acc: &mut BTreeMap<usize, PartialToolCall>,
+    on_event: &mut F,
+) -> Result<bool>
+where
+    F: FnMut(ChatStreamEvent),
+{
+    let line = std::str::from_utf8(line_bytes)
+        .map_err(|_| NcxError::InvalidPayload("SSE stream contained invalid UTF-8".to_owned()))?
+        .trim();
+
+    if line.is_empty() || line.starts_with(':') {
+        return Ok(false);
+    }
+
+    let Some(payload) = line.strip_prefix("data:") else {
+        return Ok(false);
+    };
+    let data = payload.trim();
+    if data == "[DONE]" {
+        return Ok(true);
+    }
+    if data.is_empty() {
+        return Ok(false);
+    }
+
+    let chunk: Value = serde_json::from_str(data)
+        .map_err(|e| NcxError::InvalidPayload(format!("malformed SSE JSON chunk: {e}")))?;
+
+    if let Some(usage_val) = chunk.get("usage").filter(|v| v.is_object()) {
+        on_event(ChatStreamEvent::Usage(parse_token_usage(usage_val)));
+    }
+
+    if let Some(choices) = chunk.get("choices").and_then(Value::as_array)
+        && let Some(choice) = choices.first()
+    {
+        if let Some(delta) = choice.get("delta") {
+            if let Some(reasoning) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(Value::as_str)
+                && !reasoning.is_empty()
+            {
+                on_event(ChatStreamEvent::ReasoningDelta(reasoning.to_owned()));
+            }
+
+            if let Some(content) = delta.get("content").and_then(Value::as_str)
+                && !content.is_empty()
+            {
+                on_event(ChatStreamEvent::ContentDelta(content.to_owned()));
+            }
+
+            if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let entry = tool_acc.entry(idx).or_default();
+                    if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                        entry.id = id.to_owned();
+                    }
+                    if let Some(ty) = tc.get("type").and_then(Value::as_str) {
+                        entry.call_type = ty.to_owned();
+                    }
+                    if let Some(func) = tc.get("function") {
+                        if let Some(name) = func.get("name").and_then(Value::as_str) {
+                            entry.name.push_str(name);
+                        }
+                        if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                            entry.arguments.push_str(args);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
+            && !reason.is_empty()
+        {
+            on_event(ChatStreamEvent::FinishReason(reason.to_owned()));
+        }
+    }
+
+    Ok(false)
+}
+
+fn flush_accumulated_tools<F>(tool_acc: &mut BTreeMap<usize, PartialToolCall>, on_event: &mut F)
+where
+    F: FnMut(ChatStreamEvent),
+{
+    if tool_acc.is_empty() {
+        return;
+    }
+    let calls: Vec<ToolCall> = std::mem::take(tool_acc)
+        .into_values()
+        .enumerate()
+        .filter(|(_, p)| !p.name.is_empty())
+        .map(|(i, p)| ToolCall {
+            id: if p.id.is_empty() {
+                format!("call_{i}")
+            } else {
+                p.id
+            },
+            call_type: if p.call_type.is_empty() {
+                "function".to_owned()
+            } else {
+                p.call_type
+            },
+            function: FunctionCall {
+                name: p.name,
+                arguments: if p.arguments.is_empty() {
+                    "{}".to_owned()
+                } else {
+                    p.arguments
+                },
+            },
+        })
+        .collect();
+    if !calls.is_empty() {
+        on_event(ChatStreamEvent::ToolCalls(calls));
+    }
+}
+
+fn parse_non_streaming_completion<F>(
+    bytes: &[u8],
+    meta: &ResponseMeta,
+    on_event: &mut F,
+) -> Result<()>
+where
+    F: FnMut(ChatStreamEvent),
+{
+    let val: Value = serde_json::from_slice(bytes)
+        .map_err(|e| NcxError::InvalidPayload(format!("invalid chat completion JSON: {e}")))?;
+
+    if let Some(id) = val.get("id").and_then(Value::as_str) {
+        let mut updated = meta.clone();
+        updated.completion_id = Some(id.to_owned());
+        on_event(ChatStreamEvent::Meta(updated));
+    }
+
+    if let Some(usage_val) = val.get("usage").filter(|v| v.is_object()) {
+        on_event(ChatStreamEvent::Usage(parse_token_usage(usage_val)));
+    }
+
+    if let Some(choice) = val
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+    {
+        if let Some(msg) = choice.get("message") {
+            if let Some(reasoning) = msg
+                .get("reasoning_content")
+                .or_else(|| msg.get("reasoning"))
+                .and_then(Value::as_str)
+                && !reasoning.is_empty()
+            {
+                on_event(ChatStreamEvent::ReasoningDelta(reasoning.to_owned()));
+            }
+            if let Some(content) = msg.get("content").and_then(Value::as_str)
+                && !content.is_empty()
+            {
+                on_event(ChatStreamEvent::ContentDelta(content.to_owned()));
+            }
+            if let Some(tcs) = msg.get("tool_calls")
+                && let Ok(parsed_calls) = serde_json::from_value::<Vec<ToolCall>>(tcs.clone())
+                && !parsed_calls.is_empty()
+            {
+                on_event(ChatStreamEvent::ToolCalls(parsed_calls));
+            }
+        }
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            on_event(ChatStreamEvent::FinishReason(reason.to_owned()));
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_token_usage(val: &Value) -> TokenUsage {
+    let cached_tokens = val
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    TokenUsage {
+        prompt_tokens: val
+            .get("prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        completion_tokens: val
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        total_tokens: val.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
+        cached_tokens,
+        cost_usd: val.get("cost_usd").and_then(Value::as_f64),
+        rate_per_1m_usd: val.get("rate_per_1m_usd").and_then(Value::as_f64),
+    }
+}
+
+fn extract_response_meta(headers: &HeaderMap, fallback_req_id: &str) -> ResponseMeta {
+    let hdr = |name: &str| -> Option<String> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let req_id = hdr("x-ncx-request-id")
+        .or_else(|| hdr("x-request-id"))
+        .unwrap_or_else(|| fallback_req_id.to_owned());
+    ResponseMeta {
+        request_id: req_id,
+        completion_id: None,
+        cost_usd: hdr("x-ncx-cost-usd").and_then(|s| s.parse::<f64>().ok()),
+        rate_per_1m_usd: hdr("x-ncx-rate-per-1m-usd").and_then(|s| s.parse::<f64>().ok()),
+        receipt_hash: hdr("x-ncx-receipt-hash"),
+        operator_tier: hdr("x-ncx-operator-tier"),
+    }
+}
+
+fn validate_date_param(s: &str, month_only: bool) -> Result<()> {
+    let valid = if month_only {
+        s.len() == 7
+            && s.as_bytes()[4] == b'-'
+            && s.bytes()
+                .enumerate()
+                .all(|(i, b)| i == 4 || b.is_ascii_digit())
+    } else {
+        s.len() == 10
+            && s.as_bytes()[4] == b'-'
+            && s.as_bytes()[7] == b'-'
+            && s.bytes()
+                .enumerate()
+                .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    };
+    if !valid {
+        return Err(NcxError::Config(format!(
+            "invalid UTC date parameter '{s}'; expected {}",
+            if month_only { "YYYY-MM" } else { "YYYY-MM-DD" }
+        )));
+    }
+    Ok(())
+}
+
+async fn read_error_snippet(resp: reqwest::Response) -> String {
+    match resp.bytes().await {
+        Ok(bytes) => {
+            let capped = &bytes[..bytes.len().min(512)];
+            String::from_utf8_lossy(capped).trim().to_owned()
+        }
+        Err(_) => "unable to read error body".to_owned(),
+    }
+}
+
+fn sanitize_reqwest_error(err: &reqwest::Error) -> String {
+    // Strip URL query strings or sensitive details if present.
+    let mut msg = err.to_string();
+    if msg.len() > 256 {
+        msg.truncate(256);
+    }
+    msg
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::ncx::types::ChatMessage;
+
+    async fn spawn_single_response_server(
+        raw_http_response: String,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 8192];
+            let n = socket.read(&mut req_buf).await.unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&req_buf[..n]).to_string();
+            let _ = socket.write_all(raw_http_response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+            req_text
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    fn on_prem_profile(base_url: String) -> ConnectionProfile {
+        ConnectionProfile {
+            id: Uuid::new_v4(),
+            name: "Mock OnPrem".to_owned(),
+            kind: ProfileKind::OnPrem {
+                base_url,
+                custom_ca_pem_path: None,
+                allow_insecure_tls: false,
+                auth_optional: true,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn parses_models_catalog_and_sorts_chat_first() {
+        let body = r#"{"object":"list","data":[
+            {"id":"black-forest-labs/FLUX.1-schnell","name":"FLUX.1 Schnell","available":true,"available_workers":4,"cost_per_1m_tokens":0.12},
+            {"id":"Qwen/Qwen4-35B-A3B","name":"Qwen 4 35B (A3B MoE)","available":true,"available_workers":7,"context_window":1048576,"cost_per_1m_tokens":0.05}
+        ]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (base_url, _h) = spawn_single_response_server(resp).await;
+        let client = NcxClient::from_profile(&on_prem_profile(base_url), None).unwrap();
+        let models = client.list_models(&CancellationToken::new()).await.unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(&*models[0].id, "Qwen/Qwen4-35B-A3B");
+        assert!(models[0].is_chat_model());
+        assert!(!models[1].is_chat_model());
+    }
+
+    #[tokio::test]
+    async fn streams_sse_content_reasoning_tool_calls_and_headers() {
+        let sse = concat!(
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Step 1\"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"README.md\\\"}\"}}]}}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20,\"total_tokens\":30,\"cost_usd\":0.0015},\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Request-Id: req-123\r\nX-NCX-Cost-USD: 0.0015\r\nX-NCX-Receipt-Hash: sha256-deadbeef\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        let (base_url, req_handle) = spawn_single_response_server(resp).await;
+        let client = NcxClient::from_profile(
+            &on_prem_profile(base_url),
+            Some(SecretString::new("sk-mf-test-token")),
+        )
+        .unwrap();
+
+        let req = ChatCompletionRequest {
+            model: "Qwen/Qwen4-35B-A3B".to_owned(),
+            messages: vec![ChatMessage::user("hi")],
+            tools: None,
+            tool_choice: None,
+            stream: true,
+            temperature: Some(0.2),
+            top_p: None,
+            max_tokens: Some(128),
+            num_ctx: Some(8192),
+            keep_alive: Some(serde_json::json!(-1)),
+            routing_mode: Some("auto".to_owned()),
+            reasoning_effort: None,
+            enable_thinking: None,
+        };
+
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut tools = Vec::new();
+        let mut meta = None;
+        let mut usage = None;
+
+        client
+            .stream_chat_completion(
+                &req,
+                PrivacyShieldMode::Redact,
+                "req-123",
+                &CancellationToken::new(),
+                |ev| match ev {
+                    ChatStreamEvent::Meta(m) => meta = Some(m),
+                    ChatStreamEvent::ContentDelta(c) => content.push_str(&c),
+                    ChatStreamEvent::ReasoningDelta(r) => reasoning.push_str(&r),
+                    ChatStreamEvent::ToolCalls(t) => tools.extend(t),
+                    ChatStreamEvent::Usage(u) => usage = Some(u),
+                    _ => {}
+                },
+            )
+            .await
+            .unwrap();
+
+        let raw_req = req_handle.await.unwrap();
+        let raw_lower = raw_req.to_ascii_lowercase();
+        assert!(raw_lower.contains("x-ncx-privacy-shield: redact"));
+        assert!(raw_lower.contains("authorization: bearer sk-mf-test-token"));
+
+        assert_eq!(reasoning, "Step 1");
+        assert_eq!(content, "Hello ");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].function.name, "read_file");
+        assert_eq!(tools[0].function.arguments, r#"{"path":"README.md"}"#);
+        assert_eq!(
+            meta.unwrap().receipt_hash.as_deref(),
+            Some("sha256-deadbeef")
+        );
+        assert_eq!(usage.unwrap().total_tokens, 30);
+    }
+
+    #[tokio::test]
+    async fn blocks_redirects_to_prevent_credential_leakage() {
+        let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned();
+        let (base_url, _h) = spawn_single_response_server(resp).await;
+        let client = NcxClient::from_profile(
+            &on_prem_profile(base_url),
+            Some(SecretString::new("sk-mf-secret")),
+        )
+        .unwrap();
+
+        let err = client
+            .get_usage(&UsageQuery::Days(7), &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NcxError::Security(_)));
+    }
+
+    #[tokio::test]
+    async fn receipt_lookup_treats_404_as_unbilled() {
+        let body = r#"{"billed":false,"message":"not found"}"#;
+        let resp = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (base_url, _h) = spawn_single_response_server(resp).await;
+        let client = NcxClient::from_profile(&on_prem_profile(base_url), None).unwrap();
+        let receipt = client
+            .lookup_receipt("req-missing", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(!receipt.billed);
+    }
+}

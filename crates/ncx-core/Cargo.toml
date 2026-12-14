@@ -11,10 +11,10 @@ workspace = true
 
 [dependencies]
 bytes.workspace = true
-chrono.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
 ignore.workspace = true
+jiff.workspace = true
 keyring-core.workspace = true
 regex.workspace = true
 reqwest.workspace = true
@@ -36,4 +36,4 @@ windows-native-keyring-store = "1.1.0"
 apple-native-keyring-store = "1.0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus-secret-service-keyring-store = "1.0.1"
+linux-keyutils-keyring-store = "1.0.0"
