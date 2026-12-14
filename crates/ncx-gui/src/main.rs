@@ -1,5 +1,48 @@
 #![forbid(unsafe_code)]
 
-fn main() {
-    println!("NCX-Agent workspace initialized.");
+mod app;
+mod theme;
+mod views;
+
+use std::sync::Arc;
+
+use eframe::egui;
+use ncx_core::{AppStorage, NcxRuntime, OsKeyringVault, SecretVault};
+use tracing_subscriber::EnvFilter;
+
+fn main() -> eframe::Result {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+
+    let storage = AppStorage::default_location().unwrap_or_else(|_| {
+        let fallback = std::env::temp_dir().join("ncx-agent-data");
+        AppStorage::at_dir(fallback).expect("failed to initialize local storage")
+    });
+    let vault: Arc<dyn SecretVault> = Arc::new(OsKeyringVault::new());
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("NCX-Agent — AI Agent Harness")
+            .with_inner_size([1400.0, 900.0])
+            .with_min_inner_size([960.0, 640.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "NCX-Agent",
+        native_options,
+        Box::new(move |cc| {
+            let egui_ctx = cc.egui_ctx.clone();
+            let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                egui_ctx.request_repaint();
+            });
+            let runtime = NcxRuntime::start(storage, vault, wake_cb)
+                .map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e.to_string()))?;
+
+            Ok(Box::new(app::NcxAgentApp::new(&cc.egui_ctx, runtime)))
+        }),
+    )
 }
