@@ -1,0 +1,49 @@
+# NCX API v4.2.5 Integration Reference
+
+NCX-Agent integrates directly with the [NuCompute Exchange (NCX) API v4.2.5](https://ncx.one/api-docs) specifications using a pooled pure-Rust `reqwest` + `rustls` client (`crates/ncx-core/src/ncx/`).
+
+---
+
+## Supported Endpoints
+
+| Feature | Method & Path | Cloud | On-Prem | Notes |
+|---|---|---|---|---|
+| **Live Model Catalog** | `GET {base_url}/models` | Yes | Yes | Pulls `id`, `name`, `available`, `available_workers`, `context_window`, `vram_required_gb`, `cost_per_1m_tokens`, `supports_system_role` |
+| **Streaming Inference & Tool Calling** | `POST {base_url}/chat/completions` | Yes | Yes | SSE streaming (`stream: true`) with JSON fallback, OpenAI `tools`/`tool_calls`, `reasoning_content`, and NCX billing headers |
+| **Account Usage Metering** | `GET {base_url}/usage` | Yes | Optional | Supports `?days=N`, `?month=YYYY-MM`, `?from=YYYY-MM-DD&to=YYYY-MM-DD`; gracefully reports unsupported on minimal On-Prem servers (`404`/`501`) |
+| **Single-Call Receipt Lookup** | `GET {base_url}/usage?request_id=...` | Yes | Optional | Reconciles `X-Request-Id`, `chatcmpl-swarm-...`, or `receipt_hash`; treats HTTP 404 as `"billed": false` ($0.00) |
+| **Ecosystem Telemetry Graphs** | `GET {base_url}/stats/metrics?timespan=...&metric_type=all` | Yes | Optional | Powers native `egui_plot` timeseries charts (`24h` / `7d` / `30d`) and fleet summary KPIs |
+| **Platform Operational Status** | `GET {origin}/api/v1/status` | Yes | Optional | Displays live gateway, load balancer, and cluster node health & heartbeats |
+
+---
+
+## Inference Controls & Headers
+
+Every completion sent to `POST /v1/chat/completions` includes:
+
+- **`Authorization: Bearer <key>`**: Resolved from the native OS Credential Manager (omitted only when `OnPrem { auth_optional: true }` and no key is configured).
+- **`X-Request-Id: ncx-agent-<uuid-v4>`**: Unique correlation UUID generated per step so you can deterministically verify billing on any completed or timed-out call via the **Receipt Verifier**.
+- **`X-NCX-Privacy-Shield`**: Configurable in Settings; defaults safely to **`redact`** (automatically scrubs API keys, private keys, JWTs, PANs, SSNs, emails, and phones on the NCX gateway before worker dispatch). Supports `redact`, `strict` (HTTP 422 rejection on secrets/injections), and `off` (displays a prominent warning in the UI).
+- **Reasoning Controls (`reasoning_effort` & `enable_thinking`)**:
+  - Choosing **`Off`** sends `"reasoning_effort": "none"` and `"enable_thinking": false` to suppress chain-of-thought on reasoning models (`Qwen4*`, `DeepSeek-R1*`, `GLM-5.3-Flash`).
+  - When enabled, streamed `delta.reasoning_content` is cleanly separated into collapsible **"Thought Process"** drawers.
+- **Context Window & VRAM Pinning**:
+  - `num_ctx`: Configurable from `4,096` up to `131,072` (default `16,384`).
+  - `keep_alive`: Defaults to `-1` (hot VRAM pinning to avoid cold-start model swapping latency); supports `"1h"`, `"5m"`, `"0"`, etc.
+  - `routing_mode`: Defaults to `"auto"`; also supports `vllm_speculative`, `moa_consensus`, `sharded_pipeline`, and `slora_swarm`.
+- **Per-Turn Cost & Telemetry Headers**:
+  - Captures `X-Request-Id`, `X-NCX-Request-Id`, `X-NCX-Cost-USD`, `X-NCX-Rate-Per-1M-USD`, `X-NCX-Receipt-Hash`, `X-NCX-Operator-Tier`, and response `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`, `prompt_tokens_details.cached_tokens`, `cost_usd`).
+
+---
+
+## Regional Cloud Gateways & Long-Running Timeouts
+
+NCX-Agent uses a **600-second read timeout** and **SSE streaming (`stream: true`)** by default to avoid Cloudflare's 100-second HTTP 524 proxy timeout during deep reasoning or large context prefills. For extra-long non-streaming or deep-reasoning workloads, select the direct **`https://api-lon-01.ncx.one/v1`** regional gateway in Settings.
+
+---
+
+## On-Premises Compatibility Behavior
+
+When connected to an On-Prem orchestrator:
+- Core chat inference and model switching require only `GET /v1/models` and `POST /v1/chat/completions`.
+- If `/v1/usage`, `/v1/stats/metrics`, or `/api/v1/status` return HTTP `404` or `501`, NCX-Agent displays a clean notice in the **Usage & Stats** tab while keeping the **Active Conversation Local Ledger** (local per-model token and cost tracking) fully operational.

@@ -1,1 +1,101 @@
-# ncx-agent
+# NCX-Agent
+
+**A 100% pure-Rust, Antigravity-inspired AI Agent Harness desktop application built for [NuCompute Exchange (NCX)](https://ncx.one/api-docs) Cloud and On-Premises orchestrators.**
+
+[![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](https://www.rust-lang.org/)
+[![Unsafe Code Forbidden](https://img.shields.io/badge/unsafe__code-forbid-brightgreen.svg)](docs/SECURITY_MODEL.md)
+[![Zero WebView](https://img.shields.io/badge/UI-Pure%20Rust%20egui-blue.svg)](docs/ARCHITECTURE.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+---
+
+## Highlights
+
+- **Antigravity-Style Native UX (`eframe` / `egui` 0.38)**: Single self-contained ~13 MiB native desktop binary with zero WebView, Chromium, or Node.js dependencies — collapsible left sidebar, rich streaming Markdown timeline, collapsible "Thought Process" reasoning drawers, interactive unified-diff approval cards, right-hand inspector, and a floating composer bar.
+- **Dark Mode (Default) & Light Mode**: Custom Antigravity-inspired design token palettes with one-click instant switching and persisted preference.
+- **Live On-the-Fly Model Switching**: Models are dynamically pulled from `GET /v1/models` with live availability, worker counts, context window sizes, and market-indexed `$ / 1M` token pricing. Swap models mid-conversation without losing chat history.
+- **NCX Cloud & On-Premises Support**:
+  - **Cloud Profiles**: Connect to official HTTPS `*.ncx.one` gateways (`api.ncx.one`, `api-lon-01.ncx.one` for 600s deep reasoning, `api-us-01.ncx.one`, `api-sgp-01.ncx.one`, and regional edges) with verified TLS strictly enforced.
+  - **On-Prem / LAN Profiles**: Point directly to your local or LAN NCX orchestrator (`http://` or `https://`), with optional authentication, custom PEM Root CA support, and strictly scoped LAN self-signed TLS opt-in.
+- **Full Agent Harness**: Workspace-confined file tools (`read_file`, `list_dir`, `search_files`, `write_file`, `edit_file` with unified diff previews), approval-gated shell execution (`run_command`), Agent / Plan (Read-Only) / Chat modes, and slash commands (`/plan`, `/agent`, `/chat`, `/model`, `/compact`, `/clear`, `/skills`, `/mcp`, `/stats`).
+- **Skills (`SKILL.md`) & Native MCP Client**:
+  - Discover and manage global and workspace `SKILL.md` modules (workspace skills are isolated as untrusted until explicitly approved).
+  - Native JSON-RPC 2.0 **Model Context Protocol (MCP)** client supporting both `stdio` (direct shell-free executable launch with `${keyring:...}` secret resolution) and Streamable HTTP/SSE transports, plus a one-click preset for the official `ncx-mcp` server.
+- **Live NCX Usage, Billing Receipts & Telemetry**:
+  - Account usage queries (`GET /v1/usage?days=N`, `?month=YYYY-MM`, `?from=&to=`).
+  - Per-call billing reconciliation (`GET /v1/usage?request_id=...`) directly from any assistant turn.
+  - Ecosystem telemetry graphs (`GET /v1/stats/metrics`) rendered natively with `egui_plot`, plus live infrastructure health (`GET /api/v1/status`).
+- **Security, Memory & Multi-Threading First**:
+  - `#![forbid(unsafe_code)]` across the entire workspace; API keys stored exclusively in the native OS Credential Manager (`keyring-core` + `zeroize`).
+  - Lazy single-conversation residency, bounded buffers, `Arc<str>` zero-copy sharing, reactive-only repainting, tuned Tokio thread pools, 16ms SSE delta coalescing, and clean zero-zombie shutdown.
+
+---
+
+## Architecture at a Glance
+
+```mermaid
+flowchart LR
+    UI["ncx-gui (Main UI Thread)<br/>eframe / egui 0.38<br/>Dark & Light Themes"] <-->|Bounded mpsc + watch| Actor["ncx-core BackendActor<br/>Tokio Runtime (2–4 Workers)"]
+    Actor --> NCX["Pooled NCX API v4.2.5 Client<br/>rustls • Cloud & On-Prem"]
+    Actor --> Harness["Agent Harness Loop<br/>Approval Broker • 16ms SSE Coalescing"]
+    Harness --> Tools["Confined Workspace Tools<br/>PathGuard • CommandGuard"]
+    Harness --> Skills["Lazy SKILL.md Engine<br/>Workspace Trust Gate"]
+    Harness --> MCP["Native MCP Client<br/>stdio (no shell) • HTTP/SSE"]
+    Actor --> Vault["OS Credential Manager<br/>keyring-core + zeroize"]
+```
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **Rust `1.95+`** (built and verified on `rustc 1.100.0`, Edition 2024)
+- Standard OS graphics libraries (OpenGL / WGL on Windows, Metal/OpenGL on macOS, X11 or Wayland on Linux)
+
+### Build & Run
+
+```bash
+git clone https://github.com/y3tiCrypto/ncx-agent.git
+cd ncx-agent
+cargo run --release --bin ncx-agent
+```
+
+### Configure NCX Cloud or On-Prem
+
+1. Open **Settings** in the left sidebar.
+2. **Cloud**: Select your preferred `*.ncx.one` gateway (default `https://api.ncx.one/v1`), paste your NCX API key (`sk-mf-...` or `sk-ncx-...`), and click **Save Key to Vault** (stored in your OS Credential Manager, never in `config.json`).
+3. **On-Prem / LAN**: Switch to the **NCX On-Prem (LAN)** profile (or create a new one), enter your local orchestrator URL (e.g. `http://192.168.1.50:8080/v1`), optionally configure a custom PEM Root CA or API key, and click **Test Connection**.
+4. Return to **Agent Chat**, open a workspace folder in the sidebar, pick any live model in the composer bar, and start building!
+
+---
+
+## Verification & Quality Gates
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo audit --deny warnings
+```
+
+---
+
+## Documentation
+
+All detailed guides and security documentation live inside [`docs/`](docs/):
+
+| Document | Description |
+|---|---|
+| [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md) | Installation, Cloud & On-Prem setup, OS Credential Manager, and daily workflow |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Crate layout, multi-threading/actor model, memory optimizations, and storage layout |
+| [`docs/NCX_API_INTEGRATION.md`](docs/NCX_API_INTEGRATION.md) | NCX API v4.2.5 endpoints, SSE streaming, reasoning controls, privacy shield, and usage stats |
+| [`docs/SKILLS_AND_MCP.md`](docs/SKILLS_AND_MCP.md) | Writing `SKILL.md` skills, workspace trust model, and configuring `stdio` / HTTP MCP servers |
+| [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) | Threat model, path/command sandboxing, TLS/redirect rules, and prompt-injection defenses |
+| [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md) | Completed post-build codebase Security, CVE, and RCE Audit Report |
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).
