@@ -21,7 +21,7 @@ env:
 jobs:
   lint-and-audit:
     name: Format, Clippy & CVE Audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -30,7 +30,8 @@ jobs:
 
       - name: Install Linux desktop build headers
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
             libx11-dev \
@@ -76,7 +77,7 @@ jobs:
             artifact_name: ncx-agent-windows-x86_64
             binary_name: ncx-agent.exe
           - label: Linux x86_64
-            os: ubuntu-latest
+            os: ubuntu-24.04
             artifact_name: ncx-agent-linux-x86_64
             binary_name: ncx-agent
           - label: macOS ARM64
@@ -93,7 +94,8 @@ jobs:
       - name: Install Linux GUI & keyutils headers
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
             libx11-dev \
