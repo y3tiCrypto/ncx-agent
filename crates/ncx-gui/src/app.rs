@@ -291,6 +291,7 @@ pub struct NcxAgentApp {
     pub skill_source_filter: SkillSourceFilter,
     pub inspected_skill: Option<(PathBuf, String)>,
     pub memories: Vec<MemoryEntry>,
+    pub suggested_memories: Vec<MemoryEntry>,
     pub repo_memory_status: RepoMemoryStatus,
     pub memory_stats: MemoryStats,
     pub last_turn_memory_pinned: usize,
@@ -394,6 +395,7 @@ impl NcxAgentApp {
             skill_source_filter: SkillSourceFilter::All,
             inspected_skill: None,
             memories: Vec::new(),
+            suggested_memories: Vec::new(),
             repo_memory_status: RepoMemoryStatus::None,
             memory_stats: MemoryStats::default(),
             last_turn_memory_pinned: 0,
@@ -479,6 +481,7 @@ impl NcxAgentApp {
             skill_source_filter: SkillSourceFilter::All,
             inspected_skill: None,
             memories: Vec::new(),
+            suggested_memories: Vec::new(),
             repo_memory_status: RepoMemoryStatus::None,
             memory_stats: MemoryStats::default(),
             last_turn_memory_pinned: 0,
@@ -1030,6 +1033,20 @@ impl NcxAgentApp {
                 self.memories = entries;
                 self.repo_memory_status = repo_status;
                 self.memory_stats = stats;
+            }
+            CoreEvent::SuggestedMemories(entries) => {
+                for entry in entries {
+                    if self.suggested_memories.len() >= 6 {
+                        break;
+                    }
+                    if !self
+                        .suggested_memories
+                        .iter()
+                        .any(|e| e.title.eq_ignore_ascii_case(&entry.title))
+                    {
+                        self.suggested_memories.push(entry);
+                    }
+                }
             }
             CoreEvent::TurnMemoryMetrics {
                 pinned_count,

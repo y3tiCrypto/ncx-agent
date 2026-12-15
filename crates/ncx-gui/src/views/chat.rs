@@ -45,6 +45,7 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
                     render_pending_approval_card(app, ui);
+                    render_suggested_memories_bar(app, ui, col_w);
                     render_queued_messages_tray(app, ui, col_w);
                     render_floating_composer(app, ui, col_w);
                 });
@@ -111,6 +112,137 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
     }
 
     render_model_picker_modal(app, ui.ctx());
+}
+
+fn render_suggested_memories_bar(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
+    if app.suggested_memories.is_empty() {
+        return;
+    }
+    let p = app.palette;
+    let mut save_all = false;
+    let mut dismiss_all = false;
+    let mut save_single_idx: Option<usize> = None;
+    let mut dismiss_single_idx: Option<usize> = None;
+
+    Frame::NONE
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.0, p.accent_card_border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width((col_w - 24.0).max(200.0));
+            ui.horizontal(|ui| {
+                paint_icon(ui, Icon::Bookmark, 13.0, p.accent);
+                ui.label(
+                    RichText::new(format!(
+                        "Suggested Memories ({})",
+                        app.suggested_memories.len()
+                    ))
+                    .size(12.5)
+                    .strong()
+                    .color(p.text_primary),
+                );
+                ui.label(
+                    RichText::new("Confirm before saving after external data")
+                        .size(11.0)
+                        .color(p.text_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(styled_button(
+                            &p,
+                            "Dismiss",
+                            ButtonTone::Secondary,
+                            72.0,
+                            BTN_HEIGHT_SM,
+                        ))
+                        .clicked()
+                    {
+                        dismiss_all = true;
+                    }
+                    if ui
+                        .add(styled_button(
+                            &p,
+                            "Save All",
+                            ButtonTone::Primary,
+                            76.0,
+                            BTN_HEIGHT_SM,
+                        ))
+                        .clicked()
+                    {
+                        save_all = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            for (idx, mem) in app.suggested_memories.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let lbl_w = (ui.available_width() - 128.0).max(140.0);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(lbl_w);
+                        ui.horizontal_wrapped(|ui| {
+                            pill_badge(ui, mem.category.label(), p.bg_elevated, p.accent);
+                            ui.label(
+                                RichText::new(&mem.title)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&mem.content)
+                                    .size(11.5)
+                                    .color(p.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(styled_button(
+                                &p,
+                                "×",
+                                ButtonTone::Secondary,
+                                28.0,
+                                BTN_HEIGHT_SM,
+                            ))
+                            .clicked()
+                        {
+                            dismiss_single_idx = Some(idx);
+                        }
+                        if ui
+                            .add(styled_button(
+                                &p,
+                                "Save",
+                                ButtonTone::AccentSoft,
+                                56.0,
+                                BTN_HEIGHT_SM,
+                            ))
+                            .clicked()
+                        {
+                            save_single_idx = Some(idx);
+                        }
+                    });
+                });
+                if idx + 1 < app.suggested_memories.len() {
+                    ui.add_space(4.0);
+                }
+            }
+        });
+    ui.add_space(8.0);
+
+    if save_all {
+        let all = std::mem::take(&mut app.suggested_memories);
+        app.send(UiCommand::SaveSuggestedMemories(all));
+    } else if dismiss_all {
+        app.suggested_memories.clear();
+    } else if let Some(i) = save_single_idx {
+        let item = app.suggested_memories.remove(i);
+        app.send(UiCommand::SaveSuggestedMemories(vec![item]));
+    } else if let Some(i) = dismiss_single_idx {
+        app.suggested_memories.remove(i);
+    }
 }
 
 fn render_empty_hero(

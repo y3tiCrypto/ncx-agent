@@ -1,5 +1,8 @@
+pub mod auto_capture;
 pub mod search;
 pub mod store;
+
+pub use auto_capture::AutoCaptureOutcome;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

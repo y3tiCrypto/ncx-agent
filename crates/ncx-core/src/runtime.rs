@@ -21,11 +21,15 @@ use crate::crypto::{get_or_create_local_master_key, try_get_local_master_key};
 use crate::diagnostics::append_rotating_log;
 use crate::error::{NcxError, Result};
 use crate::mcp::{McpManager, McpServerSnapshot, NcxSdkUpdateStatus, check_ncx_sdk_update};
+use crate::memory::auto_capture::{
+    capture_mcp_server_connected, capture_skill_created, capture_skill_imported,
+    distill_turn_memories,
+};
 use crate::memory::search::assemble_turn_memory;
 use crate::memory::store::inspect_repo_memory_file;
 use crate::memory::{
     MemoryCategory, MemoryEntry, MemoryScope, MemoryStats, RecalledMemoryBundle, RepoMemoryStatus,
-    sanitize_memory_text,
+    is_near_duplicate, sanitize_memory_text,
 };
 use crate::ncx::{
     ConnectionProbe, ModelInfo, NcxClient, PlatformStatusResponse, ReceiptLookup, ResponseMeta,
@@ -161,6 +165,7 @@ pub enum UiCommand {
     InspectSkill(PathBuf),
     RefreshMemories,
     UpsertMemory(MemoryEntry),
+    SaveSuggestedMemories(Vec<MemoryEntry>),
     DeleteMemory {
         scope: MemoryScope,
         id: Uuid,
@@ -281,6 +286,7 @@ pub enum CoreEvent {
         repo_status: RepoMemoryStatus,
         stats: MemoryStats,
     },
+    SuggestedMemories(Vec<MemoryEntry>),
     TurnMemoryMetrics {
         pinned_count: usize,
         recalled_count: usize,
@@ -624,6 +630,22 @@ impl BackendActor {
                 match result {
                     Ok(outcome) => {
                         let outcome = *outcome;
+                        let last_user_prompt = if self.active_conversation.id == conversation_id {
+                            self.active_conversation
+                                .turns
+                                .iter()
+                                .rev()
+                                .find_map(|t| match t {
+                                    ConversationTurn::User { content, .. } => Some(content.clone()),
+                                    _ => None,
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        let tool_invocations_for_mem = outcome.tool_invocations.clone();
+                        let files_changed_for_mem = outcome.files_changed.clone();
+                        let saw_untrusted = outcome.saw_untrusted_tool_output;
                         if self.active_conversation.id == conversation_id {
                             if let Some(ConversationTurn::Assistant(a)) = self
                                 .active_conversation
@@ -671,6 +693,26 @@ impl BackendActor {
                         self.bridge.emit_async(turn_mem_metrics).await;
                         if memories_mutated {
                             self.refresh_memories().await;
+                        }
+                        // Opt-in Auto-Populating Persistent Memory distillation (strictly zero-op when Off).
+                        if !was_interrupted && self.config.memory.enabled {
+                            let distilled = distill_turn_memories(
+                                &self.config.memory,
+                                self.config.workspace_path.is_some(),
+                                &last_user_prompt,
+                                &tool_invocations_for_mem,
+                                files_changed_for_mem.as_ref(),
+                                saw_untrusted,
+                                &self.memories,
+                            );
+                            if !distilled.auto_save.is_empty() {
+                                self.auto_persist_memories(distilled.auto_save, true).await;
+                            }
+                            if !distilled.suggested.is_empty() {
+                                self.bridge
+                                    .emit_async(CoreEvent::SuggestedMemories(distilled.suggested))
+                                    .await;
+                            }
                         }
                         self.bridge
                             .emit_async(CoreEvent::ConversationSummaries(self.summaries.clone()))
@@ -1078,8 +1120,11 @@ impl BackendActor {
                     self.storage.global_skills_dir()
                 };
 
+                let slug_c = slug.clone();
+                let name_c = name.clone();
+                let desc_c = description.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    create_skill(&target_root, &slug, &name, &description, &body)
+                    create_skill(&target_root, &slug_c, &name_c, &desc_c, &body)
                 })
                 .await;
 
@@ -1090,6 +1135,15 @@ impl BackendActor {
                             self.save_config_async().await;
                         }
                         self.refresh_skills().await;
+                        if let Some(mem) = capture_skill_created(
+                            self.config.memory.enabled,
+                            workspace,
+                            &slug,
+                            &name,
+                            &description,
+                        ) {
+                            self.auto_persist_memories(vec![mem], false).await;
+                        }
                         self.bridge
                             .emit_async(CoreEvent::Toast {
                                 level: ToastLevel::Success,
@@ -1148,6 +1202,13 @@ impl BackendActor {
                             self.save_config_async().await;
                         }
                         self.refresh_skills().await;
+                        if let Some(mem) = capture_skill_imported(
+                            self.config.memory.enabled,
+                            workspace,
+                            &display_name,
+                        ) {
+                            self.auto_persist_memories(vec![mem], false).await;
+                        }
                         self.bridge
                             .emit_async(CoreEvent::Toast {
                                 level: ToastLevel::Success,
@@ -1251,6 +1312,11 @@ impl BackendActor {
                             })
                             .await;
                     }
+                }
+            }
+            UiCommand::SaveSuggestedMemories(entries) => {
+                if !entries.is_empty() {
+                    self.auto_persist_memories(entries, true).await;
                 }
             }
             UiCommand::DeleteMemory { scope, id } => {
@@ -1412,6 +1478,25 @@ impl BackendActor {
                 self.publish_status().await;
                 match res {
                     Ok(()) => {
+                        if self.config.memory.enabled {
+                            let tool_names: Vec<String> = {
+                                let guard = self.mcp.read().await;
+                                guard
+                                    .snapshots()
+                                    .into_iter()
+                                    .find(|s| s.config.name == name)
+                                    .map(|s| s.tools.into_iter().map(|t| t.name).collect())
+                                    .unwrap_or_default()
+                            };
+                            if let Some(mem) = capture_mcp_server_connected(
+                                true,
+                                self.config.workspace_path.is_some(),
+                                &name,
+                                &tool_names,
+                            ) {
+                                self.auto_persist_memories(vec![mem], false).await;
+                            }
+                        }
                         self.bridge
                             .emit_async(CoreEvent::Toast {
                                 level: ToastLevel::Success,
@@ -2438,6 +2523,65 @@ impl BackendActor {
         .await
         .ok()
         .flatten()
+    }
+
+    async fn auto_persist_memories(&mut self, entries: Vec<MemoryEntry>, emit_toast: bool) {
+        if !self.config.memory.enabled || entries.is_empty() {
+            return;
+        }
+        let mut to_save: Vec<MemoryEntry> = Vec::new();
+        for mut cand in entries {
+            if cand.scope == MemoryScope::Workspace && self.config.workspace_path.is_none() {
+                cand.scope = MemoryScope::Global;
+            }
+            cand.sanitize();
+            if cand.content.trim().is_empty() {
+                continue;
+            }
+            let dup = self
+                .memories
+                .iter()
+                .chain(to_save.iter())
+                .any(|existing| is_near_duplicate(existing, &cand));
+            if !dup {
+                to_save.push(cand);
+            }
+        }
+        if to_save.is_empty() {
+            return;
+        }
+        let storage = self.storage.clone();
+        let ws = self.config.workspace_path.clone();
+        let key = self.resolve_memory_master_key(true).await;
+        let saved_count = tokio::task::spawn_blocking(move || -> usize {
+            let Ok(store) = storage.memory_store() else {
+                return 0;
+            };
+            let mut count = 0usize;
+            for entry in to_save {
+                if store
+                    .upsert_entry(entry, ws.as_deref(), key.as_deref())
+                    .is_ok()
+                {
+                    count += 1;
+                }
+            }
+            count
+        })
+        .await
+        .unwrap_or(0);
+
+        if saved_count > 0 {
+            self.refresh_memories().await;
+            if emit_toast {
+                self.bridge
+                    .emit_async(CoreEvent::Toast {
+                        level: ToastLevel::Info,
+                        message: format!("Saved {saved_count} item(s) to Persistent Memory."),
+                    })
+                    .await;
+            }
+        }
     }
 
     async fn refresh_memories(&mut self) {

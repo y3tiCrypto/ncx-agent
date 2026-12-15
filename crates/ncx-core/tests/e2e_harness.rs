@@ -1065,3 +1065,99 @@ async fn e2e_chat_mode_exposes_only_web_tools_and_blocks_ssrf_targets() {
     assert!(outcome.tool_invocations[1].output.contains("non-public IP"));
     assert!(outcome.final_content.contains("blocked by the SSRF guard"));
 }
+
+#[test]
+fn e2e_auto_memory_respects_opt_in_and_captures_harness_creations() {
+    use ncx_core::{CoreEvent, NcxRuntime, UiCommand};
+    let base = std::env::temp_dir().join(format!("ncx-e2e-automem-{}", Uuid::new_v4()));
+    let storage = AppStorage::at_dir(base.clone()).unwrap();
+    let vault: Arc<dyn ncx_core::SecretVault> = Arc::new(InMemoryVault::new());
+    let mut rt = NcxRuntime::start(storage, vault, Arc::new(|| {})).unwrap();
+    assert!(rt.send(UiCommand::Bootstrap));
+
+    // Drain until Initialized.
+    let mut active_cfg = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Some(ev) = rt.try_recv_event() {
+            if let CoreEvent::Initialized { config, .. } = ev {
+                active_cfg = Some(*config);
+                break;
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let mut cfg = active_cfg.expect("runtime should initialize");
+    assert!(!cfg.memory.enabled, "Memory MUST start disabled (Opt-In)");
+
+    // 1) Create a skill while Memory is OFF -> strictly ZERO auto-captured memory entries!
+    assert!(rt.send(UiCommand::CreateSkill {
+        workspace: false,
+        slug: "off-skill".to_owned(),
+        name: "Off Skill".to_owned(),
+        description: "Created while memory is disabled".to_owned(),
+        body: "# Steps\n1. Test.".to_owned(),
+    }));
+    assert!(rt.send(UiCommand::RefreshMemories));
+
+    let mut latest_entries = Vec::new();
+    let mut saw_skill_loaded = false;
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline2 {
+        if let Some(ev) = rt.try_recv_event() {
+            match ev {
+                CoreEvent::SkillsLoaded(s) if s.iter().any(|k| &*k.slug == "off-skill") => {
+                    saw_skill_loaded = true;
+                }
+                CoreEvent::MemoriesLoaded { entries, .. } => {
+                    latest_entries = entries;
+                    if saw_skill_loaded {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    assert!(saw_skill_loaded);
+    assert!(
+        latest_entries.is_empty(),
+        "Creating a skill with Memory OFF must NOT write anything to Persistent Memory"
+    );
+
+    // 2) Turn Memory ON, create another skill -> MUST auto-populate Persistent Memory!
+    cfg.memory.enabled = true;
+    assert!(rt.send(UiCommand::SaveConfig(Box::new(cfg))));
+    assert!(rt.send(UiCommand::CreateSkill {
+        workspace: false,
+        slug: "on-skill".to_owned(),
+        name: "On Skill".to_owned(),
+        description: "Created while memory is enabled".to_owned(),
+        body: "# Steps\n1. Verify.".to_owned(),
+    }));
+
+    let mut captured_on_skill = false;
+    let deadline3 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline3 {
+        if let Some(ev) = rt.try_recv_event() {
+            if let CoreEvent::MemoriesLoaded { entries, .. } = ev
+                && entries.iter().any(|e| e.title.contains("On Skill"))
+            {
+                captured_on_skill = true;
+                break;
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    assert!(
+        captured_on_skill,
+        "Creating a skill while Memory is ENABLED must auto-populate Persistent Memory"
+    );
+
+    drop(rt);
+    let _ = fs::remove_dir_all(base);
+}

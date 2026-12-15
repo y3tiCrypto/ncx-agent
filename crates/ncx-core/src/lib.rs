@@ -50,8 +50,8 @@ pub use mcp::{
     ncx_official_mcp_preset, parse_pypi_latest_version,
 };
 pub use memory::{
-    MemoryCategory, MemoryEntry, MemoryScope, MemoryStats, RecalledMemoryBundle, RepoMemoryStatus,
-    compute_context_pin_key, sanitize_memory_text,
+    AutoCaptureOutcome, MemoryCategory, MemoryEntry, MemoryScope, MemoryStats,
+    RecalledMemoryBundle, RepoMemoryStatus, compute_context_pin_key, sanitize_memory_text,
 };
 pub use ncx::{
     ChatCompletionRequest, ChatMessage, ChatMessageContent, ChatStreamEvent, ConnectionProbe,
