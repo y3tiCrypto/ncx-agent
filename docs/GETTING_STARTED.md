@@ -88,8 +88,8 @@ NCX-Agent supports pointing at a private local or LAN NCX orchestrator (such as 
    - `http://192.168.1.50:8080/v1`
    - `https://ncx.internal.corp/v1`
 3. **TLS Certificates (Recommended for HTTPS LAN)**:
-   - Click **Select PEM...** next to **Custom Root CA (PEM)** to pin your organization's internal CA certificate.
-   - Only enable **Allow self-signed TLS certificates** on a trusted, isolated LAN when no CA bundle is available. *(Note: self-signed TLS bypass is structurally impossible on Cloud profiles.)*
+   - Click **Select PEM...** next to **Custom Root CA / Self-Signed Cert (PEM)** to trust your organization's internal CA bundle or self-signed server `.pem`/`.crt` certificate with full X.509 cryptographic validation.
+   - Optionally set a **TLS Leaf SHA-256 Pin** and **Allowed Hosts Policy** for strict enterprise confinement. *(TLS certificate validation is never disabled on any profile.)*
 4. **Authentication**:
    - If your LAN orchestrator requires an API key, save it via **Save Key to Vault**.
    - If your LAN orchestrator runs unauthenticated on a private subnet, leave **Allow unauthenticated LAN requests** checked.

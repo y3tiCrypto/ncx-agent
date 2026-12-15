@@ -51,7 +51,6 @@ fn mock_on_prem(base_url: String) -> ConnectionProfile {
         kind: ProfileKind::OnPrem {
             base_url,
             custom_ca_pem_path: None,
-            allow_insecure_tls: false,
             auth_optional: true,
             tls_pin_sha256: None,
             allowed_hosts: Vec::new(),

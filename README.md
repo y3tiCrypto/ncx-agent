@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/CHANGE_LOG.md"><img src="https://img.shields.io/badge/Version-v1.0.8-4F7DF3.svg" alt="Version v1.0.8" /></a>
+  <a href="docs/CHANGE_LOG.md"><img src="https://img.shields.io/badge/Version-v1.0.9-4F7DF3.svg" alt="Version v1.0.9" /></a>
   <a href="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml"><img src="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml"><img src="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024%20Edition-orange.svg" alt="Rust 2024" /></a>
@@ -26,7 +26,7 @@
 - **Live On-the-Fly Model Switching**: Models are dynamically pulled from `GET /v1/models` with live availability, worker counts, context window sizes, and market-indexed `$ / 1M` token pricing. Swap models mid-conversation without losing chat history.
 - **NCX Cloud & On-Premises Support**:
   - **Cloud Profiles**: Connect to official HTTPS `*.ncx.one` gateways (`api.ncx.one`, `api-lon-01.ncx.one` for 600s deep reasoning, `api-us-01.ncx.one`, `api-sgp-01.ncx.one`, and regional edges) with verified TLS strictly enforced.
-  - **On-Prem / LAN Profiles**: Point directly to your local or LAN NCX orchestrator (`http://` or `https://`), with optional authentication, custom PEM Root CA support, and strictly scoped LAN self-signed TLS opt-in.
+  - **On-Prem / LAN Profiles**: Point directly to your local or LAN NCX orchestrator (`http://` or `https://`), with optional authentication, verified custom Root CA / self-signed PEM certificate bundle loading, strict `allowed_hosts` allowlisting, and optional SHA-256 leaf pinning (TLS certificate verification is never disabled).
 - **Full Agent Harness**: Workspace-confined file tools (`read_file`, `list_dir`, `search_files`, `write_file`, `edit_file` with unified diff previews), approval-gated shell execution (`run_command`), Agent / Plan (Read-Only) / Chat modes, and slash commands (`/plan`, `/agent`, `/chat`, `/model`, `/compact`, `/clear`, `/skills`, `/mcp`, `/stats`).
 - **Skills (`SKILL.md`) & Native MCP Client**:
   - Discover and manage global and workspace `SKILL.md` modules (workspace skills are isolated as untrusted until explicitly approved).

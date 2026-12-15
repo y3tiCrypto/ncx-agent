@@ -50,7 +50,7 @@ All built-in file tools (`read_file`, `list_dir`, `search_files`, `write_file`, 
 
 ### Network, Post-Quantum TLS, Updater & Redirect Isolation
 - **Cloud Profiles**: Strictly require `https://` to `ncx.one` or `*.ncx.one`, strictly forbid embedded URL credentials, prefer NIST FIPS 203 **`X25519MLKEM768`** hybrid PQ-TLS 1.3, and structurally cannot disable TLS certificate validation.
-- **On-Prem Profiles**: Custom Root CA PEM, optional strict `allowed_hosts` allowlist, optional leaf `tls_pin_sha256` certificate pinning, and explicit LAN self-signed TLS opt-in are isolated strictly to `OnPrem` profiles.
+- **On-Prem Profiles**: Custom Root CA / self-signed PEM certificate bundles (`from_pem_bundle`), optional strict `allowed_hosts` allowlist, and optional leaf `tls_pin_sha256` certificate pinning are supported on `OnPrem` profiles while **unconditionally enforcing X.509 TLS certificate validation** (`danger_accept_invalid_certs` is never called anywhere in the codebase — zero CWE-295 bypass paths).
 - **Cloud-Only Hybrid PQ Auto-Updater**: Strictly short-circuits (`DisabledOnPrem`, zero outbound traffic) on all On-Prem profiles; signed release manifests verify **BOTH** `Ed25519` (`verify_strict`) and NIST FIPS 204 `ML-DSA-65` over domain-separated `SHA-512` with SemVer anti-downgrade and GitHub URL pinning.
 - **Redirect Blocking**: `redirect::Policy::none()` is enforced on all NCX API, updater, and MCP HTTP clients so a 30x redirect can never forward `Authorization: Bearer` tokens to an attacker-controlled host.
 - **Zero-Network Markdown**: `egui_commonmark` is compiled without `fetch` or `load-images`, ensuring LLM outputs cannot trigger silent outbound HTTP requests or read local `file://` assets.

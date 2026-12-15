@@ -960,7 +960,6 @@ fn render_connection_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut 
                         ProfileKind::OnPrem {
                             base_url: app.new_profile_url.trim().to_owned(),
                             custom_ca_pem_path: None,
-                            allow_insecure_tls: false,
                             auth_optional: true,
                             tls_pin_sha256: None,
                             allowed_hosts: Vec::new(),
@@ -1090,7 +1089,6 @@ fn render_connection_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut 
                 ProfileKind::OnPrem {
                     base_url,
                     custom_ca_pem_path,
-                    allow_insecure_tls,
                     auth_optional,
                     tls_pin_sha256,
                     allowed_hosts,
@@ -1115,11 +1113,14 @@ fn render_connection_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut 
                     setting_row(
                         ui,
                         &p,
-                        "Custom Root CA (PEM)",
+                        "Custom Root CA / Self-Signed Cert (PEM)",
                         &custom_ca_pem_path
                             .as_ref()
                             .map(|pb| pb.display().to_string())
-                            .unwrap_or_else(|| "Using OS System Trust Store".to_owned()),
+                            .unwrap_or_else(|| {
+                                "Using OS System Trust Store (select internal CA or self-signed .pem/.crt for private HTTPS)"
+                                    .to_owned()
+                            }),
                         |ui| {
                             if custom_ca_pem_path.is_some() && ui.button("Clear").clicked() {
                                 *custom_ca_pem_path = None;
@@ -1144,24 +1145,6 @@ fn render_connection_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut 
                         .changed()
                     {
                         *config_dirty = true;
-                    }
-                    if ui
-                        .checkbox(
-                            allow_insecure_tls,
-                            "Allow self-signed TLS certificates (isolated LAN only)",
-                        )
-                        .changed()
-                    {
-                        *config_dirty = true;
-                    }
-                    if *allow_insecure_tls {
-                        ui.label(
-                            RichText::new(
-                                "Warning: TLS certificate verification is disabled for this On-Prem profile.",
-                            )
-                            .size(11.5)
-                            .color(p.warning),
-                        );
                     }
                     ui.add_space(8.0);
                     hairline_divider(ui, &p);

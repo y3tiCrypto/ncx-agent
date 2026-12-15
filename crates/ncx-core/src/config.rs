@@ -190,10 +190,8 @@ pub enum ProfileKind {
     OnPrem {
         /// Local or LAN NCX orchestrator URL (e.g. `http://192.168.1.50:8080/v1`).
         base_url: String,
-        /// Optional path to a custom PEM Root CA certificate for internal TLS.
+        /// Optional path to a custom PEM Root CA or self-signed server certificate for verified internal HTTPS.
         custom_ca_pem_path: Option<PathBuf>,
-        /// Explicit opt-in for self-signed TLS on LAN. Strictly forbidden for Cloud profiles.
-        allow_insecure_tls: bool,
         /// Whether unauthenticated calls are permitted if no API key is configured.
         auth_optional: bool,
         /// Optional SHA-256 hex digest pinning the leaf TLS certificate for enterprise On-Prem.
@@ -230,7 +228,6 @@ impl ConnectionProfile {
             kind: ProfileKind::OnPrem {
                 base_url: "http://127.0.0.1:8080/v1".to_owned(),
                 custom_ca_pem_path: None,
-                allow_insecure_tls: false,
                 auth_optional: true,
                 tls_pin_sha256: None,
                 allowed_hosts: Vec::new(),
@@ -555,7 +552,6 @@ mod tests {
             kind: ProfileKind::OnPrem {
                 base_url: "http://user:pass@192.168.1.50:8080/v1".to_owned(),
                 custom_ca_pem_path: None,
-                allow_insecure_tls: false,
                 auth_optional: true,
                 tls_pin_sha256: None,
                 allowed_hosts: Vec::new(),
@@ -575,7 +571,6 @@ mod tests {
             kind: ProfileKind::OnPrem {
                 base_url: "file:///etc/passwd".to_owned(),
                 custom_ca_pem_path: None,
-                allow_insecure_tls: false,
                 auth_optional: true,
                 tls_pin_sha256: None,
                 allowed_hosts: Vec::new(),
@@ -592,7 +587,6 @@ mod tests {
             kind: ProfileKind::OnPrem {
                 base_url: "https://rogue.lan:8443/v1".to_owned(),
                 custom_ca_pem_path: None,
-                allow_insecure_tls: false,
                 auth_optional: false,
                 tls_pin_sha256: None,
                 allowed_hosts: vec!["ncx-gpu.corp.local".to_owned()],
@@ -606,12 +600,28 @@ mod tests {
             kind: ProfileKind::OnPrem {
                 base_url: "https://ncx-gpu.corp.local:8443/v1".to_owned(),
                 custom_ca_pem_path: None,
-                allow_insecure_tls: false,
                 auth_optional: false,
                 tls_pin_sha256: Some("not-hex".to_owned()),
                 allowed_hosts: vec!["ncx-gpu.corp.local".to_owned()],
             },
         };
         assert!(bad_pin.validated_base_url().is_err());
+    }
+
+    #[test]
+    fn legacy_allow_insecure_tls_config_field_is_safely_ignored() {
+        let legacy_json = r#"{
+            "id": "00000000-0000-0000-0000-000000000001",
+            "name": "Legacy LAN",
+            "kind": {
+                "kind": "on_prem",
+                "base_url": "https://192.168.1.50:8443/v1",
+                "custom_ca_pem_path": null,
+                "allow_insecure_tls": true,
+                "auth_optional": true
+            }
+        }"#;
+        let parsed: ConnectionProfile = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.raw_base_url(), "https://192.168.1.50:8443/v1");
     }
 }

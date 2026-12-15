@@ -127,7 +127,6 @@ impl NcxClient {
             ProfileKind::Cloud { .. } => (true, false, None),
             ProfileKind::OnPrem {
                 custom_ca_pem_path,
-                allow_insecure_tls,
                 auth_optional,
                 tls_pin_sha256,
                 ..
@@ -150,13 +149,17 @@ impl NcxClient {
                             ca_path.display()
                         ))
                     })?;
-                    let cert = reqwest::Certificate::from_pem(&pem_bytes).map_err(|e| {
+                    let certs = reqwest::Certificate::from_pem_bundle(&pem_bytes).map_err(|e| {
                         NcxError::Config(format!("invalid PEM CA certificate: {e}"))
                     })?;
-                    builder = builder.add_root_certificate(cert);
-                }
-                if *allow_insecure_tls {
-                    builder = builder.danger_accept_invalid_certs(true);
+                    if certs.is_empty() {
+                        return Err(NcxError::Config(
+                            "PEM file contained no valid X.509 certificates".to_owned(),
+                        ));
+                    }
+                    for cert in certs {
+                        builder = builder.add_root_certificate(cert);
+                    }
                 }
                 let normalized_pin = match tls_pin_sha256.as_deref().map(str::trim) {
                     Some(raw) if !raw.is_empty() => Some(normalize_sha256_pin(raw)?),
@@ -981,7 +984,6 @@ mod tests {
             kind: ProfileKind::OnPrem {
                 base_url,
                 custom_ca_pem_path: None,
-                allow_insecure_tls: false,
                 auth_optional: true,
                 tls_pin_sha256: None,
                 allowed_hosts: Vec::new(),

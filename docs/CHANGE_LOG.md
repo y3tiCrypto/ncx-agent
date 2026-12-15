@@ -8,7 +8,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.0.8` enhancements.
+- Post-`1.0.9` enhancements.
+
+---
+
+## [1.0.9] - 2026-12-15
+
+Security hardening release resolving GitHub CodeQL alert #1 (`rust/disabled-certificate-check`, CWE-295, High) by eliminating `danger_accept_invalid_certs(true)` entirely across all profiles.
+
+### Security
+- **Unconditional TLS Certificate Verification (`crates/ncx-core/src/{ncx/client,config}.rs`, `ncx-gui/src/views/settings.rs`)**:
+  - Removed `danger_accept_invalid_certs(true)` and `allow_insecure_tls` completely so TLS X.509 certificate verification can never be disabled on any Cloud or On-Prem profile (eliminates CWE-295 / CodeQL `rust/disabled-certificate-check`).
+  - Upgraded custom PEM trust loading to `reqwest::Certificate::from_pem_bundle` so On-Prem / LAN users can load full internal CA chains or self-signed server `.pem`/`.crt` certificates with verified TLS 1.3 + optional SHA-256 leaf pinning.
+  - Preserved backward compatibility with legacy `config.json` files (unknown `allow_insecure_tls` JSON keys are safely ignored on load; regression test added).
 
 ---
 
@@ -324,7 +336,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.8...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.9...HEAD
+[1.0.9]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.8...v1.0.9
 [1.0.8]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.7...v1.0.8
 [1.0.7]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.6...v1.0.7
 [1.0.6]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.5...v1.0.6
