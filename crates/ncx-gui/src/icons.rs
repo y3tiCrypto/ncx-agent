@@ -33,6 +33,7 @@ pub enum Icon {
     Check,
     Edit,
     Undo,
+    Bookmark,
 }
 
 /// Allocates a `size x size` rect and paints the requested geometric icon centered inside.
@@ -429,6 +430,18 @@ pub fn draw_icon_in_rect(painter: &egui::Painter, rect: Rect, icon: Icon, color:
             painter.line_segment([tip, pos2(arc_c.x, c.y - s * 0.36)], thin);
             painter.line_segment([tip, pos2(tip.x + s * 0.30, tip.y - s * 0.24)], thin);
             painter.line_segment([tip, pos2(tip.x + s * 0.30, tip.y + s * 0.24)], thin);
+        }
+        Icon::Bookmark => {
+            let l = c.x - s * 0.44;
+            let r = c.x + s * 0.44;
+            let t = c.y - s * 0.62;
+            let b = c.y + s * 0.62;
+            let notch = c.y + s * 0.28;
+            painter.line_segment([pos2(l, t), pos2(r, t)], thin);
+            painter.line_segment([pos2(l, t), pos2(l, b)], thin);
+            painter.line_segment([pos2(r, t), pos2(r, b)], thin);
+            painter.line_segment([pos2(l, b), pos2(c.x, notch)], thin);
+            painter.line_segment([pos2(r, b), pos2(c.x, notch)], thin);
         }
     }
 }

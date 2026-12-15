@@ -82,6 +82,14 @@ impl AppStorage {
         self.base_dir.join("logs")
     }
 
+    pub fn memory_dir(&self) -> PathBuf {
+        self.base_dir.join("memory")
+    }
+
+    pub fn memory_store(&self) -> Result<crate::memory::store::MemoryStore> {
+        crate::memory::store::MemoryStore::new(&self.base_dir)
+    }
+
     pub fn config_path(&self) -> PathBuf {
         self.base_dir.join("config.json")
     }
@@ -275,9 +283,9 @@ impl AppStorage {
         Ok(count)
     }
 
-    /// Deletes all saved conversations, index files, and rotating diagnostic logs locally.
+    /// Deletes all saved conversations, persistent memories, index files, and rotating diagnostic logs locally.
     pub fn wipe_all_local_data(&self) -> Result<()> {
-        for dir in [self.conversations_dir(), self.logs_dir()] {
+        for dir in [self.conversations_dir(), self.logs_dir(), self.memory_dir()] {
             if dir.exists() {
                 let _ = fs::remove_dir_all(&dir);
                 let _ = fs::create_dir_all(&dir);

@@ -7,8 +7,9 @@ use egui::{CornerRadius, Frame, Margin, RichText, Stroke};
 use egui_commonmark::CommonMarkCache;
 use ncx_core::{
     AppConfig, ApprovalRequest, ConnectionProbe, ConnectionStatusSnapshot, Conversation,
-    ConversationSummary, ConversationTurn, CoreEvent, GitRepoStatus, McpServerSnapshot, ModelInfo,
-    NcxRuntime, PlatformStatusResponse, PromptAttachment, QueuedPrompt, ReceiptLookup,
+    ConversationSummary, ConversationTurn, CoreEvent, GitRepoStatus, McpServerSnapshot,
+    MemoryCategory, MemoryEntry, MemoryScope, MemoryStats, ModelInfo, NcxRuntime,
+    PlatformStatusResponse, PromptAttachment, QueuedPrompt, ReceiptLookup, RepoMemoryStatus,
     SkillSummary, StatsMetricsResponse, ThemeMode, ToastLevel, UiCommand, UpdateCheckOutcome,
     UsageQuery, UsageReport,
 };
@@ -20,9 +21,80 @@ use crate::views;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
     Chat,
+    Memory,
     Skills,
     Mcp,
     Usage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryScopeFilter {
+    All,
+    Workspace,
+    Global,
+}
+
+pub struct MemoryUiState {
+    pub scope_filter: MemoryScopeFilter,
+    pub search_query: String,
+    pub editor_open: bool,
+    pub editing_id: Option<Uuid>,
+    pub draft_scope: MemoryScope,
+    pub draft_category: MemoryCategory,
+    pub draft_title: String,
+    pub draft_content: String,
+    pub draft_tags_csv: String,
+    pub draft_pinned: bool,
+}
+
+impl Default for MemoryUiState {
+    fn default() -> Self {
+        Self {
+            scope_filter: MemoryScopeFilter::All,
+            search_query: String::new(),
+            editor_open: false,
+            editing_id: None,
+            draft_scope: MemoryScope::Workspace,
+            draft_category: MemoryCategory::Fact,
+            draft_title: String::new(),
+            draft_content: String::new(),
+            draft_tags_csv: String::new(),
+            draft_pinned: false,
+        }
+    }
+}
+
+impl MemoryUiState {
+    pub fn open_new(&mut self, has_workspace: bool) {
+        self.editor_open = true;
+        self.editing_id = None;
+        self.draft_scope = if has_workspace {
+            MemoryScope::Workspace
+        } else {
+            MemoryScope::Global
+        };
+        self.draft_category = MemoryCategory::Fact;
+        self.draft_title.clear();
+        self.draft_content.clear();
+        self.draft_tags_csv.clear();
+        self.draft_pinned = false;
+    }
+
+    pub fn open_edit(&mut self, entry: &MemoryEntry) {
+        self.editor_open = true;
+        self.editing_id = Some(entry.id);
+        self.draft_scope = entry.scope;
+        self.draft_category = entry.category;
+        self.draft_title = entry.title.clone();
+        self.draft_content = entry.content.clone();
+        self.draft_tags_csv = entry.tags.join(", ");
+        self.draft_pinned = entry.pinned;
+    }
+
+    pub fn close_editor(&mut self) {
+        self.editor_open = false;
+        self.editing_id = None;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -154,6 +226,14 @@ pub struct NcxAgentApp {
     pub active_conversation: Conversation,
     pub skills: Vec<SkillSummary>,
     pub inspected_skill: Option<(PathBuf, String)>,
+    pub memories: Vec<MemoryEntry>,
+    pub repo_memory_status: RepoMemoryStatus,
+    pub memory_stats: MemoryStats,
+    pub last_turn_memory_pinned: usize,
+    pub last_turn_memory_recalled: usize,
+    pub session_folded_tokens_saved: u64,
+    pub session_recall_tokens_saved: u64,
+    pub memory_ui: MemoryUiState,
     pub mcp_servers: Vec<McpServerSnapshot>,
     pub pending_approvals: Vec<ApprovalRequest>,
     pub queued_prompts: Vec<QueuedPrompt>,
@@ -233,6 +313,14 @@ impl NcxAgentApp {
             active_conversation: Conversation::new(),
             skills: Vec::new(),
             inspected_skill: None,
+            memories: Vec::new(),
+            repo_memory_status: RepoMemoryStatus::None,
+            memory_stats: MemoryStats::default(),
+            last_turn_memory_pinned: 0,
+            last_turn_memory_recalled: 0,
+            session_folded_tokens_saved: 0,
+            session_recall_tokens_saved: 0,
+            memory_ui: MemoryUiState::default(),
             mcp_servers: Vec::new(),
             pending_approvals: Vec::new(),
             queued_prompts: Vec::new(),
@@ -296,6 +384,14 @@ impl NcxAgentApp {
             active_conversation: Conversation::new(),
             skills: Vec::new(),
             inspected_skill: None,
+            memories: Vec::new(),
+            repo_memory_status: RepoMemoryStatus::None,
+            memory_stats: MemoryStats::default(),
+            last_turn_memory_pinned: 0,
+            last_turn_memory_recalled: 0,
+            session_folded_tokens_saved: 0,
+            session_recall_tokens_saved: 0,
+            memory_ui: MemoryUiState::default(),
             mcp_servers: Vec::new(),
             pending_approvals: Vec::new(),
             queued_prompts: Vec::new(),
@@ -396,7 +492,14 @@ impl NcxAgentApp {
             .filter(|s| s.trusted && s.enabled)
             .count();
         let mcp_tools: usize = self.mcp_servers.iter().map(|s| s.tools.len()).sum();
-        ncx_core::estimate_conversation_budget(
+        let mem_tokens = if self.config.memory.enabled {
+            self.memory_stats
+                .pinned_tokens
+                .min(self.config.memory.budget_preset.pinned_limit_tokens())
+        } else {
+            0
+        };
+        ncx_core::estimate_conversation_budget_with_memory(
             &self.active_conversation,
             &self.composer_text,
             &self.pending_attachments,
@@ -404,6 +507,8 @@ impl NcxAgentApp {
             self.config.inference.num_ctx,
             active_skills,
             mcp_tools,
+            mem_tokens,
+            self.config.memory.fold_stale_tool_outputs,
         )
     }
 
@@ -683,6 +788,30 @@ impl NcxAgentApp {
             CoreEvent::SkillContentLoaded { path, content } => {
                 self.inspected_skill = Some((path, content));
             }
+            CoreEvent::MemoriesLoaded {
+                entries,
+                repo_status,
+                stats,
+            } => {
+                self.memories = entries;
+                self.repo_memory_status = repo_status;
+                self.memory_stats = stats;
+            }
+            CoreEvent::TurnMemoryMetrics {
+                pinned_count,
+                recalled_count,
+                folded_tokens_saved,
+                recall_tokens_saved,
+            } => {
+                self.last_turn_memory_pinned = pinned_count;
+                self.last_turn_memory_recalled = recalled_count;
+                self.session_folded_tokens_saved = self
+                    .session_folded_tokens_saved
+                    .saturating_add(folded_tokens_saved);
+                self.session_recall_tokens_saved = self
+                    .session_recall_tokens_saved
+                    .saturating_add(recall_tokens_saved);
+            }
             CoreEvent::McpSnapshots(snaps) => {
                 self.mcp_servers = snaps;
             }
@@ -717,9 +846,16 @@ impl NcxAgentApp {
                 self.markdown_cache = CommonMarkCache::default();
                 self.queued_prompts.clear();
                 self.pending_attachments.clear();
+                self.memories.clear();
+                self.memory_stats = MemoryStats::default();
+                self.session_folded_tokens_saved = 0;
+                self.session_recall_tokens_saved = 0;
+                self.last_turn_memory_pinned = 0;
+                self.last_turn_memory_recalled = 0;
                 self.confirm_wipe_local_data = false;
             }
             CoreEvent::NavigateToTab(tab) => match tab {
+                "memory" => self.active_tab = ActiveTab::Memory,
                 "skills" => self.active_tab = ActiveTab::Skills,
                 "mcp" => self.active_tab = ActiveTab::Mcp,
                 "usage" => self.open_usage_and_fetch(),
@@ -908,6 +1044,7 @@ impl eframe::App for NcxAgentApp {
                 // Central View Content
                 match self.active_tab {
                     ActiveTab::Chat => views::chat::show(self, ui),
+                    ActiveTab::Memory => views::memory::show(self, ui),
                     ActiveTab::Skills => views::skills::show(self, ui),
                     ActiveTab::Mcp => views::mcp::show(self, ui),
                     ActiveTab::Usage => views::usage::show(self, ui),

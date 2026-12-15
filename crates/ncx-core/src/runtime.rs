@@ -8,6 +8,7 @@ use tokio::sync::{RwLock, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::agent::{
     AgentEventSink, AgentTurnConfig, ApprovalBroker, CheckpointStore, Conversation,
@@ -19,6 +20,12 @@ use crate::crypto::{get_or_create_local_master_key, try_get_local_master_key};
 use crate::diagnostics::append_rotating_log;
 use crate::error::{NcxError, Result};
 use crate::mcp::{McpManager, McpServerSnapshot};
+use crate::memory::search::assemble_turn_memory;
+use crate::memory::store::inspect_repo_memory_file;
+use crate::memory::{
+    MemoryCategory, MemoryEntry, MemoryScope, MemoryStats, RecalledMemoryBundle, RepoMemoryStatus,
+    sanitize_memory_text,
+};
 use crate::ncx::{
     ConnectionProbe, ModelInfo, NcxClient, PlatformStatusResponse, ReceiptLookup, ResponseMeta,
     StatsMetricsResponse, TokenUsage, UsageQuery, UsageReport,
@@ -145,6 +152,26 @@ pub enum UiCommand {
         body: String,
     },
     InspectSkill(PathBuf),
+    RefreshMemories,
+    UpsertMemory(MemoryEntry),
+    DeleteMemory {
+        scope: MemoryScope,
+        id: Uuid,
+    },
+    ToggleMemoryPin {
+        scope: MemoryScope,
+        id: Uuid,
+        pinned: bool,
+    },
+    TrustWorkspaceMemoryFile(PathBuf),
+    ExportMemories {
+        path: PathBuf,
+        markdown: bool,
+    },
+    ImportMemories {
+        path: PathBuf,
+    },
+    ClearMemories(MemoryScope),
     SaveMcpServers(Vec<McpServerConfig>),
     ConnectMcpServer(String),
     DisconnectMcpServer(String),
@@ -234,6 +261,17 @@ pub enum CoreEvent {
     SkillContentLoaded {
         path: PathBuf,
         content: String,
+    },
+    MemoriesLoaded {
+        entries: Vec<MemoryEntry>,
+        repo_status: RepoMemoryStatus,
+        stats: MemoryStats,
+    },
+    TurnMemoryMetrics {
+        pinned_count: usize,
+        recalled_count: usize,
+        folded_tokens_saved: u64,
+        recall_tokens_saved: u64,
     },
     McpSnapshots(Vec<McpServerSnapshot>),
     NcxMcpInstallFinished(std::result::Result<String, String>),
@@ -404,6 +442,9 @@ struct BackendActor {
     summaries: Vec<ConversationSummary>,
     active_conversation: Conversation,
     skills: Vec<SkillSummary>,
+    memories: Vec<MemoryEntry>,
+    repo_memory_status: RepoMemoryStatus,
+    trusted_repo_memory_body: Option<String>,
     mcp: Arc<RwLock<McpManager>>,
     approvals: Arc<ApprovalBroker>,
     session_approved_tools: Arc<Mutex<HashSet<String>>>,
@@ -439,6 +480,9 @@ impl BackendActor {
             summaries: Vec::new(),
             active_conversation: Conversation::new(),
             skills: Vec::new(),
+            memories: Vec::new(),
+            repo_memory_status: RepoMemoryStatus::None,
+            trusted_repo_memory_body: None,
             mcp,
             approvals: Arc::new(ApprovalBroker::new()),
             session_approved_tools: Arc::new(Mutex::new(HashSet::new())),
@@ -553,6 +597,13 @@ impl BackendActor {
                             self.persist_active_conversation().await;
                         }
                         let was_interrupted = outcome.interrupted;
+                        let memories_mutated = outcome.memories_mutated;
+                        let turn_mem_metrics = CoreEvent::TurnMemoryMetrics {
+                            pinned_count: outcome.memory_pinned_count,
+                            recalled_count: outcome.memory_recalled_count,
+                            folded_tokens_saved: outcome.folded_tokens_saved,
+                            recall_tokens_saved: outcome.recalled_tokens_saved,
+                        };
                         self.bridge
                             .emit_async(CoreEvent::TurnFinished {
                                 conversation_id,
@@ -564,6 +615,10 @@ impl BackendActor {
                                 files_changed: outcome.files_changed,
                             })
                             .await;
+                        self.bridge.emit_async(turn_mem_metrics).await;
+                        if memories_mutated {
+                            self.refresh_memories().await;
+                        }
                         self.bridge
                             .emit_async(CoreEvent::ConversationSummaries(self.summaries.clone()))
                             .await;
@@ -620,12 +675,18 @@ impl BackendActor {
                 let mut cfg = *cfg;
                 cfg.sanitize();
                 let workspace_changed = self.config.workspace_path != cfg.workspace_path;
+                let encrypt_changed =
+                    self.config.encrypt_local_conversations != cfg.encrypt_local_conversations;
                 self.config = cfg;
                 self.save_config_async().await;
                 self.rebuild_client().await;
                 if workspace_changed {
                     self.refresh_skills().await;
+                    self.refresh_memories().await;
                     self.spawn_refresh_workspace_context();
+                } else if encrypt_changed {
+                    self.reencrypt_memories_for_current_policy().await;
+                    self.refresh_memories().await;
                 }
                 self.bridge
                     .emit_async(CoreEvent::ConfigUpdated {
@@ -884,25 +945,7 @@ impl BackendActor {
                 self.approvals.resolve(request_id, decision);
             }
             UiCommand::CompactConversation => {
-                let removed = self.active_conversation.compact();
-                self.persist_active_conversation().await;
-                self.bridge
-                    .emit_async(CoreEvent::ConversationLoaded(Box::new(
-                        self.active_conversation.clone(),
-                    )))
-                    .await;
-                self.bridge
-                    .emit_async(CoreEvent::Toast {
-                        level: ToastLevel::Info,
-                        message: if removed > 0 {
-                            format!(
-                                "Compacted {removed} earlier turns to reclaim memory & context."
-                            )
-                        } else {
-                            "Conversation is already compact.".to_owned()
-                        },
-                    })
-                    .await;
+                self.compact_active_conversation().await;
             }
             UiCommand::RefreshSkills => self.refresh_skills().await,
             UiCommand::TrustWorkspaceSkill(path) => {
@@ -1001,6 +1044,203 @@ impl BackendActor {
                         .await;
                 }
             },
+            UiCommand::RefreshMemories => self.refresh_memories().await,
+            UiCommand::UpsertMemory(mut entry) => {
+                if entry.scope == MemoryScope::Workspace && self.config.workspace_path.is_none() {
+                    entry.scope = MemoryScope::Global;
+                }
+                entry.sanitize();
+                if self.config.memory.hybrid_embeddings_enabled
+                    && let Some(client) = self.client.clone()
+                {
+                    let input = entry.embedding_input_text();
+                    let emb_model = self.config.memory.embedding_model.clone();
+                    let cancel = self.root_cancel.child_token();
+                    if let Ok(mut vecs) = client
+                        .create_embeddings(
+                            &emb_model,
+                            &[input],
+                            self.config.inference.privacy_shield,
+                            Duration::from_secs(6),
+                            &cancel,
+                        )
+                        .await
+                        && let Some(vec) = vecs.pop()
+                    {
+                        entry.embedding = Some(vec);
+                        entry.embedding_model = Some(emb_model);
+                    }
+                }
+                let storage = self.storage.clone();
+                let ws = self.config.workspace_path.clone();
+                let key = self.resolve_memory_master_key(true).await;
+                let res = tokio::task::spawn_blocking(move || {
+                    let store = storage.memory_store()?;
+                    store.upsert_entry(entry, ws.as_deref(), key.as_deref())
+                })
+                .await;
+                match res {
+                    Ok(Ok(saved)) => {
+                        self.refresh_memories().await;
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Success,
+                                message: format!("Saved memory `{}`.", saved.title),
+                            })
+                            .await;
+                    }
+                    Ok(Err(e)) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: format!("Failed saving memory: {e}"),
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: format!("Memory task failed: {e}"),
+                            })
+                            .await;
+                    }
+                }
+            }
+            UiCommand::DeleteMemory { scope, id } => {
+                let storage = self.storage.clone();
+                let ws = self.config.workspace_path.clone();
+                let key = self.resolve_memory_master_key(false).await;
+                let res = tokio::task::spawn_blocking(move || {
+                    let store = storage.memory_store()?;
+                    store.delete_entry(scope, id, ws.as_deref(), key.as_deref())
+                })
+                .await;
+                if let Ok(Ok(true)) = res {
+                    self.refresh_memories().await;
+                    self.bridge
+                        .emit_async(CoreEvent::Toast {
+                            level: ToastLevel::Info,
+                            message: "Memory deleted.".to_owned(),
+                        })
+                        .await;
+                }
+            }
+            UiCommand::ToggleMemoryPin { scope, id, pinned } => {
+                let storage = self.storage.clone();
+                let ws = self.config.workspace_path.clone();
+                let key = self.resolve_memory_master_key(false).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let store = storage.memory_store()?;
+                    store.toggle_pin(scope, id, pinned, ws.as_deref(), key.as_deref())
+                })
+                .await;
+                self.refresh_memories().await;
+            }
+            UiCommand::TrustWorkspaceMemoryFile(path) => {
+                if !self
+                    .config
+                    .memory
+                    .trusted_workspace_memories
+                    .contains(&path)
+                {
+                    self.config.memory.trusted_workspace_memories.push(path);
+                    self.save_config_async().await;
+                }
+                self.refresh_memories().await;
+                self.bridge
+                    .emit_async(CoreEvent::Toast {
+                        level: ToastLevel::Success,
+                        message: "Trusted workspace .ncx-agent/MEMORY.md.".to_owned(),
+                    })
+                    .await;
+            }
+            UiCommand::ExportMemories { path, markdown } => {
+                let entries = self.memories.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::memory::store::MemoryStore::export_memories(&entries, &path, markdown)
+                })
+                .await;
+                match res {
+                    Ok(Ok(n)) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Success,
+                                message: format!("Exported {n} memory entries."),
+                            })
+                            .await;
+                    }
+                    Ok(Err(e)) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: format!("Memory export failed: {e}"),
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: format!("Memory export task failed: {e}"),
+                            })
+                            .await;
+                    }
+                }
+            }
+            UiCommand::ImportMemories { path } => {
+                let storage = self.storage.clone();
+                let ws = self.config.workspace_path.clone();
+                let key = self.resolve_memory_master_key(true).await;
+                let res = tokio::task::spawn_blocking(move || {
+                    let store = storage.memory_store()?;
+                    store.import_memories(&path, ws.as_deref(), key.as_deref())
+                })
+                .await;
+                match res {
+                    Ok(Ok(n)) => {
+                        self.refresh_memories().await;
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Success,
+                                message: format!("Imported {n} sanitized memory entries."),
+                            })
+                            .await;
+                    }
+                    Ok(Err(e)) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: format!("Memory import failed: {e}"),
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: format!("Memory import task failed: {e}"),
+                            })
+                            .await;
+                    }
+                }
+            }
+            UiCommand::ClearMemories(scope) => {
+                let storage = self.storage.clone();
+                let ws = self.config.workspace_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let store = storage.memory_store()?;
+                    store.clear_scope(scope, ws.as_deref())
+                })
+                .await;
+                self.refresh_memories().await;
+                self.bridge
+                    .emit_async(CoreEvent::Toast {
+                        level: ToastLevel::Info,
+                        message: format!("Cleared {} persistent memories.", scope.label()),
+                    })
+                    .await;
+            }
             UiCommand::SaveMcpServers(servers) => {
                 {
                     let mut guard = self.mcp.write().await;
@@ -1225,11 +1465,15 @@ impl BackendActor {
                 let res = tokio::task::spawn_blocking(move || storage.wipe_all_local_data()).await;
                 match res {
                     Ok(Ok(())) => {
+                        self.memories.clear();
+                        self.refresh_memories().await;
                         self.bridge.emit_async(CoreEvent::LocalDataWiped).await;
                         self.bridge
                             .emit_async(CoreEvent::Toast {
                                 level: ToastLevel::Success,
-                                message: "Wiped all local conversations and logs.".to_owned(),
+                                message:
+                                    "Wiped all local conversations, persistent memories, and logs."
+                                        .to_owned(),
                             })
                             .await;
                     }
@@ -1332,6 +1576,7 @@ impl BackendActor {
             })
             .await;
 
+        self.refresh_memories().await;
         self.spawn_refresh_models();
         self.spawn_refresh_workspace_context();
         // Automatically check for updates ONLY on Cloud profiles (zero traffic on On-Prem).
@@ -1588,7 +1833,67 @@ impl BackendActor {
         .await
         .unwrap_or_default();
 
+        let memory_store = self.storage.memory_store().ok();
+        let memory_master_key = self.resolve_memory_master_key(false).await;
+        let turn_cancel = self.root_cancel.child_token();
+
+        let recalled_bundle = if self.config.memory.enabled {
+            let query_embedding = if self.config.memory.hybrid_embeddings_enabled
+                && self
+                    .memories
+                    .iter()
+                    .any(|m| !m.pinned && m.embedding.is_some())
+            {
+                let clean_q = sanitize_memory_text(&trimmed, 512);
+                client
+                    .create_embeddings(
+                        &self.config.memory.embedding_model,
+                        &[clean_q],
+                        self.config.inference.privacy_shield,
+                        Duration::from_secs(3),
+                        &turn_cancel,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|mut v| v.pop())
+            } else {
+                None
+            };
+            let emb_model = if query_embedding.is_some() {
+                Some(self.config.memory.embedding_model.as_str())
+            } else {
+                None
+            };
+            let bundle = assemble_turn_memory(
+                &self.memories,
+                self.trusted_repo_memory_body.as_deref(),
+                &trimmed,
+                &self.active_conversation.touched_files,
+                self.config.memory.budget_preset.pinned_limit_tokens(),
+                self.config.memory.budget_preset.recall_limit_tokens(),
+                query_embedding.as_deref(),
+                emb_model,
+            );
+            if !bundle.recalled_ids.is_empty()
+                && let Some(store_c) = memory_store.clone()
+            {
+                let ids_c = bundle.recalled_ids.clone();
+                let ws_c = self.config.workspace_path.clone();
+                let key_c = memory_master_key.clone();
+                self.tracker.spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        store_c.record_recall_usage(&ids_c, ws_c.as_deref(), key_c.as_deref())
+                    })
+                    .await;
+                });
+            }
+            bundle
+        } else {
+            RecalledMemoryBundle::default()
+        };
+
         let turn_cfg = AgentTurnConfig {
+            profile_id: self.config.active_profile_id,
             model_id: Arc::clone(&model_id),
             supports_system_role,
             agent_mode: self.config.agent_mode,
@@ -1596,9 +1901,12 @@ impl BackendActor {
             inference: self.config.inference.clone(),
             workspace_path: self.config.workspace_path.clone(),
             loaded_skills,
+            memory_config: self.config.memory.clone(),
+            memory_store,
+            memory_master_key,
+            recalled_bundle,
         };
 
-        let turn_cancel = self.root_cancel.child_token();
         self.active_turn_cancel = Some(turn_cancel.clone());
         self.publish_status().await;
 
@@ -1688,18 +1996,93 @@ impl BackendActor {
                     .await;
             }
             SlashCommand::Compact => {
-                let removed = self.active_conversation.compact();
-                self.persist_active_conversation().await;
+                self.compact_active_conversation().await;
+            }
+            SlashCommand::Remember { global, note } => {
+                let scope = if global || self.config.workspace_path.is_none() {
+                    MemoryScope::Global
+                } else {
+                    MemoryScope::Workspace
+                };
+                let title: String = note
+                    .lines()
+                    .next()
+                    .unwrap_or("Saved Note")
+                    .chars()
+                    .take(60)
+                    .collect();
+                let mut entry =
+                    MemoryEntry::new(scope, MemoryCategory::Fact, title, note, Vec::new(), false);
+                if self.config.memory.hybrid_embeddings_enabled
+                    && let Some(client) = self.client.clone()
+                {
+                    let input = entry.embedding_input_text();
+                    let emb_model = self.config.memory.embedding_model.clone();
+                    let cancel = self.root_cancel.child_token();
+                    if let Ok(mut vecs) = client
+                        .create_embeddings(
+                            &emb_model,
+                            &[input],
+                            self.config.inference.privacy_shield,
+                            Duration::from_secs(6),
+                            &cancel,
+                        )
+                        .await
+                        && let Some(vec) = vecs.pop()
+                    {
+                        entry.embedding = Some(vec);
+                        entry.embedding_model = Some(emb_model);
+                    }
+                }
+                let storage = self.storage.clone();
+                let ws = self.config.workspace_path.clone();
+                let key = self.resolve_memory_master_key(true).await;
+                let res = tokio::task::spawn_blocking(move || {
+                    let store = storage.memory_store()?;
+                    store.upsert_entry(entry, ws.as_deref(), key.as_deref())
+                })
+                .await;
+                match res {
+                    Ok(Ok(saved)) => {
+                        self.refresh_memories().await;
+                        let suffix = if self.config.memory.enabled {
+                            ""
+                        } else {
+                            " (Enable Persistent Memory in the Memory tab to inject into chats.)"
+                        };
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Success,
+                                message: format!(
+                                    "Remembered `{}` in {} memory.{suffix}",
+                                    saved.title,
+                                    saved.scope.label()
+                                ),
+                            })
+                            .await;
+                    }
+                    Ok(Err(e)) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: format!("Failed saving memory: {e}"),
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: format!("Memory task failed: {e}"),
+                            })
+                            .await;
+                    }
+                }
+            }
+            SlashCommand::OpenMemory => {
+                self.refresh_memories().await;
                 self.bridge
-                    .emit_async(CoreEvent::ConversationLoaded(Box::new(
-                        self.active_conversation.clone(),
-                    )))
-                    .await;
-                self.bridge
-                    .emit_async(CoreEvent::Toast {
-                        level: ToastLevel::Info,
-                        message: format!("Compacted {removed} turns."),
-                    })
+                    .emit_async(CoreEvent::NavigateToTab("memory"))
                     .await;
             }
             SlashCommand::SelectModel(query) => {
@@ -1748,7 +2131,7 @@ impl BackendActor {
             }
             SlashCommand::Help => {
                 self.active_conversation.push_notice(
-                    "Slash commands: /agent • /plan • /chat • /model <name> • /compact • /clear • /skills • /mcp • /stats",
+                    "Slash commands: /agent • /plan • /chat • /model <name> • /remember [--global] <note> • /memory • /compact • /clear • /skills • /mcp • /stats",
                 );
                 self.bridge
                     .emit_async(CoreEvent::ConversationLoaded(Box::new(
@@ -1757,6 +2140,143 @@ impl BackendActor {
                     .await;
             }
         }
+    }
+
+    async fn resolve_memory_master_key(
+        &self,
+        create_if_encrypting: bool,
+    ) -> Option<Zeroizing<[u8; 32]>> {
+        let encrypt = self.config.encrypt_local_conversations;
+        let vault = Arc::clone(&self.vault);
+        tokio::task::spawn_blocking(move || {
+            if encrypt && create_if_encrypting {
+                get_or_create_local_master_key(vault.as_ref()).ok()
+            } else {
+                try_get_local_master_key(vault.as_ref()).ok().flatten()
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn refresh_memories(&mut self) {
+        let storage = self.storage.clone();
+        let ws = self.config.workspace_path.clone();
+        let trusted_repo = self.config.memory.trusted_workspace_memories.clone();
+        let key = self.resolve_memory_master_key(false).await;
+        let loaded = tokio::task::spawn_blocking(move || {
+            let entries = storage
+                .memory_store()
+                .and_then(|s| s.load_all_active(ws.as_deref(), key.as_deref()))
+                .unwrap_or_default();
+            let (repo_status, repo_body) = inspect_repo_memory_file(ws.as_deref(), &trusted_repo);
+            (entries, repo_status, repo_body)
+        })
+        .await;
+
+        if let Ok((entries, repo_status, repo_body)) = loaded {
+            let stats = MemoryStats::from_entries(&entries);
+            self.memories = entries.clone();
+            self.repo_memory_status = repo_status.clone();
+            self.trusted_repo_memory_body = repo_body;
+            self.bridge
+                .emit_async(CoreEvent::MemoriesLoaded {
+                    entries,
+                    repo_status,
+                    stats,
+                })
+                .await;
+        }
+    }
+
+    async fn reencrypt_memories_for_current_policy(&mut self) {
+        let storage = self.storage.clone();
+        let ws = self.config.workspace_path.clone();
+        let read_key = self.resolve_memory_master_key(false).await;
+        let write_key = if self.config.encrypt_local_conversations {
+            self.resolve_memory_master_key(true).await
+        } else {
+            None
+        };
+        let _ = tokio::task::spawn_blocking(move || -> Result<()> {
+            let store = storage.memory_store()?;
+            let global = store.load_scope(MemoryScope::Global, None, read_key.as_deref())?;
+            if !global.is_empty() {
+                store.save_scope(MemoryScope::Global, None, &global, write_key.as_deref())?;
+            }
+            if let Some(w) = ws.as_deref() {
+                let ws_mem =
+                    store.load_scope(MemoryScope::Workspace, Some(w), read_key.as_deref())?;
+                if !ws_mem.is_empty() {
+                    store.save_scope(
+                        MemoryScope::Workspace,
+                        Some(w),
+                        &ws_mem,
+                        write_key.as_deref(),
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .await;
+    }
+
+    async fn compact_active_conversation(&mut self) {
+        let (removed, distilled) = self.active_conversation.compact_with_distill();
+        self.persist_active_conversation().await;
+
+        let mut distilled_saved = false;
+        if removed > 0
+            && self.config.memory.enabled
+            && let Some((title, notes)) = distilled
+        {
+            let scope = if self.config.workspace_path.is_some() {
+                MemoryScope::Workspace
+            } else {
+                MemoryScope::Global
+            };
+            let entry = MemoryEntry::new(
+                scope,
+                MemoryCategory::Decision,
+                title,
+                notes,
+                vec!["compacted".to_owned()],
+                false,
+            );
+            let storage = self.storage.clone();
+            let ws = self.config.workspace_path.clone();
+            let key = self.resolve_memory_master_key(true).await;
+            if let Ok(Ok(_)) = tokio::task::spawn_blocking(move || {
+                let store = storage.memory_store()?;
+                store.upsert_entry(entry, ws.as_deref(), key.as_deref())
+            })
+            .await
+            {
+                distilled_saved = true;
+                self.refresh_memories().await;
+            }
+        }
+
+        self.bridge
+            .emit_async(CoreEvent::ConversationLoaded(Box::new(
+                self.active_conversation.clone(),
+            )))
+            .await;
+        self.bridge
+            .emit_async(CoreEvent::Toast {
+                level: ToastLevel::Info,
+                message: if removed > 0 && distilled_saved {
+                    format!(
+                        "Compacted {removed} earlier turns and saved key takeaways to Persistent Memory."
+                    )
+                } else if removed > 0 {
+                    format!("Compacted {removed} earlier turns to reclaim memory & context.")
+                } else {
+                    "Conversation is already compact.".to_owned()
+                },
+            })
+            .await;
     }
 
     fn cancel_active_turn(&mut self) {

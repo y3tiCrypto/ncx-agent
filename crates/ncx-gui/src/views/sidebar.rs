@@ -87,6 +87,23 @@ pub fn show_collapsed(app: &mut NcxAgentApp, ui: &mut Ui) {
         {
             app.active_tab = ActiveTab::Mcp;
         }
+        if icon_button(
+            ui,
+            Icon::Bookmark,
+            15.0,
+            if app.active_tab == ActiveTab::Memory {
+                p.text_primary
+            } else {
+                p.text_secondary
+            },
+            p.bg_hover,
+            "Persistent Memory",
+        )
+        .clicked()
+        {
+            app.active_tab = ActiveTab::Memory;
+            app.send(UiCommand::RefreshMemories);
+        }
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
             if icon_button(
@@ -227,6 +244,13 @@ pub fn show_expanded(app: &mut NcxAgentApp, ui: &mut Ui) {
             app.mcp_servers.len()
         ))
     };
+    let memory_hint = if !app.config.memory.enabled {
+        Some("Off".to_owned())
+    } else if app.memory_stats.total_entries == 0 {
+        Some("On".to_owned())
+    } else {
+        Some(app.memory_stats.total_entries.to_string())
+    };
 
     if sidebar_nav_row(
         ui,
@@ -237,6 +261,17 @@ pub fn show_expanded(app: &mut NcxAgentApp, ui: &mut Ui) {
         None,
     ) {
         app.open_usage_and_fetch();
+    }
+    if sidebar_nav_row(
+        ui,
+        &p,
+        Icon::Bookmark,
+        "Memory",
+        app.active_tab == ActiveTab::Memory,
+        memory_hint.as_deref(),
+    ) {
+        app.active_tab = ActiveTab::Memory;
+        app.send(UiCommand::RefreshMemories);
     }
     if sidebar_nav_row(
         ui,

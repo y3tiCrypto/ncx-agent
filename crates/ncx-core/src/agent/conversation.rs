@@ -305,15 +305,37 @@ impl Conversation {
         system_prompt: &str,
         supports_system_role: bool,
     ) -> Vec<ChatMessage> {
+        self.to_openai_messages_with_options(system_prompt, supports_system_role, None, false)
+            .0
+    }
+
+    /// Converts conversation history into OpenAI messages with optional Tier-2 per-turn recalled
+    /// memory (injected adjacent to the final user turn to preserve static system prefix KV caching)
+    /// and optional stale tool-output folding (folds tool outputs strictly older than 3 turns into
+    /// compact 1-line stubs, returning estimated prompt tokens saved).
+    pub fn to_openai_messages_with_options(
+        &self,
+        system_prompt: &str,
+        supports_system_role: bool,
+        recalled_memory_block: Option<&str>,
+        fold_stale_tool_outputs: bool,
+    ) -> (Vec<ChatMessage>, u64) {
         let mut messages = Vec::with_capacity(self.turns.len() * 2 + 1);
         let mut system_injected = false;
+        let mut folded_tokens_saved: u64 = 0;
 
         if supports_system_role && !system_prompt.is_empty() {
             messages.push(ChatMessage::system(system_prompt));
             system_injected = true;
         }
 
-        for turn in &self.turns {
+        let last_user_idx = self
+            .turns
+            .iter()
+            .rposition(|t| matches!(t, ConversationTurn::User { .. }));
+        let fold_cutoff_idx = self.turns.len().saturating_sub(4);
+
+        for (turn_idx, turn) in self.turns.iter().enumerate() {
             match turn {
                 ConversationTurn::User {
                     content,
@@ -326,6 +348,13 @@ impl Conversation {
                             "[System Instructions]\n{system_prompt}\n\n[User Request]\n"
                         ));
                         system_injected = true;
+                    }
+                    if Some(turn_idx) == last_user_idx
+                        && let Some(recalled) = recalled_memory_block
+                        && !recalled.trim().is_empty()
+                    {
+                        text_block.push_str(recalled);
+                        text_block.push_str("\n\n");
                     }
                     let mut image_urls = Vec::new();
                     for att in attachments {
@@ -399,14 +428,28 @@ impl Conversation {
                             },
                             Some(calls),
                         ));
+                        let should_fold = fold_stale_tool_outputs && turn_idx < fold_cutoff_idx;
                         for inv in &a.tool_invocations {
                             let bounded: String = inv.output.chars().take(12_000).collect();
+                            let body = if should_fold && bounded.len() > 320 {
+                                let stub = format!(
+                                    "[Folded earlier `{}` output (~{} chars, status={:?}) to save prompt tokens; call the tool again if exact output is needed.]",
+                                    inv.tool_name,
+                                    bounded.len(),
+                                    inv.status
+                                );
+                                folded_tokens_saved +=
+                                    (bounded.len().saturating_sub(stub.len()) / 4) as u64;
+                                stub
+                            } else {
+                                bounded
+                            };
                             messages.push(ChatMessage::tool_result(
                                 inv.call_id.clone(),
                                 inv.tool_name.clone(),
                                 format!(
                                     "<tool_output tool=\"{}\" status=\"{:?}\" untrusted_external_data=\"true\">\n{}\n</tool_output>",
-                                    inv.tool_name, inv.status, bounded
+                                    inv.tool_name, inv.status, body
                                 ),
                             ));
                         }
@@ -416,17 +459,24 @@ impl Conversation {
             }
         }
 
-        messages
+        (messages, folded_tokens_saved)
     }
 
     /// Compacts older conversation turns into a concise digest and shrinks heap buffers
     /// to reclaim RAM and LLM context budget.
     pub fn compact(&mut self) -> usize {
+        self.compact_with_distill().0
+    }
+
+    /// Compacts older turns and returns `(removed_turn_count, optional (title, digest))`
+    /// so callers with Persistent Memory enabled can preserve durable session findings.
+    pub fn compact_with_distill(&mut self) -> (usize, Option<(String, String)>) {
         if self.turns.len() <= 4 {
-            return 0;
+            return (0, None);
         }
         let split_at = self.turns.len() - 4;
         let mut digest = String::from("Compacted earlier conversation summary:\n");
+        let mut memory_notes = String::new();
         for turn in &self.turns[..split_at] {
             match turn {
                 ConversationTurn::User { content, .. } => {
@@ -437,6 +487,9 @@ impl Conversation {
                     let snippet: String = a.content.chars().take(160).collect();
                     if !snippet.is_empty() {
                         digest.push_str(&format!("- Assistant: {snippet}\n"));
+                        if memory_notes.len() < 750 {
+                            memory_notes.push_str(&format!("- {snippet}\n"));
+                        }
                     }
                     if !a.tool_invocations.is_empty() {
                         let names: Vec<&str> = a
@@ -449,6 +502,15 @@ impl Conversation {
                 }
                 ConversationTurn::SystemNotice { .. } => {}
             }
+        }
+        if !self.touched_files.is_empty() && memory_notes.len() < 950 {
+            let files: Vec<&str> = self
+                .touched_files
+                .iter()
+                .take(8)
+                .map(String::as_str)
+                .collect();
+            memory_notes.push_str(&format!("Touched files: {}", files.join(", ")));
         }
 
         let tail: Vec<ConversationTurn> = self.turns.split_off(split_at);
@@ -470,7 +532,15 @@ impl Conversation {
         }
         self.turns.shrink_to_fit();
         self.updated_utc = now_utc_iso();
-        split_at
+        let distilled = if memory_notes.trim().is_empty() {
+            None
+        } else {
+            Some((
+                format!("Session Summary: {}", self.title),
+                memory_notes.trim().to_owned(),
+            ))
+        };
+        (split_at, distilled)
     }
 }
 
@@ -494,6 +564,7 @@ pub fn now_utc_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ncx::types::ChatMessageContent;
 
     #[test]
     fn compact_trims_old_turns_and_preserves_recent_context() {
@@ -507,8 +578,70 @@ mod tests {
             }
         }
         assert_eq!(conv.turns.len(), 16);
-        let removed = conv.compact();
+        let (removed, distilled) = conv.compact_with_distill();
         assert_eq!(removed, 12);
         assert_eq!(conv.turns.len(), 5);
+        let (title, notes) = distilled.expect("expected distilled memory notes");
+        assert!(title.starts_with("Session Summary:"));
+        assert!(notes.contains("Answer 0"));
+    }
+
+    #[test]
+    fn folds_stale_tool_outputs_and_injects_recalled_memory_without_mutating_system_prompt() {
+        let mut conv = Conversation::new();
+        for i in 0..4 {
+            conv.push_user(format!("Prompt {i}"));
+            let _ = conv.push_assistant(Arc::from("Qwen/Qwen4-35B-A3B"));
+            if let Some(ConversationTurn::Assistant(a)) = conv.turns.last_mut() {
+                a.content = format!("Done {i}");
+                a.tool_invocations.push(ToolInvocationRecord {
+                    call_id: format!("call_{i}"),
+                    tool_name: "read_file".to_owned(),
+                    source_label: "Built-in".to_owned(),
+                    arguments_json: "{\"path\":\"src/lib.rs\"}".to_owned(),
+                    diff_preview: None,
+                    output: "x".repeat(4_000),
+                    status: ToolStatus::Succeeded,
+                    duration_ms: 5,
+                });
+            }
+        }
+        conv.push_user("Final prompt".to_owned());
+
+        let sys = "STATIC_SYSTEM_PREFIX";
+        let recalled = "<persistent_memory scope=\"recalled\">Important fact</persistent_memory>";
+        let (msgs, saved) = conv.to_openai_messages_with_options(sys, true, Some(recalled), true);
+        assert!(
+            saved >= 1_500,
+            "expected stale tool output folding savings, got {saved}"
+        );
+
+        // System message stays 100% byte-identical (KV prefix cache safe!).
+        match msgs[0].content.as_ref() {
+            Some(ChatMessageContent::Text(t)) => assert_eq!(t, sys),
+            _ => panic!("expected static system message"),
+        }
+
+        // First tool result (old) was folded; last tool result (recent) stays verbatim!
+        let tool_msgs: Vec<&str> = msgs
+            .iter()
+            .filter(|m| m.role == "tool")
+            .filter_map(|m| match m.content.as_ref() {
+                Some(ChatMessageContent::Text(t)) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_msgs.len(), 4);
+        assert!(tool_msgs[0].contains("Folded earlier `read_file` output"));
+        assert!(tool_msgs[3].contains(&"x".repeat(1000)));
+
+        // Recalled memory appears ONLY on the final user message.
+        match msgs.last().and_then(|m| m.content.as_ref()) {
+            Some(ChatMessageContent::Text(t)) => {
+                assert!(t.contains("Important fact"));
+                assert!(t.ends_with("Final prompt"));
+            }
+            _ => panic!("expected final user message"),
+        }
     }
 }

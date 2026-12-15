@@ -46,6 +46,25 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                 "Completion",
                 &format_tokens_short(totals.total_completion_tokens),
             );
+            if totals.total_cached_tokens > 0 {
+                kv_row(
+                    ui,
+                    &p,
+                    "Cached Prefix",
+                    &format_tokens_short(totals.total_cached_tokens),
+                );
+            }
+            let local_saved = app
+                .session_folded_tokens_saved
+                .saturating_add(app.session_recall_tokens_saved);
+            if local_saved > 0 {
+                kv_row(
+                    ui,
+                    &p,
+                    "Tokens Saved",
+                    &format!("~{}", format_tokens_short(local_saved)),
+                );
+            }
             kv_row(
                 ui,
                 &p,
@@ -128,6 +147,15 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
             let mcp_tools: usize = app.mcp_servers.iter().map(|s| s.tools.len()).sum();
             kv_row(ui, &p, "Active Skills", &active_skills.to_string());
             kv_row(ui, &p, "MCP Tools", &mcp_tools.to_string());
+            let mem_val = if !app.config.memory.enabled {
+                "Off (Opt-In)".to_owned()
+            } else {
+                format!(
+                    "{} pin · {} rec",
+                    app.last_turn_memory_pinned, app.last_turn_memory_recalled
+                )
+            };
+            kv_row(ui, &p, "Memory", &mem_val);
 
             ui.add_space(12.0);
             hairline_divider(ui, &p);

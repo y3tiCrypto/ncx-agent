@@ -395,6 +395,115 @@ impl Default for InferenceDefaults {
     }
 }
 
+/// Controls token caps for Persistent Memory (Tier 1 Core Pinned + Tier 2 On-Demand Recall).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryBudgetPreset {
+    Compact,
+    #[default]
+    Balanced,
+    Rich,
+}
+
+impl MemoryBudgetPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact (600 tok)",
+            Self::Balanced => "Balanced (1,200 tok)",
+            Self::Rich => "Rich (2,400 tok)",
+        }
+    }
+
+    pub fn pinned_limit_tokens(self) -> u64 {
+        match self {
+            Self::Compact => 300,
+            Self::Balanced => 600,
+            Self::Rich => 1_200,
+        }
+    }
+
+    pub fn recall_limit_tokens(self) -> u64 {
+        match self {
+            Self::Compact => 300,
+            Self::Balanced => 600,
+            Self::Rich => 1_200,
+        }
+    }
+}
+
+/// Controls how agent-initiated `memory_save` / `memory_forget` tool calls are authorized.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MemorySavePolicy {
+    /// Always show an approval banner before the agent saves or deletes persistent memory (Default / Safest).
+    #[default]
+    AskBeforeSaving,
+    /// Allow auto-saving clean workspace facts when no untrusted external tool output ran in the turn;
+    /// still unconditionally escalates to explicit user approval after untrusted tool output.
+    AutoSaveFacts,
+    /// Disable agent write tools (`memory_save` / `memory_forget`); user manages memory manually or via `/remember`.
+    ManualOnly,
+}
+
+impl MemorySavePolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AskBeforeSaving => "Ask Before Saving",
+            Self::AutoSaveFacts => "Auto-Save Facts",
+            Self::ManualOnly => "Manual Only",
+        }
+    }
+}
+
+fn default_embedding_model() -> String {
+    "bge-large-en-v1.5".to_owned()
+}
+
+/// Opt-in Persistent Memory & token-saving context controls (default: Opt-In Off).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryConfig {
+    /// Master opt-in switch (defaults to `false` — Opt-In).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Hard token budget ceiling for pinned + recalled memory.
+    #[serde(default)]
+    pub budget_preset: MemoryBudgetPreset,
+    /// Authorization policy for agent-triggered memory writes.
+    #[serde(default)]
+    pub save_policy: MemorySavePolicy,
+    /// Opt-in hybrid semantic recall via NCX `POST /v1/embeddings` (default `false` — zero-token local BM25).
+    #[serde(default)]
+    pub hybrid_embeddings_enabled: bool,
+    /// Embedding model ID used when `hybrid_embeddings_enabled` is enabled.
+    #[serde(default = "default_embedding_model")]
+    pub embedding_model: String,
+    /// Sends opaque `X-NCX-Context-Pin` on NCX Cloud profiles when Persistent Memory is enabled
+    /// to keep stable system + pinned memory prefixes warm across Swarm nodes.
+    #[serde(default = "default_true")]
+    pub warm_context_pin: bool,
+    /// Folds verbose historical tool outputs older than 3 turns into 1-line stubs to cut prompt token burn.
+    #[serde(default = "default_true")]
+    pub fold_stale_tool_outputs: bool,
+    /// Canonical paths of workspace `.ncx-agent/MEMORY.md` files explicitly trusted by the user.
+    #[serde(default)]
+    pub trusted_workspace_memories: Vec<PathBuf>,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false, // Opt-In by default
+            budget_preset: MemoryBudgetPreset::Balanced,
+            save_policy: MemorySavePolicy::AskBeforeSaving,
+            hybrid_embeddings_enabled: false, // Opt-In by default (zero-token local BM25)
+            embedding_model: default_embedding_model(),
+            warm_context_pin: true,
+            fold_stale_tool_outputs: true,
+            trusted_workspace_memories: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_schema_version")]
@@ -442,6 +551,9 @@ pub struct AppConfig {
     /// Sort order used in the Select NCX Model picker (default: Smallest -> Largest parameters).
     #[serde(default)]
     pub model_sort_order: ModelSortOrder,
+    /// Opt-in Persistent Memory & token-saving context controls.
+    #[serde(default)]
+    pub memory: MemoryConfig,
 }
 
 impl Default for AppConfig {
@@ -470,6 +582,7 @@ impl Default for AppConfig {
             reduced_motion: false,
             auto_check_updates: true,
             model_sort_order: ModelSortOrder::ParamsAsc,
+            memory: MemoryConfig::default(),
         }
     }
 }
@@ -513,6 +626,9 @@ impl AppConfig {
         self.inference.max_tokens = self.inference.max_tokens.clamp(64, 65_536);
         self.inference.max_agent_steps = self.inference.max_agent_steps.clamp(1, 50);
         self.inference.command_timeout_secs = self.inference.command_timeout_secs.clamp(5, 300);
+        if self.memory.embedding_model.trim().is_empty() {
+            self.memory.embedding_model = default_embedding_model();
+        }
     }
 }
 

@@ -56,10 +56,12 @@ All built-in file tools (`read_file`, `list_dir`, `search_files`, `write_file`, 
 - **Zero-Network Markdown**: `egui_commonmark` is compiled without `fetch` or `load-images`, ensuring LLM outputs cannot trigger silent outbound HTTP requests or read local `file://` assets.
 - **Bounded Ingestion**: All HTTP bodies (8 MiB), SSE lines (4 MiB), multimodal images (4 MiB, magic-byte validated PNG/JPEG/WebP), file attachments (128 KiB), MCP JSON-RPC frames (4 MiB), and `SKILL.md` files (256 KiB) enforce strict byte ceilings.
 
-### Indirect Prompt Injection Mitigations
-- Workspace `SKILL.md` files default to **untrusted/disabled** until manually inspected and approved.
-- Tool outputs and MCP responses injected back into LLM context are explicitly wrapped in `<tool_output ... untrusted_external_data="true">...</tool_output>` tags paired with system-level instructions to treat them as untrusted data.
-- **Plan (Read-Only)** mode enforces read-only tool filtering in Rust code (not just via prompt text!), making it impossible for prompt injection to mutate files or run commands in Plan mode.
+### Indirect Prompt Injection & Persistent Memory Mitigations
+- Workspace `SKILL.md` and `.ncx-agent/MEMORY.md` files default to **untrusted/ignored** until manually inspected and explicitly approved.
+- Tool outputs and MCP responses injected back into LLM context are explicitly wrapped in `<tool_output ... untrusted_external_data="true">...</tool_output>` tags, and Persistent Memory entries (Opt-In Off by default) are sanitized of spoofing tags and wrapped in `<persistent_memory ... untrusted_reference_data="true">...</persistent_memory>` with explicit instructions that memories never override security policies or approval gates.
+- **Anti-Poisoning Escalation**: Whenever untrusted external tool, file, or MCP data appears in a turn, `memory_save` and `memory_forget` unconditionally escalate to explicit user approval (`RiskLevel::HighRisk`)—even if the user selected `Auto-Save Facts`.
+- **Memory Secret Scrubbing & Encryption**: Every memory write passes through secret/key redaction before hitting disk or opt-in `/v1/embeddings`, stores per-workspace data under opaque `<sha256(canonical_path)>.json` filenames with user-only ACLs, encrypts transparently with `HKDF-SHA-512 + ChaCha20-Poly1305` when local encryption is enabled, and clears completely on **Wipe All Local Data**.
+- **Plan (Read-Only)** mode enforces read-only tool filtering in Rust code (not just via prompt text!), making it impossible for prompt injection to mutate files, mutate persistent memory, or run commands in Plan mode.
 
 ---
 

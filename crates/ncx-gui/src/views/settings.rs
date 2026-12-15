@@ -1,8 +1,9 @@
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::config::{CLOUD_GATEWAY_PRESETS, ROUTING_MODES};
 use ncx_core::{
-    AgentMode, ApprovalPolicy, ConnectionProfile, MAX_NUM_CTX, PrivacyShieldMode, ProfileKind,
-    ReasoningEffort, SecretString, ThemeMode, ToastLevel, UiCommand,
+    AgentMode, ApprovalPolicy, ConnectionProfile, MAX_NUM_CTX, MemoryBudgetPreset,
+    MemorySavePolicy, PrivacyShieldMode, ProfileKind, ReasoningEffort, SecretString, ThemeMode,
+    ToastLevel, UiCommand,
 };
 use uuid::Uuid;
 
@@ -37,7 +38,7 @@ const SETTINGS_NAV: &[SettingsNavEntry] = &[
         tab: SettingsTab::Models,
         icon: Icon::Sparkle,
         label: "Models & Inference",
-        keywords: "models inference reasoning effort thinking routing keep alive vram ctx context temperature tokens steps",
+        keywords: "models inference reasoning effort thinking routing keep alive vram ctx context temperature tokens steps memory persistent recall bm25 embeddings warm kv cache fold",
     },
     SettingsNavEntry {
         tab: SettingsTab::Security,
@@ -1467,6 +1468,168 @@ fn render_models_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool
             },
         );
     });
+
+    ui.add_space(14.0);
+    grouped_settings_box(ui, &p, |ui| {
+        ui.label(
+            RichText::new("Persistent Memory & Token Savings")
+                .size(12.5)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(8.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Persistent Memory (Opt-In)",
+            "Injects capped pinned facts and locally recalled workspace memories so you don't waste tokens re-explaining context.",
+            |ui| {
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.memory.enabled,
+                    &[(false, "Off"), (true, "On")],
+                ) {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Memory Token Budget",
+            "Strict ceiling for Tier 1 Pinned + Tier 2 Recalled memory tokens per turn.",
+            |ui| {
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.memory.budget_preset,
+                    &[
+                        (MemoryBudgetPreset::Compact, "Compact"),
+                        (MemoryBudgetPreset::Balanced, "Balanced"),
+                        (MemoryBudgetPreset::Rich, "Rich"),
+                    ],
+                ) {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Agent Memory Save Policy",
+            "Controls agent memory_save/memory_forget writes. Turns with untrusted tool output ALWAYS require explicit approval.",
+            |ui| {
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.memory.save_policy,
+                    &[
+                        (MemorySavePolicy::AskBeforeSaving, "Ask"),
+                        (MemorySavePolicy::AutoSaveFacts, "Auto-Save"),
+                        (MemorySavePolicy::ManualOnly, "Manual"),
+                    ],
+                ) {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Hybrid Semantic Recall (Opt-In)",
+            "Off = 100% zero-token local BM25. On = blends NCX /v1/embeddings cosine similarity with BM25 (3s fallback).",
+            |ui| {
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.memory.hybrid_embeddings_enabled,
+                    &[(false, "Local BM25"), (true, "Hybrid")],
+                ) {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        if app.config.memory.hybrid_embeddings_enabled {
+            ui.add_space(8.0);
+            setting_row(
+                ui,
+                &p,
+                "Embedding Model ID",
+                "NCX /v1/embeddings model used when Hybrid Semantic Recall is active.",
+                |ui| {
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut app.config.memory.embedding_model)
+                                .desired_width(210.0),
+                        )
+                        .changed()
+                    {
+                        *config_dirty = true;
+                    }
+                },
+            );
+        }
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "NCX Warm Context Pinning",
+            "Sends an opaque SHA-256 X-NCX-Context-Pin header on NCX Cloud to reuse cached KV prefixes across Swarm nodes.",
+            |ui| {
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.memory.warm_context_pin,
+                    &[(true, "On"), (false, "Off")],
+                ) {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Fold Stale Tool Outputs",
+            "Folds large tool outputs older than 3 turns into 1-line stubs before sending to NCX (full output stays visible in chat).",
+            |ui| {
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.memory.fold_stale_tool_outputs,
+                    &[(true, "On"), (false, "Off")],
+                ) {
+                    *config_dirty = true;
+                }
+            },
+        );
+    });
 }
 
 fn render_security_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool) {
@@ -1683,7 +1846,7 @@ fn render_security_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bo
             ui,
             &p,
             "Wipe All Local Data",
-            "Permanently deletes all local conversation history and diagnostic logs (OS vault keys remain intact).",
+            "Permanently deletes all local conversation history, persistent memories, and diagnostic logs (OS vault keys remain intact).",
             |ui| {
                 if app.confirm_wipe_local_data {
                     if ui.button("Cancel").clicked() {

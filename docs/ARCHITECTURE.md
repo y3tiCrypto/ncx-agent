@@ -31,6 +31,10 @@ ncx-agent/
 │   │   │   │   ├── workspace.rs       # 6 built-in workspace tools + unified diff generator
 │   │   │   │   └── git.rs             # Shell-free git status, workspace index & bounded multimodal attachments
 │   │   │   ├── skills.rs              # Lazy SKILL.md discovery, frontmatter parser, workspace trust
+│   │   │   ├── memory/
+│   │   │   │   ├── mod.rs             # MemoryEntry, secret/tag scrubbing, dedup & opaque X-NCX-Context-Pin
+│   │   │   │   ├── search.rs          # Zero-token pure-Rust BM25 + opt-in NCX /v1/embeddings cosine fusion
+│   │   │   │   └── store.rs           # Atomic hashed-path JSON/PQ-encrypted store & .ncx-agent/MEMORY.md gate
 │   │   │   ├── mcp/
 │   │   │   │   ├── protocol.rs        # JSON-RPC 2.0 MCP types (tools, resources, prompts) & safe namespacing
 │   │   │   │   ├── stdio.rs           # Shell-free subprocess transport + mcp:-scoped ${keyring:...} resolution
@@ -56,7 +60,8 @@ ncx-agent/
 │               ├── mod.rs             # Top breadcrumb, Git branch pill, Cloud/Shield/Update pills, toggles
 │               ├── sidebar.rs         # Collapsible left rail, Pinned & Projects, chat search, profile pill
 │               ├── chat.rs            # Streaming timeline, diffs/revert, queue tray, @-mentions, model modal
-│               ├── inspector.rs       # Right panel: usage, 1M Context Budget meter, touched files
+│               ├── inspector.rs       # Right panel: usage, 1M Context Budget meter, memory/folding savings
+│               ├── memory.rs          # Persistent Memory manager, budget KPIs, trust gate, JSON/MD export
 │               ├── skills.rs          # SKILL.md browser, trust gate, inspector, creation form
 │               ├── mcp.rs             # MCP manager, vault helper, ncx-mcp preset, tools/resources/prompts
 │               ├── usage.rs           # Account usage, receipt verifier, fleet GPU distribution charts, status

@@ -1,6 +1,7 @@
 pub mod chat;
 pub mod inspector;
 pub mod mcp;
+pub mod memory;
 pub mod settings;
 pub mod sidebar;
 pub mod skills;
@@ -75,6 +76,15 @@ pub fn show_top_bar(app: &mut NcxAgentApp, ctx: &egui::Context, ui: &mut Ui) {
                     ui.label(RichText::new("/").size(13.0).color(p.text_muted));
                     ui.label(
                         RichText::new("MCP Servers")
+                            .size(13.0)
+                            .color(p.text_primary),
+                    );
+                }
+                ActiveTab::Memory => {
+                    ui.label(RichText::new("Workspace").size(13.0).color(p.text_muted));
+                    ui.label(RichText::new("/").size(13.0).color(p.text_muted));
+                    ui.label(
+                        RichText::new("Persistent Memory")
                             .size(13.0)
                             .color(p.text_primary),
                     );

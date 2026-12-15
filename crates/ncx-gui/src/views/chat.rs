@@ -1400,7 +1400,16 @@ fn render_slash_popover_inline(app: &mut NcxAgentApp, ui: &mut Ui) {
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for cmd in [
-                    "/agent", "/plan", "/chat", "/model ", "/compact", "/clear", "/skills", "/mcp",
+                    "/agent",
+                    "/plan",
+                    "/chat",
+                    "/model ",
+                    "/remember ",
+                    "/memory",
+                    "/compact",
+                    "/clear",
+                    "/skills",
+                    "/mcp",
                     "/stats",
                 ] {
                     if !cmd.starts_with(&q) && q != "/" {
@@ -1778,6 +1787,7 @@ pub fn render_command_palette_modal(app: &mut NcxAgentApp, ctx: &egui::Context) 
                 ("open_connection", "Configure NCX Cloud / On-Prem", ""),
                 ("toggle_theme", "Toggle Dark / Light Theme", ""),
                 ("open_usage", "Open Usage, Billing & Fleet Telemetry", ""),
+                ("open_memory", "Open Persistent Memory", "/memory"),
                 ("open_skills", "Open Skills (SKILL.md)", ""),
                 ("open_mcp", "Open MCP Servers", ""),
                 ("toggle_sidebar", "Toggle Sidebar", "Ctrl+B"),
@@ -1856,6 +1866,10 @@ pub fn render_command_palette_modal(app: &mut NcxAgentApp, ctx: &egui::Context) 
             "open_connection" => app.open_settings(SettingsTab::Connection),
             "toggle_theme" => app.toggle_theme(ctx),
             "open_usage" => app.open_usage_and_fetch(),
+            "open_memory" => {
+                app.active_tab = ActiveTab::Memory;
+                app.send(UiCommand::RefreshMemories);
+            }
             "open_skills" => app.active_tab = ActiveTab::Skills,
             "open_mcp" => app.active_tab = ActiveTab::Mcp,
             "toggle_sidebar" => app.sidebar_collapsed = !app.sidebar_collapsed,

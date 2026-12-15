@@ -92,3 +92,13 @@ Every `unsafe` block in the entire workspace now lives exclusively inside `crate
 ## 5. Final Sign-Off
 
 All security invariants from `v0.1.0` remain intact and strengthened with OS process confinement, hybrid Post-Quantum Cryptography (`X25519MLKEM768` + `HKDF-SHA-512/ChaCha20-Poly1305` + `Ed25519/ML-DSA-65`), verified zero-CVE dependencies (`cargo audit --deny warnings`), deterministic E2E/soak tests, and live NCX Cloud verification on `Qwen/Qwen4-35B-A3B`. **NCX-Agent is cleared for `v1.0.0` GA public release.**
+
+---
+
+## 6. Post-1.0 Security Hardening Addendum (`v1.0.9` – `v1.1.0`)
+
+- **`v1.0.9` — CWE-295 Unconditional TLS Verification**: Completely removed `danger_accept_invalid_certs(true)` and `allow_insecure_tls` across all Cloud and On-Prem profiles, resolving GitHub CodeQL `rust/disabled-certificate-check` (High) while upgrading On-Prem private HTTPS trust to `reqwest::Certificate::from_pem_bundle`.
+- **`v1.1.0` — Persistent Memory Security Review**:
+  - **Zero new external crates / 0 CVEs** (`cargo audit --deny warnings`, `#![forbid(unsafe_code)]` intact).
+  - **Anti-Poisoning**: Opt-In Off by default, `Ask Before Saving` default, and unconditional `RiskLevel::HighRisk` user-approval escalation on `memory_save` / `memory_forget` after any untrusted tool/file/MCP data in a turn (verified by `e2e_persistent_memory_tools_approval_escalation_and_opt_in_default`).
+  - **Secret & Path Isolation**: All memory text scrubs API keys, Bearer tokens, and PEM private keys before disk writes or opt-in `/v1/embeddings` calls; per-workspace stores use opaque SHA-256 filenames (`0o700` / user-SID NTFS ACLs); `X-NCX-Context-Pin` is an opaque SHA-256 token sent strictly on Cloud profiles; `.ncx-agent/MEMORY.md` requires explicit user trust; local PQ `HKDF-SHA-512 + ChaCha20-Poly1305` encryption covers memory files transparently.

@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod diagnostics;
 pub mod error;
 pub mod mcp;
+pub mod memory;
 pub mod ncx;
 pub mod runtime;
 pub mod security;
@@ -22,13 +23,14 @@ pub use agent::{
     AgentEventSink, AgentTurnConfig, ApprovalBroker, AssistantTurn, CheckpointStore, ContextBudget,
     Conversation, ConversationSummary, ConversationTurn, FileChangeStat, FilesChangedSummary,
     MAX_SUPPORTED_CONTEXT_WINDOW, PromptAttachment, SessionUsageTotals, SlashCommand,
-    ToolInvocationRecord, ToolStatus, estimate_conversation_budget, parse_slash_command,
-    run_agent_turn,
+    ToolInvocationRecord, ToolStatus, estimate_conversation_budget,
+    estimate_conversation_budget_with_memory, parse_slash_command, run_agent_turn,
 };
 pub use config::{
     AgentMode, AppConfig, ApprovalPolicy, CURRENT_SCHEMA_VERSION, ConnectionProfile,
-    InferenceDefaults, MAX_NUM_CTX, McpServerConfig, McpTransportConfig, ModelSortOrder,
-    PrivacyShieldMode, ProfileKind, ReasoningEffort, ThemeMode,
+    InferenceDefaults, MAX_NUM_CTX, McpServerConfig, McpTransportConfig, MemoryBudgetPreset,
+    MemoryConfig, MemorySavePolicy, ModelSortOrder, PrivacyShieldMode, ProfileKind,
+    ReasoningEffort, ThemeMode,
 };
 pub use crypto::{
     ENVELOPE_ALG_V1, ENVELOPE_VERSION_V1, EncryptedEnvelope, LOCAL_MASTER_KEY_VAULT_ACCOUNT,
@@ -42,6 +44,10 @@ pub use error::{NcxError, Result};
 pub use mcp::{
     McpManager, McpPromptDef, McpResourceDef, McpServerSnapshot, McpServerState, McpToolCallResult,
     McpToolDef, find_ncx_mcp_executable, install_ncx_mcp_sdk, ncx_official_mcp_preset,
+};
+pub use memory::{
+    MemoryCategory, MemoryEntry, MemoryScope, MemoryStats, RecalledMemoryBundle, RepoMemoryStatus,
+    compute_context_pin_key, sanitize_memory_text,
 };
 pub use ncx::{
     ChatCompletionRequest, ChatMessage, ChatMessageContent, ChatStreamEvent, ConnectionProbe,

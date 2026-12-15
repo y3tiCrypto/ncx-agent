@@ -435,13 +435,49 @@ impl NcxClient {
         privacy_shield: PrivacyShieldMode,
         request_id: &str,
         cancel: &CancellationToken,
+        on_event: F,
+    ) -> Result<()>
+    where
+        F: FnMut(ChatStreamEvent),
+    {
+        self.stream_chat_completion_with_pin(
+            request,
+            privacy_shield,
+            request_id,
+            None,
+            cancel,
+            on_event,
+        )
+        .await
+    }
+
+    /// Streams `POST {base_url}/chat/completions`, optionally attaching NCX's opaque
+    /// `X-NCX-Context-Pin` header on Cloud profiles for Cross-Node KV-Cache prefix reuse.
+    pub async fn stream_chat_completion_with_pin<F>(
+        &self,
+        request: &ChatCompletionRequest,
+        privacy_shield: PrivacyShieldMode,
+        request_id: &str,
+        context_pin_key: Option<&str>,
+        cancel: &CancellationToken,
         mut on_event: F,
     ) -> Result<()>
     where
         F: FnMut(ChatStreamEvent),
     {
         let url = self.endpoint("chat/completions");
-        let headers = self.build_headers(true, Some((privacy_shield, request_id)))?;
+        let mut headers = self.build_headers(true, Some((privacy_shield, request_id)))?;
+        if self.is_cloud
+            && let Some(pin) = context_pin_key
+            && !pin.is_empty()
+            && pin.len() <= 64
+            && pin
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && let Ok(hv) = HeaderValue::from_str(pin)
+        {
+            headers.insert(HeaderName::from_static("x-ncx-context-pin"), hv);
+        }
 
         let resp = self
             .send_with_retry(cancel, || {
@@ -515,6 +551,79 @@ impl NcxClient {
         flush_accumulated_tools(&mut tool_acc, &mut on_event);
         on_event(ChatStreamEvent::Done);
         Ok(())
+    }
+
+    /// Calls `POST {base_url}/embeddings` (e.g. `bge-large-en-v1.5`) for opt-in hybrid semantic memory recall.
+    /// Bounded to `4 MiB` response bytes and `MAX_EMBEDDING_DIMS` finite floats per vector; never follows redirects.
+    pub async fn create_embeddings(
+        &self,
+        model: &str,
+        inputs: &[String],
+        privacy_shield: PrivacyShieldMode,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<f32>>> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = self.endpoint("embeddings");
+        let req_id = format!("ncx-emb-{}", uuid::Uuid::new_v4());
+        let headers = self.build_headers(true, Some((privacy_shield, &req_id)))?;
+        let payload = serde_json::json!({
+            "model": model.trim(),
+            "input": inputs,
+        });
+
+        let fut = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .timeout(timeout)
+            .json(&payload)
+            .send();
+
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+            res = fut => res.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?,
+        };
+        let resp = self.check_status(resp, "/embeddings").await?;
+        let bytes = Self::read_bounded_bytes(resp, 4 * 1024 * 1024, cancel).await?;
+
+        #[derive(serde::Deserialize)]
+        struct EmbItem {
+            #[serde(default)]
+            index: usize,
+            embedding: Vec<f32>,
+        }
+        #[derive(serde::Deserialize)]
+        struct EmbResp {
+            data: Vec<EmbItem>,
+        }
+
+        let mut parsed: EmbResp = serde_json::from_slice(&bytes)
+            .map_err(|e| NcxError::InvalidPayload(format!("invalid /embeddings response: {e}")))?;
+        if parsed.data.len() != inputs.len() {
+            return Err(NcxError::InvalidPayload(format!(
+                "/embeddings returned {} vectors for {} inputs",
+                parsed.data.len(),
+                inputs.len()
+            )));
+        }
+        parsed.data.sort_by_key(|item| item.index);
+
+        let mut out = Vec::with_capacity(parsed.data.len());
+        for item in parsed.data {
+            if item.embedding.is_empty()
+                || item.embedding.len() > crate::memory::MAX_EMBEDDING_DIMS
+                || item.embedding.iter().any(|v| !v.is_finite())
+            {
+                return Err(NcxError::InvalidPayload(
+                    "/embeddings vector failed dimension or finiteness validation".to_owned(),
+                ));
+            }
+            out.push(item.embedding);
+        }
+        Ok(out)
     }
 
     /// Fetches account usage metrics from `GET {base_url}/usage`.
@@ -1182,6 +1291,120 @@ mod tests {
             .unwrap();
         server.await.unwrap();
         assert_eq!(content, "Recovered");
+    }
+
+    #[tokio::test]
+    async fn create_embeddings_parses_indexed_vectors_and_blocks_redirects() {
+        // 1. Valid indexed embeddings response (intentionally out-of-order indices to verify sorting).
+        let body = r#"{"object":"list","data":[
+            {"object":"embedding","index":1,"embedding":[0.25, 0.75]},
+            {"object":"embedding","index":0,"embedding":[0.90, 0.10]}
+        ]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (base_url, req_h) = spawn_single_response_server(resp).await;
+        let client = NcxClient::from_profile(&on_prem_profile(base_url), None).unwrap();
+        let vecs = client
+            .create_embeddings(
+                "bge-large-en-v1.5",
+                &["first".to_owned(), "second".to_owned()],
+                PrivacyShieldMode::Redact,
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let raw_req = req_h.await.unwrap();
+        assert!(raw_req.contains("POST /v1/embeddings HTTP/1.1"));
+        assert_eq!(vecs.len(), 2);
+        assert!((vecs[0][0] - 0.90).abs() < 1e-4);
+        assert!((vecs[1][0] - 0.25).abs() < 1e-4);
+
+        // 2. Redirects are strictly rejected on /embeddings.
+        let redir = "HTTP/1.1 302 Found\r\nLocation: https://evil.example/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (base_url2, _h2) = spawn_single_response_server(redir.to_owned()).await;
+        let client2 = NcxClient::from_profile(&on_prem_profile(base_url2), None).unwrap();
+        let err = client2
+            .create_embeddings(
+                "bge-large-en-v1.5",
+                &["hello".to_owned()],
+                PrivacyShieldMode::Redact,
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NcxError::Security(_)));
+
+        // 3. Oversized vector exceeding MAX_EMBEDDING_DIMS is rejected cleanly.
+        let oversized = format!(
+            r#"{{"object":"list","data":[{{"index":0,"embedding":[{}]}}]}}"#,
+            vec!["0.1"; crate::memory::MAX_EMBEDDING_DIMS + 1].join(",")
+        );
+        let resp3 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            oversized.len(),
+            oversized
+        );
+        let (base_url3, _h3) = spawn_single_response_server(resp3).await;
+        let client3 = NcxClient::from_profile(&on_prem_profile(base_url3), None).unwrap();
+        let err3 = client3
+            .create_embeddings(
+                "bge-large-en-v1.5",
+                &["hello".to_owned()],
+                PrivacyShieldMode::Redact,
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err3, NcxError::InvalidPayload(_)));
+    }
+
+    #[tokio::test]
+    async fn context_pin_header_is_never_sent_on_on_prem_profiles() {
+        let sse = "data: {\"id\":\"chatcmpl-pin\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        let (base_url, req_h) = spawn_single_response_server(resp).await;
+        let client = NcxClient::from_profile(&on_prem_profile(base_url), None).unwrap();
+        let req = ChatCompletionRequest {
+            model: "Qwen/Qwen4-35B-A3B".to_owned(),
+            messages: vec![ChatMessage::user("hi")],
+            tools: None,
+            tool_choice: None,
+            stream: true,
+            temperature: None,
+            top_p: None,
+            max_tokens: Some(16),
+            num_ctx: Some(4096),
+            keep_alive: None,
+            routing_mode: None,
+            reasoning_effort: None,
+            enable_thinking: None,
+        };
+        client
+            .stream_chat_completion_with_pin(
+                &req,
+                PrivacyShieldMode::Redact,
+                "req-pin-1",
+                Some("ncx-ctx-0123456789abcdef0123456789abcdef"),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let raw_req = req_h.await.unwrap().to_ascii_lowercase();
+        assert!(
+            !raw_req.contains("x-ncx-context-pin"),
+            "X-NCX-Context-Pin must only be sent on NCX Cloud profiles"
+        );
     }
 
     #[test]

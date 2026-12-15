@@ -8,7 +8,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.0.10` enhancements.
+- Post-`1.1.0` enhancements.
+
+---
+
+## [1.1.0] - 2026-12-15
+
+Minor feature release adding **Opt-In Token-Saving Persistent Memory** (3-tier pure-Rust hybrid engine with zero new crates and zero CVEs) to eliminate repeated prompt token burn across multi-turn and multi-session workflows.
+
+### Added
+- **3-Tier Persistent Memory Engine (`crates/ncx-core/src/memory/{mod,search,store}.rs`, Opt-In Off by Default)**:
+  - **Tier 1 — Core Pinned Memory**: Strictly token-capped (`Compact` 300 / `Balanced` 600 / `Rich` 1,200 tok) global & per-workspace pinned facts emitted in deterministic canonical order inside the system prompt for maximum KV prefix cache hits, plus trust-gated `.ncx-agent/MEMORY.md` support.
+  - **Tier 2 — Zero-Token Local BM25 Recall + Opt-In Hybrid Semantic Recall**: Pure-Rust BM25 + tag/workspace scorer retrieves only relevant unpinned memories locally in `< 1 ms` at zero token cost and injects them adjacent to the latest user turn (preserving static system prefix KV caching). Includes an **Opt-In** (`false` by default) **Hybrid Semantic Recall** mode backed by NCX `POST /v1/embeddings` (`bge-large-en-v1.5`, 3s timeout with graceful BM25 fallback).
+  - **Tier 3 — NCX Warm Context Pinning & Stale Tool-Output Folding**: Sends an opaque SHA-256 `X-NCX-Context-Pin` header on NCX Cloud profiles for Cross-Node KV-Cache Offload reuse, and folds historical tool outputs older than 3 turns into 1-line stubs (`fold_stale_tool_outputs`) while preserving full output in the chat UI.
+- **Built-In Memory Tools & Slash Commands (`crates/ncx-core/src/agent/harness.rs`, `runtime.rs`)**:
+  - Added `memory_search` (read-only, Agent & Plan modes), `memory_save`, and `memory_forget` (Agent mode, defaulting to **`Ask Before Saving`**).
+  - Added `/remember [--global] <note>` (zero-token instant save), `/memory`, and upgraded `/compact` to distill key session takeaways into Persistent Memory when enabled.
+- **Persistent Memory Desktop UI (`crates/ncx-gui/src/views/memory.rs`, `sidebar.rs`, `inspector.rs`, `settings.rs`)**:
+  - Added dedicated centered **Memory** view with master On/Off toggle, scope filter (`All` | `Workspace` | `Global`), token-budget & session tokens-saved KPIs, Add/Edit/Pin/Delete cards, `.ncx-agent/MEMORY.md` trust banner, and JSON/Markdown export & import.
+  - Added **Memory** navigation item in expanded/collapsed sidebar, live `Cached Prefix` / `Tokens Saved` / `Memory` telemetry in Context Inspector, and full Memory controls inside **Settings → Models & Inference**.
+
+### Security
+- **Anti-Poisoning & Secret Protection**:
+  - Every memory write scrubs secrets (`sk-ncx-*`, `mf_api_*`, `Bearer`, PEM private keys, `ghp_*`, `AKIA*`) and strips spoofing XML/tool-call tags before saving to disk or calling `/v1/embeddings`.
+  - Unconditionally escalates `memory_save` and `memory_forget` to explicit user approval (`RiskLevel::HighRisk`) whenever untrusted external tool/file/MCP data ran earlier in the turn—even under `Auto-Save Facts`.
+  - Per-workspace stores use opaque `<sha256(canonical_workspace)>.json` filenames with user-only ACLs (`0o700` / Windows NTFS user-SID), transparent `HKDF-SHA-512 + ChaCha20-Poly1305` at-rest encryption when local encryption is enabled, and complete cleanup in **Wipe All Local Data**.
+  - Verified **73/73** workspace tests passing, **0** Clippy warnings, and **0 CVEs** across 486 locked crates.
 
 ---
 
@@ -349,7 +374,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.10...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.10...v1.1.0
 [1.0.10]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.9...v1.0.10
 [1.0.9]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.8...v1.0.9
 [1.0.8]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.7...v1.0.8

@@ -202,6 +202,7 @@ async fn live_ncx_cloud_e2e_on_qwen4_35b() {
     });
 
     let cfg = AgentTurnConfig {
+        profile_id: profile.id,
         model_id: Arc::clone(&target_model.id),
         supports_system_role: target_model.supports_system_role,
         agent_mode: AgentMode::Agent,
@@ -217,6 +218,10 @@ async fn live_ncx_cloud_e2e_on_qwen4_35b() {
         },
         workspace_path: Some(ws.clone()),
         loaded_skills: Vec::new(),
+        memory_config: ncx_core::MemoryConfig::default(),
+        memory_store: None,
+        memory_master_key: None,
+        recalled_bundle: ncx_core::RecalledMemoryBundle::default(),
     };
 
     let turn_res = run_agent_turn(

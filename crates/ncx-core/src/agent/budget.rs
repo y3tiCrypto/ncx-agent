@@ -23,13 +23,40 @@ pub fn estimate_conversation_budget(
     active_skills_count: usize,
     mcp_tools_count: usize,
 ) -> ContextBudget {
+    estimate_conversation_budget_with_memory(
+        conv,
+        draft_prompt,
+        pending_attachments,
+        model_context_window,
+        configured_num_ctx,
+        active_skills_count,
+        mcp_tools_count,
+        0,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_conversation_budget_with_memory(
+    conv: &Conversation,
+    draft_prompt: &str,
+    pending_attachments: &[PromptAttachment],
+    model_context_window: Option<u32>,
+    configured_num_ctx: u32,
+    active_skills_count: usize,
+    mcp_tools_count: usize,
+    memory_tokens: u64,
+    fold_stale_tool_outputs: bool,
+) -> ContextBudget {
     let mut chars: u64 = 1600; // Base system prompt & built-in tool schemas (~400 tok)
     chars += (active_skills_count as u64) * 1400;
     chars += (mcp_tools_count as u64) * 480;
+    chars += memory_tokens.saturating_mul(4);
 
     let mut image_tokens: u64 = 0;
+    let fold_cutoff_idx = conv.turns.len().saturating_sub(4);
 
-    for turn in &conv.turns {
+    for (idx, turn) in conv.turns.iter().enumerate() {
         match turn {
             ConversationTurn::User {
                 content,
@@ -43,9 +70,15 @@ pub fn estimate_conversation_budget(
             }
             ConversationTurn::Assistant(a) => {
                 chars += a.content.len() as u64 + 32;
+                let folded = fold_stale_tool_outputs && idx < fold_cutoff_idx;
                 for inv in &a.tool_invocations {
                     chars += inv.arguments_json.len() as u64;
-                    chars += inv.output.len().min(12_000) as u64;
+                    let out_len = inv.output.len().min(12_000);
+                    chars += if folded && out_len > 320 {
+                        140
+                    } else {
+                        out_len as u64
+                    };
                 }
             }
             ConversationTurn::SystemNotice { .. } => {}
