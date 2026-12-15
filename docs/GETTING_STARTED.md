@@ -101,14 +101,8 @@ NCX-Agent supports pointing at a private local or LAN NCX orchestrator (such as 
 
 - **Dark / Light Mode**: Starts in **Dark Mode** by default. Click **Light Mode / Dark Mode** in the top-right bar (or in Settings) to toggle instantly.
 - **Workspace Selection**: Click **Open** in the sidebar's `WORKSPACE` card to pick a project folder. All built-in file tools (`read_file`, `list_dir`, `search_files`, `write_file`, `edit_file`) and `run_command` are strictly confined to this folder.
-- **On-the-Fly Model Switching**: Click the **Model: ... ▾** pill inside the floating chat composer to search and switch between live NCX models mid-conversation without losing chat context.
-- **Reasoning & Agent Modes**:
-  - `Think:` pill controls NCX `reasoning_effort` (`Auto`, `Off`, `Low`, `Medium`, `High`).
-  - Mode pill switches between **Agent** (full tools + MCP), **Plan (Read-Only)** (inspection only; writes/commands blocked), and **Chat** (pure conversation).
-- **Slash Commands**:
-  - `/agent`, `/plan`, `/chat` — switch agent mode
-  - `/model <query>` — fuzzy-switch active NCX model
-  - `/compact` — summarize older turns & reclaim RAM/context
-  - `/clear` or `/new` — start a fresh conversation
-  - `/skills`, `/mcp`, `/stats` — jump straight to manager tabs
-  - `/help` — show inline command reference
+- **On-the-Fly Model Switching & Task Filters**: Click the **Model: ... ▾** pill inside the floating chat composer to browse plain-English descriptions, filter by task (`All`, `Vision`, `Coding`, `Reasoning`, `Frontier`, `Fast & Edge`, `Image & Video`), and switch models mid-conversation without losing chat context (context window automatically clamps if switching to a smaller-CTX model).
+- **Right-Hand 5-Tab Workspace Panel (`Changes`, `Files`, `Swarm`, `Web`, `Context`)**: Toggle from the top-right bar (or click **Review** on any turn) to inspect unified turn/workspace Git diffs, preview created/modified files with syntax highlighting, monitor live Swarm workers & `@mention` board messages, browse websites safely with the built-in SSRF-hardened Web Reader, and manage context budgets & scheduled automations.
+- **Opt-In Auto-Populating Persistent Memory**: Toggle **Persistent Memory** On in the **Memory** tab (Off by default = zero writes). Once enabled, NCX-Agent automatically captures created/imported skills, connected MCP servers, newly built modules, verified build/test commands, and preferences (routing any turn that ingested untrusted web/MCP data to a non-blocking **Suggested Memories** confirmation bar).
+- **Multi-Agent Swarm Mode & Slash Commands**: Type `/` in the composer to open the vertical Antigravity-style command menu (`/btw`, `/goal`, `/plan`, `/grill-me`, `/boost`, `/swarm`, `/teamwork`, `/browser`, `/schedule`, `/automation`, `/learn`, `/run-workflow`, `/compact`, `/remember`, `/memory`, `/plugin`, `/skills`, `/mcp`, `/model`, `/image`, `/video`, `/stats`, `/help`). See [`docs/SWARM_AND_WORKFLOWS.md`](SWARM_AND_WORKFLOWS.md) for full details.
+- **One-Click `ncx-sdk` Updates**: Open **MCP Servers** (or **Settings → About**) to see your locally installed `ncx-sdk` version, check PyPI for updates (auto-checked on Cloud profiles only; offline version detection on On-Prem), and upgrade + reconnect `ncx-compute` in one click.

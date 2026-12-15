@@ -8,7 +8,43 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.3.1` enhancements.
+- Post-`1.4.0` enhancements.
+
+---
+
+## [1.4.0] - 2026-12-15
+
+Major feature release delivering **Multi-Agent Swarm Mode (`/swarm` & `/teamwork`)**, **Full Antigravity Slash-Command Parity**, **Opt-In Auto-Populating Persistent Memory**, the **NCX-SDK (`ncx-mcp`) Update Checker & One-Click Upgrader**, the **5-Tab Antigravity Right-Hand Workspace Panel**, **16 Curated Pure-Markdown Starter Skills + Sanitized Importer**, and three **UI Layout & Overflow Bugfixes**.
+
+### Added
+- **Multi-Agent Swarm Mode (`/swarm` & `/teamwork`) (`crates/ncx-core/src/swarm/`, `config.rs`, `runtime.rs`, `ncx-gui/src/views/{workspace_panel,settings}.rs`)**:
+  - Coordinator Agent dynamically decomposes multi-file goals across parallel Worker Agents (or launches the 3-role `/teamwork` preset: `@architect`, `@builder`, `@reviewer`), collaborating on a bounded 200-message `@mention` `SwarmBoard` and synthesizing a unified final report.
+  - Added configurable **`SwarmConfig`** in **Settings → Models & Inference**: **`Max Concurrent Workers`** (`1`–`8`, default **`4`**), **`Swarm Soft Spend Cap`** (default **`$1.00`** per run with `Paused (Spend Cap)` confirmation), **`Max Steps / Worker`** (`2`–`30`, default `12`), **`Specialist Model Routing`** (`Auto` / `Active Only`), and **`Worker Workspace Isolation`** (`Shared + File Lock` via sorted deadlock-free `WorkspaceFileLocks` or opt-in detached `Git Worktree` isolation). Raised `NcxClient` `pool_max_idle_per_host` to `10` for warm parallel HTTP/2 + PQ-TLS streams.
+  - Every Swarm worker routes mutating/shell/MCP actions through the central `ApprovalBroker` and `WorkspacePathGuard` (tagged `Swarm Worker (<name>) · ...`), while read-only roles (`architect`, `reviewer`, `auditor`, `planner`, `researcher`) execute strictly in `Plan (Read-Only)` mode.
+- **Full Antigravity Slash-Command Parity & Vertical Slash Menu (`crates/ncx-core/src/agent/harness.rs`, `scheduler.rs`, `workflows.rs`, `runtime.rs`, `ncx-gui/src/views/chat.rs`)**:
+  - Upgraded the chat `/` popover to an Antigravity-style vertical scrollable command menu with crisp icons and descriptions (covering all Antigravity workflows except `migrate-*` and `feedback`).
+  - Added **`/btw <question>`** (concurrent one-shot side query in a dismissible floating card above the composer that never interrupts streaming turns), **`/goal <objective>`** (high-persistence 30-step verified execution), **`/plan <task>`** (with one-click **`Approve & Execute Plan`** button), **`/grill-me <idea>`** (structured design interview), **`/boost <task>`** (3-perspective parallel synthesis via `tokio::join!`), **`/browser [url|query]`**, **`/learn [topic]`**, **`/plugin`**, **`/schedule <duration|"cron"> <task>`** (pure-Rust 5-field UTC cron + one-shot timer engine persisted in `schedules.json`, running strictly in read-only safety mode), **`/automation`**, and **`/run-workflow [slug] [input]`** (declarative `.ncx-agent/workflows/*.json` pipeline & parallel runner).
+- **Antigravity 5-Tab Right-Hand Workspace Panel (`crates/ncx-gui/src/views/workspace_panel.rs`, `ncx-core/src/tools/{web,git}.rs`)**:
+  - Replaced the single-purpose inspector with a resizable (`300px`–`680px`) 5-tab workspace drawer:
+    - **`Changes`**: Toggle between active-turn diffs (`For Turn` + `Revert Turn`, auto-opened when clicking **Review** on any turn) and live **`Workspace Git`** diffs (`git diff HEAD` + untracked file previews).
+    - **`Files`**: Filter **`Created & Touched`** vs. **`All Files`** with search and inline read-only syntax-highlighted previews (256 KiB cap) + `@ Attach` & `Copy`.
+    - **`Swarm`**: Live Coordinator header, spend meter, Stop/Continue Over Cap controls, Worker cards with spinners/models/tokens/output drawers, `@mention` Message Board, steering input, and quick launcher.
+    - **`Web`**: 100% pure-Rust SSRF-hardened Web Reader with Back/Forward/URL navigation, readable article formatting, collapsible clickable **`Page Links`**, **`Summarize in Chat`**, **`Attach`**, **`Open External ↗`**, and **`Session History`**.
+    - **`Context`**: Full Context Inspector telemetry + live **Scheduled Automations** manager (`Pause`/`Resume`, `Run Now`, `Delete`, inline `+ Add`).
+- **Opt-In Auto-Populating Persistent Memory (`crates/ncx-core/src/memory/auto_capture.rs`, `agent/harness.rs`, `runtime.rs`, `ncx-gui/src/views/chat.rs`)**:
+  - Strictly a zero-op (zero writes, zero suggestions, zero overhead) when Persistent Memory is Off.
+  - When enabled, proactively instructs the agent to use `memory_save`, deterministically auto-captures created/imported Skills, connected MCP servers, newly created workspace tools/modules, verified build/test commands, and explicit user preferences (secret-redacted and deduplicated), and enforces a strict prompt-injection taint gate routing candidates from untrusted web/MCP turns exclusively to a non-blocking **`Suggested Memories`** confirmation bar above the composer.
+- **NCX-SDK (`ncx-mcp`) Update Checker & One-Click Upgrade (`crates/ncx-core/src/mcp/stdio.rs`, `runtime.rs`, `ncx-gui/src/views/{mcp,settings}.rs`)**:
+  - Detects locally installed `ncx-sdk` version via Python `importlib.metadata` (`CREATE_NO_WINDOW`, `env_clear()`, 5s timeout), queries PyPI (`https://pypi.org/pypi/ncx-sdk/json`) strictly on NCX Cloud profiles (zero outbound traffic on On-Prem profiles), surfaces current vs. latest badges in **MCP Servers** and **Settings → About**, and upgrades + automatically reconnects `ncx-compute` in one click.
+- **16 Curated Pure-Markdown Starter Skills & Sanitized Importer (`crates/ncx-core/assets/bundled_skills/`, `skills.rs`, `ncx-gui/src/views/skills.rs`, `docs/THIRD_PARTY_SKILLS_LICENSES.md`)**:
+  - Embedded 16 hand-audited, zero-script Starter Skills (`SkillSource::Bundled`, pre-trusted, **disabled by default = 0 prompt tokens until enabled**) with search + `All / Active / Custom / Starter` filters, category badges, and a one-click **`Import Skill...`** importer that copies strictly pure Markdown `SKILL.md` files while stripping all sibling scripts.
+- **Documentation & Security Audit Updates**:
+  - Added [`docs/SWARM_AND_WORKFLOWS.md`](SWARM_AND_WORKFLOWS.md) and [`docs/THIRD_PARTY_SKILLS_LICENSES.md`](THIRD_PARTY_SKILLS_LICENSES.md); updated `README.md`, `SECURITY.md`, `ACCESSIBILITY.md`, `CONTRIBUTING.md`, `docs/ARCHITECTURE.md`, `docs/GETTING_STARTED.md`, `docs/SKILLS_AND_MCP.md`, `docs/NCX_API_INTEGRATION.md`, `docs/SECURITY_MODEL.md`, and appended the `v1.4.0` Security & CVE Audit Addendum to `docs/SECURITY_AUDIT.md`.
+
+### Fixed
+- **MCP Exposed Tools Card Widening (`crates/ncx-gui/src/views/mcp.rs`)**: Stacked each exposed MCP tool vertically (monospace tool name on line 1, word-wrapped description directly beneath inside a container-clamped frame) so expanding tools never stretches the server card past the page container.
+- **Settings → About Diagnostics Button Spacing (`crates/ncx-gui/src/views/settings.rs`)**: Constrained and wrapped the `Redacted Diagnostics Bundle` description with a guaranteed `>= 16px` horizontal gutter before the **Copy Diagnostics** button.
+- **Settings → Models & Inference Context Window Overflow (`crates/ncx-gui/src/views/settings.rs`)**: Converted **`Context Window (num_ctx)`** into a full-width stacked vertical setting block with wrapped preset buttons (`16K`–`Max`) and added a guaranteed column gutter in `setting_row` so settings cards never expand horizontally beyond modal bounds.
 
 ---
 

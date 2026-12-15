@@ -47,9 +47,11 @@ Before making code changes, review [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md
    - Bound all external buffers (network responses, SSE frames, file reads, command output, MCP frames).
    - Prefer borrowing and `Arc<str>` over per-frame cloning in `ncx-gui`.
    - Never load all conversation histories into RAM simultaneously.
-5. **Security Boundaries**:
+5. **Security & Cross-Platform Boundaries**:
    - Never write API keys or credentials to JSON config files or logs; wrap secrets in `SecretString` (`ZeroizeOnDrop`).
-   - All workspace file paths must flow through `WorkspacePathGuard`.
+   - All workspace file paths must flow through `WorkspacePathGuard`, and all Swarm workers / scheduled automations must uphold central `ApprovalBroker` and read-only default invariants.
+   - Bundled Starter Skills (`crates/ncx-core/assets/bundled_skills/`) MUST remain strictly pure-Markdown (`SKILL.md` only, zero executable scripts) and disabled by default (`0` prompt tokens until enabled), with full license attribution in `docs/THIRD_PARTY_SKILLS_LICENSES.md`.
+   - Never hardcode OS-specific paths (e.g., `r"g:\..."` or `/home/...`) in unit or GUI tests; always construct portable paths via `PathBuf::from(...).join(...)` so Windows, Linux, and macOS CI runners pass identically.
    - Never bypass user approval gates for `run_command` or untrusted workspace skills/MCP servers.
 
 ---

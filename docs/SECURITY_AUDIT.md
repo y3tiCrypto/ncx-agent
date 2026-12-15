@@ -168,3 +168,20 @@ Key security-relevant direct dependency versions pinned in `Cargo.lock`:
 - [x] Cloud profiles strictly pinned to HTTPS `*.ncx.one` with verified certificates
 - [x] Workspace `SKILL.md` and MCP servers default to untrusted until explicit user approval
 - [x] Live production NCX API (`https://api.ncx.one/v1/models` & `/api/v1/status`) verified
+
+---
+
+## v1.4.0 Security & CVE Audit Addendum (2026-12-15)
+
+A focused security, RCE, SSRF, memory-poisoning, and supply-chain audit was completed across every subsystem introduced in `v1.3.0`–`v1.4.0`:
+
+| Surface Audited | Key Files | Risk Assessment & Controls Verified | Status |
+|---|---|---|---|
+| **Multi-Agent Swarm RCE & Approval Bypass** | `crates/ncx-core/src/swarm/{mod,board,orchestrator}.rs` | All Swarm workers invoke `run_agent_turn` through the single central `ApprovalBroker` and `WorkspacePathGuard`; approvals display `Swarm Worker (<name>) · ...`; read-only roles (`architect`/`reviewer`/`auditor`/`planner`/`researcher`) are enforced in `AgentMode::Plan`; concurrency bounded by `Semaphore(1..=8)`; soft spend cap pauses before synthesis. Verified by E2E test `e2e_swarm_coordinator_spawns_parallel_workers_routes_approvals_and_synthesizes`. | **PASS** |
+| **Swarm Deadlock & Worktree Cleanup** | `crates/ncx-core/src/swarm/board.rs`, `mod.rs` | `SwarmBoard` (200-msg ring) and `WorkspaceFileLocks` hold `std::sync::Mutex` only for O(1) lookups (never across `.await`, enforced by `await_holding_lock = "deny"`). Multi-file locks acquire in deterministic sorted order. Optional Git worktrees spawn shell-free (`CREATE_NO_WINDOW`, `sanitized_child_env()`) and auto-remove via `git worktree remove --force`. | **PASS** |
+| **Auto-Populating Persistent Memory Taint Gate** | `crates/ncx-core/src/memory/auto_capture.rs`, `runtime.rs` | Strictly zero disk writes and zero suggestions when `memory.enabled == false`. Every candidate passes through `sanitize_memory_text` (scrubbing API keys, private keys, and spoofed XML tags) and `is_near_duplicate`. Turns with `saw_untrusted_tool_output == true` NEVER auto-save and route strictly to the user-confirmed `SuggestedMemories` bar. Verified by unit + E2E tests. | **PASS** |
+| **Pure-Rust Scheduler & Declarative Workflows** | `crates/ncx-core/src/scheduler.rs`, `workflows.rs` | Zero arbitrary script/shell execution; 5-field cron & duration parser validates strict numeric bounds (`5s..=30d`, max 32 jobs); unattended scheduled runs execute strictly in read-only safety mode; declarative workflows enforce slug validation, canonical confinement, `128 KiB` cap, and `<= 12` steps. | **PASS** |
+| **Bundled Starter Skills & Local Skill Importer** | `crates/ncx-core/src/skills.rs`, `assets/bundled_skills/` | All 16 bundled skills audited to be pure Markdown (`SKILL.md` only, zero `.py`/`.sh`/`.js` scripts) and disabled by default (0 tokens). `import_skill_from_path` rejects non-`.md` files, symlink escapes, NUL bytes, and oversized files (`> 256 KiB`), copying strictly `SKILL.md` only. | **PASS** |
+| **Built-In Web Reader & `ncx-sdk` PyPI Checker** | `crates/ncx-core/src/tools/web.rs`, `mcp/stdio.rs` | `fetch_public_web_page` and `extract_html_links` enforce anti-SSRF + anti-DNS-rebinding IP pinning on every redirect hop (`<= 5` hops, `2 MiB` cap, credential-free client). `detect_installed_ncx_sdk_version` uses `CREATE_NO_WINDOW` + `env_clear()`; `check_ncx_sdk_update` strictly short-circuits with zero network requests on On-Prem profiles (`on_prem_profile_never_queries_pypi`). | **PASS** |
+| **Zero-CVE Dependency & Lint Verification** | `Cargo.toml`, `Cargo.lock` | `cargo audit --deny warnings` scanned **486 crate dependencies** against **1,651 RustSec advisories**: **0 vulnerabilities, 0 warnings**. `#![forbid(unsafe_code)]` preserved in `ncx-core` and `ncx-gui`; `cargo clippy --workspace --all-targets -- -D warnings` passed with 0 warnings; **111/111 tests passed**. | **PASS** |
+

@@ -17,9 +17,10 @@
   - Unified diff lines use explicit `+`, `-`, and `@@` prefixes in addition to green/red tinting.
 - **Keyboard-First Workflow & Global Shortcuts**:
   - Global shortcuts: `Ctrl+K` Command Palette, `Ctrl+N` New Conversation, `Ctrl+,` Settings, `Ctrl+B` Toggle Sidebar, `Ctrl+L` Focus Composer, and `Esc` Dismiss Modal/Overlay.
-  - Configurable `Enter` vs `Ctrl+Enter` prompt submission (`Shift+Enter` for multiline), `@`-mention file/MCP picker, and `/` slash commands (`/agent`, `/plan`, `/chat`, `/model <name>`, `/compact`, `/clear`, `/skills`, `/mcp`, `/stats`, `/help`).
-- **Responsive Layout**:
-  - Resizable left sidebar and right inspector panels with a collapsible sidebar mode for smaller viewports (minimum `960×640`).
+  - Configurable `Enter` vs `Ctrl+Enter` prompt submission (`Shift+Enter` for multiline), `Ctrl+V` / `Ctrl+Shift+V` clipboard image paste, `@`-mention file/MCP picker, and the vertical `/` slash-command palette (`/btw`, `/goal`, `/plan`, `/grill-me`, `/boost`, `/swarm`, `/teamwork`, `/browser`, `/schedule`, `/automation`, `/learn`, `/run-workflow`, `/compact`, `/remember`, `/model`, `/image`, `/video`, `/help`).
+- **Responsive, Non-Overflowing Layout**:
+  - Resizable left sidebar and **5-tab right-hand Workspace Panel (`Changes`, `Files`, `Swarm`, `Web`, `Context`)** (`300px`–`680px`) with a collapsible sidebar mode for smaller viewports (minimum `960×640`).
+  - Wrapped vertical descriptions in **MCP Exposed Tools**, full-width stacked **`Context Window`** controls in **Settings → Models & Inference**, and guaranteed button/text gutters in **Settings → About** prevent horizontal clipping or text collision at any zoom scale (`85%`–`150%`).
 
 ---
 

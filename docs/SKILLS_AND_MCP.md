@@ -21,16 +21,26 @@ description: Reviews Rust code for unnecessary allocations, blocking async calls
 3. Suggest `Arc<str>` or borrowing where strings are cloned in hot loops.
 ```
 
-### Discovery Locations
+### Discovery Locations & 16 Built-In Starter Skills
 
-NCX-Agent automatically discovers skills from:
-1. **Global User Skills** *(trusted by default)*:
+NCX-Agent automatically discovers skills from three tiers:
+1. **Built-In Starter Skills Pack (16 Skills)** *(pre-trusted, **disabled by default** = 0 prompt tokens until toggled on)*:
+   - Hand-audited pure-Markdown skills covering Core Workflow (`concise-planning`, `verification-before-completion`, `brainstorming`, `systematic-debugging`), Security (`skill-security-audit`, `threat-modeling-expert`, `api-security-best-practices`), Quality & Accessibility (`code-review-checklist`, `ui-a11y`), Writing & AI Craft (`documentation-templates`, `copy-editing`, `prompt-engineering`), and Engineering (`test-driven-development`, `rust-pro`, `python-pro`, `sql-pro`).
+   - Zero executable scripts are bundled; full upstream attribution lives in [`docs/THIRD_PARTY_SKILLS_LICENSES.md`](THIRD_PARTY_SKILLS_LICENSES.md). Filter them anytime with the **All / Active / Custom / Starter** bar in the **Skills** tab.
+2. **Global User Skills** *(trusted by default)*:
    - Windows: `%APPDATA%\ncx-agent\skills\<slug>\SKILL.md`
    - macOS: `~/Library/Application Support/ncx-agent/skills/<slug>/SKILL.md`
    - Linux: `~/.config/ncx-agent/skills/<slug>/SKILL.md`
-2. **Workspace Skills** *(untrusted by default until explicitly approved)*:
+3. **Workspace Skills** *(untrusted by default until explicitly approved)*:
    - `<workspace>/.ncx-agent/skills/<slug>/SKILL.md`
    - `<workspace>/.agent/skills/<slug>/SKILL.md`
+
+### One-Click Sanitized Local Skill Importer
+
+Click **`Import Skill...`** in the **Skills** tab to import any external `SKILL.md` file into your Global skills library:
+- Copies **strictly the Markdown `SKILL.md` file only** — any sibling `.py`, `.sh`, `.js`, or binary scripts in a skill folder are ignored and never copied.
+- Enforces valid UTF-8, zero NUL bytes, a `256 KiB` size cap, and strict lowercase slug validation (`^[a-z0-9][a-z0-9_-]{0,63}$`).
+- Imported skills start disabled by default until you toggle them on.
 
 ### Workspace Skill Trust Model
 
@@ -57,7 +67,14 @@ The official NCX Python SDK bundles `ncx-mcp` (exposing 15 live tools for GPU ha
 3. Under **MCP Credential Vault Helper**, save your API key under key name `mcp_ncx_api_key` (stored securely in your OS Credential Manager).
 4. Click **+ Official NCX MCP Preset** — this creates a `ncx-compute` server entry referencing `"NCX_API_KEY": "${keyring:mcp_ncx_api_key}"` so **no plaintext key is ever saved into `mcp.json`**.
 5. Review the command (`ncx-mcp`), click **Trust Server**, and click **Connect**.
-6. Expand **Exposed Tools** to verify discovered tools; they are automatically namespaced as `mcp__ncx-compute__<tool_name>` and exposed to the agent in **Agent** mode.
+6. Expand **Exposed Tools** to inspect discovered tools — each tool renders vertically with its monospace name and word-wrapped description directly beneath it so long tool docs stay readable and never stretch the card. Tools are automatically namespaced as `mcp__ncx-compute__<tool_name>` and exposed to the agent in **Agent** mode.
+
+### Built-In `ncx-sdk` Update Checker & One-Click Upgrade (`v1.4.0`)
+
+- **Local Detection (Offline, Zero Console Flash)**: Automatically inspects the installed `ncx-sdk` version via Python's `importlib.metadata` with `CREATE_NO_WINDOW`, `env_clear()`, and a 5-second timeout.
+- **Cloud-Only PyPI Version Check**: When an NCX Cloud profile is active and `auto_check_updates` is enabled, NCX-Agent checks `https://pypi.org/pypi/ncx-sdk/json` over verified `rustls` HTTPS (`redirect::Policy::none()`, `512 KiB` cap) and displays an **`Update vX.Y.Z available`** badge in both **MCP Servers** and **Settings → About**.
+- **On-Prem Zero-Network Guarantee**: On On-Prem profiles, PyPI checks are strictly skipped with zero outbound requests; only your local installed version is shown.
+- **One-Click Upgrade + Reconnect**: Clicking **`Update ncx-sdk`** upgrades via shell-free `python -m pip install --user --upgrade ncx-sdk` (with virtualenv fallback), re-verifies the installed version, and automatically reconnects any connected `ncx-mcp` server so new tools load immediately.
 
 ### Custom `stdio` and Streamable HTTP/SSE Servers
 

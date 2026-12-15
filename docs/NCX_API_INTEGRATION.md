@@ -48,8 +48,17 @@ NCX-Agent uses a **600-second read timeout** and **SSE streaming (`stream: true`
 
 ---
 
+## Concurrent Swarm Inference Pooling & Cloud-Only PyPI SDK Checks (`v1.4.0`)
+
+- **Multi-Agent Swarm Connection Pool**: `NcxClient` configures `pool_max_idle_per_host(10)` so up to **8 concurrent Swarm workers** (`SwarmConfig.max_concurrent_workers`, default `4`, max `8`), the **Coordinator**, and concurrent **`/btw`** side-queries share warm HTTP/2 + hybrid PQ-TLS 1.3 (`X25519MLKEM768`) connections with minimal handshake overhead.
+- **Specialist Model Routing**: When `SwarmConfig.allow_specialist_models` is enabled, the Coordinator dynamically matches worker roles (`Coding & SWE`, `Deep Reasoning`, `Fast & Edge`) against the live `GET /v1/models` catalog while defaulting cleanly to your active chat model.
+- **Cloud-Only PyPI `ncx-sdk` Check**: PyPI metadata lookups (`https://pypi.org/pypi/ncx-sdk/json`) run **strictly on NCX Cloud profiles** and are disabled completely on On-Prem profiles to preserve air-gap isolation.
+
+---
+
 ## On-Premises Compatibility Behavior
 
 When connected to an On-Prem orchestrator:
-- Core chat inference and model switching require only `GET /v1/models` and `POST /v1/chat/completions`.
+- Core chat inference, Swarm mode, and model switching require only `GET /v1/models` and `POST /v1/chat/completions`.
+- External release checks (GitHub Releases and PyPI `ncx-sdk`) are strictly short-circuited with zero outbound traffic.
 - If `/v1/usage`, `/v1/stats/metrics`, or `/api/v1/status` return HTTP `404` or `501`, NCX-Agent displays a clean notice in the **Usage & Stats** tab while keeping the **Active Conversation Local Ledger** (local per-model token and cost tracking) fully operational.

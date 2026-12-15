@@ -13,9 +13,9 @@ Only the latest minor release receives active security patches and dependency up
 
 | Version | Supported |
 |---|---|
-| `1.0.x` *(GA)* | :white_check_mark: Yes |
-| `0.9.x` *(RC)* | :white_check_mark: Yes |
-| `< 0.9.0` | :x: No |
+| `1.4.x` *(Current)* | :white_check_mark: Yes |
+| `1.3.x` | :white_check_mark: Security patches |
+| `< 1.3.0` | :x: No |
 
 ---
 
@@ -40,11 +40,11 @@ Instead, please report suspected vulnerabilities privately using **GitHub Securi
 
 We are especially interested in reports involving:
 
-- **Remote Code Execution (RCE)** or approval-gate bypasses in `run_command` or MCP `stdio` server spawning
-- **Workspace Confinement Bypasses** in `WorkspacePathGuard` (path traversal, symlink/junction escapes, TOCTOU races, Windows UNC/device/ADS paths)
-- **Credential Exposure** (API keys or MCP secrets leaking into logs, config files, error strings, redirects, or child process environments)
-- **Indirect Prompt Injection Escalation** (bypassing untrusted workspace `SKILL.md` gates, tool-name collisions, or Plan-mode read-only enforcement)
-- **TLS / SSRF / Redirect Weaknesses** (especially Cloud profile `*.ncx.one` HTTPS pinning or On-Prem TLS isolation)
+- **Remote Code Execution (RCE)** or approval-gate bypasses in `run_command`, Multi-Agent Swarm workers (`/swarm`), scheduled automations (`/schedule`), declarative workflows (`/run-workflow`), or MCP `stdio` server spawning
+- **Workspace Confinement Bypasses** in `WorkspacePathGuard` (path traversal, symlink/junction escapes, TOCTOU races, Windows UNC/device/ADS paths, or Swarm Git worktree handling)
+- **Credential Exposure** (API keys or MCP secrets leaking into logs, config files, error strings, redirects, Persistent Memory auto-capture, or child process environments)
+- **Indirect Prompt Injection & Memory Poisoning** (bypassing untrusted workspace `SKILL.md` / `MEMORY.md` gates, Auto-Memory untrusted-turn taint confirmation, tool-name collisions, or Plan-mode read-only enforcement)
+- **TLS / SSRF / Redirect Weaknesses** (especially Cloud profile `*.ncx.one` HTTPS pinning, built-in `fetch_url` / `Web` panel anti-SSRF IP pinning, PyPI `ncx-sdk` Cloud-only checks, or On-Prem air-gap isolation)
 - **Supply-Chain / Dependency CVEs** in `Cargo.lock`
 
 ---
@@ -52,5 +52,5 @@ We are especially interested in reports involving:
 ## Out of Scope
 
 - Security issues in third-party MCP servers explicitly installed and trusted by the user
-- Intentionally disabling built-in protections (for example, setting `X-NCX-Privacy-Shield: off` or enabling `allow_insecure_tls` on an untrusted network)
+- Intentionally disabling built-in protections (for example, setting `X-NCX-Privacy-Shield: off`)
 - Vulnerabilities on the remote NCX Cloud API itself (please report those directly to NuCompute Exchange)

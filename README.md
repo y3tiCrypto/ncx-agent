@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/CHANGE_LOG.md"><img src="https://img.shields.io/badge/Version-v1.3.1-4F7DF3.svg" alt="Version v1.3.1" /></a>
+  <a href="docs/CHANGE_LOG.md"><img src="https://img.shields.io/badge/Version-v1.4.0-4F7DF3.svg" alt="Version v1.4.0" /></a>
   <a href="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml"><img src="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml"><img src="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024%20Edition-orange.svg" alt="Rust 2024" /></a>
@@ -21,19 +21,20 @@
 
 ## Highlights
 
-- **Antigravity-Inspired Native UX (`eframe` / `egui` 0.38)**: Single self-contained pure-Rust desktop binary with zero WebView, zero Windows console popup, native OS typography (`Segoe UI` / `SF Pro` / `Inter`), crisp custom vector icons, pure neutral-carbon Dark (Default) & studio white Light palettes, a true bottom-pinned floating composer, collapsible sidebar with Pinned & Projects sections, a floating two-column Settings modal, and a toggleable context inspector.
+- **Antigravity-Inspired Native UX (`eframe` / `egui` 0.38)**: Single self-contained pure-Rust desktop binary with zero WebView, zero Windows console popup, native OS typography (`Segoe UI` / `SF Pro` / `Inter`), crisp custom vector icons, pure neutral-carbon Dark (Default) & studio white Light palettes, a true bottom-pinned floating composer with an Antigravity vertical slash-command menu, collapsible sidebar with project-nested conversations, a floating two-column Settings modal, and a resizable **5-Tab Right-Hand Workspace Panel (`Changes`, `Files`, `Swarm`, `Web`, `Context`)**.
+- **Multi-Agent Swarm Mode (`/swarm` & `/teamwork`) & Full Slash-Command Parity (`v1.4.0`)**: Coordinator Agent decomposes multi-file goals across parallel Worker Agents bounded by a user-configurable concurrency setting (`1`–`8` workers, default `4`), collaborating on a shared `@mention` Message Board with per-file write mutexes (or optional Git worktree isolation), specialist live NCX model routing, and a configurable soft spend guard (default `$1.00`/run). Full Antigravity slash-command parity: `/btw` (concurrent side-queries that never interrupt active turns), `/goal`, `/plan` (with one-click **Approve & Execute Plan**), `/grill-me`, `/boost` (3-perspective parallel synthesis), `/swarm`, `/teamwork`, `/browser`, `/schedule` (pure-Rust 5-field UTC cron & one-shot timers), `/automation`, `/learn`, `/run-workflow` (declarative `.ncx-agent/workflows/*.json` pipelines), `/compact`, `/remember`, `/memory`, `/plugin`, `/skills`, `/mcp`, `/model`, `/image`, `/video`, and `/stats`.
 - **Dark Mode (Default) & Light Mode**: Custom Antigravity-inspired design token palettes with one-click instant switching and persisted preference.
-- **Live On-the-Fly Model Switching, Clipboard Image Paste & Multi-Modal Auto-Routing**: Models are dynamically pulled from `GET /v1/models` with live availability, worker counts, context window sizes, and market-indexed `$ / 1M` token pricing. Swap models mid-conversation without losing chat history, paste screenshots/images directly into prompts (`Ctrl+V` / `Cmd+V`, `Ctrl+Shift+V`, drag-and-drop, or `+ → Paste Image / File`) with inline thumbnails, and generate images (`FLUX.2 Klein 4B` / `FLUX.1 Schnell`) or videos (`Wan 2.2 T2V A14B`) automatically via Auto-Routing (or `/image` & `/video`) with inline chat rendering, one-click `Copy Image`, and instant swap-back to your active chat model.
+- **Live On-the-Fly Model Switching, Clipboard Image Paste & Multi-Modal Auto-Routing**: Models are dynamically pulled from `GET /v1/models` with plain-English descriptions, task category filters (`All`, `Vision`, `Coding`, `Reasoning`, `Frontier`, `Fast & Edge`, `Image & Video`), worker counts, context window sizes, and market-indexed `$ / 1M` token pricing. Swap models mid-conversation without losing chat history, paste screenshots/images directly into prompts (`Ctrl+V` / `Cmd+V`, `Ctrl+Shift+V`, drag-and-drop, or `+ → Paste Image / File`) with inline thumbnails, and generate images (`FLUX.2 Klein 4B` / `FLUX.1 Schnell` with 4-step speed optimization & automatic failover) or videos (`Wan 2.2 T2V A14B`) automatically via Auto-Routing with live spinners, inline chat rendering, one-click `Copy Image`, and instant swap-back to your active chat model.
 - **NCX Cloud & On-Premises Support**:
   - **Cloud Profiles**: Connect to official HTTPS `*.ncx.one` gateways (`api.ncx.one`, `api-lon-01.ncx.one` for 600s deep reasoning, `api-us-01.ncx.one`, `api-sgp-01.ncx.one`, and regional edges) with verified TLS strictly enforced.
   - **On-Prem / LAN Profiles**: Point directly to your local or LAN NCX orchestrator (`http://` or `https://`), with optional authentication, verified custom Root CA / self-signed PEM certificate bundle loading, strict `allowed_hosts` allowlisting, and optional SHA-256 leaf pinning (TLS certificate verification is never disabled).
-- **Full Agent Harness & Built-In Safe Web Research (`v1.3.0`)**: Workspace-confined file tools (`read_file`, `list_dir`, `search_files`, `write_file`, `edit_file` with unified diff previews), approval-gated shell execution (`run_command`), built-in SSRF-hardened read-only web tools (`fetch_url` & `web_search` available across Agent, Plan, and Chat modes — even without a workspace folder open), and slash commands (`/plan`, `/agent`, `/chat`, `/model`, `/image`, `/video`, `/remember`, `/memory`, `/compact`, `/clear`, `/skills`, `/mcp`, `/stats`).
-- **Opt-In Token-Saving Persistent Memory (`v1.1.0`)**:
-  - 3-tier pure-Rust hybrid memory engine (**Opt-In Off by default**, zero extra dependencies): **Tier 1 Core Pinned Memory** (deterministic KV-cache-friendly prefix), **Tier 2 Zero-Token Local BM25 Recall** (plus opt-in NCX `POST /v1/embeddings` `bge-large-en-v1.5` hybrid semantic fusion and `memory_search`/`memory_save`/`memory_forget` tools), and **Tier 3 NCX Warm Context (`X-NCX-Context-Pin`) + Stale Tool-Output Folding** (folds verbose tool outputs older than 3 turns into 1-line stubs).
-  - Hardened against memory poisoning: automatic secret redaction before persistence/embedding, XML delimiter sanitization, explicit trust gate for `.ncx-agent/MEMORY.md`, mandatory user approval escalation after untrusted tool outputs, and transparent Post-Quantum at-rest encryption when enabled.
-- **Skills (`SKILL.md`) & Native MCP Client**:
-  - Discover and manage global and workspace `SKILL.md` modules (workspace skills are isolated as untrusted until explicitly approved).
-  - Native JSON-RPC 2.0 **Model Context Protocol (MCP)** client supporting both `stdio` (direct shell-free executable launch with `${keyring:...}` secret resolution) and Streamable HTTP/SSE transports, plus a one-click preset for the official `ncx-mcp` server.
+- **Full Agent Harness & Built-In Safe Web Reader (`v1.3.0` + `v1.4.0`)**: Workspace-confined file tools (`read_file`, `list_dir`, `search_files`, `write_file`, `edit_file` with unified diff previews), approval-gated shell execution (`run_command`), and built-in SSRF-hardened read-only web research tools (`fetch_url` & `web_search` plus the right-hand **`Web`** Reader panel with clickable links, `Summarize in Chat`, `Attach`, and session history — available across Agent, Plan, and Chat modes even without a workspace open).
+- **Opt-In Auto-Populating Persistent Memory (`v1.1.0` + `v1.4.0`)**:
+  - 3-tier pure-Rust hybrid memory engine (**Opt-In Off by default** — zero writes and zero overhead until enabled): **Tier 1 Core Pinned Memory** (deterministic KV-cache-friendly prefix), **Tier 2 Zero-Token Local BM25 Recall** (plus opt-in NCX `POST /v1/embeddings` `bge-large-en-v1.5` hybrid semantic fusion and `memory_search`/`memory_save`/`memory_forget` tools), and **Tier 3 NCX Warm Context (`X-NCX-Context-Pin`) + Stale Tool-Output Folding**.
+  - **Automatic Population When Enabled**: Deterministically captures created/imported skills, connected MCP servers, newly created workspace tools/modules, verified build/test commands, and durable preferences (secret-redacted and deduplicated). Turns that ingest untrusted web/MCP data strictly route candidates to a non-blocking **`Suggested Memories`** confirmation bar to prevent memory poisoning.
+- **16 Curated Starter Skills, Sanitized Importer & Native MCP Client + NCX-SDK Updater**:
+  - Ships with **16 hand-audited, pure-Markdown Starter Skills** (zero executable scripts, disabled by default = 0 prompt tokens until enabled) plus a one-click **`Import Skill...`** importer that strips any helper scripts, alongside global and workspace `SKILL.md` modules.
+  - Native JSON-RPC 2.0 **Model Context Protocol (MCP)** client supporting `stdio` (direct shell-free launch with `${keyring:...}` secret resolution) and Streamable HTTP/SSE transports, plus a one-click `ncx-compute` preset and built-in **`ncx-sdk` version & PyPI update checker** (auto-checks on Cloud profiles only; zero outbound traffic on On-Prem) with one-click upgrade + automatic reconnect.
 - **Live NCX Usage, Billing Receipts & Telemetry**:
   - Account usage queries (`GET /v1/usage?days=N`, `?month=YYYY-MM`, `?from=&to=`).
   - Per-call billing reconciliation (`GET /v1/usage?request_id=...`) directly from any assistant turn.
@@ -94,7 +95,7 @@ cargo run --release --bin ncx-agent
 
 NCX-Agent follows **[Semantic Versioning 2.0.0](https://semver.org/)** (`vMAJOR.MINOR.PATCH`), sourced centrally from `[workspace.package].version` in [`Cargo.toml`](Cargo.toml):
 
-- **Current Version**: **`v1.0.4`** — see full release history in **[`docs/CHANGE_LOG.md`](docs/CHANGE_LOG.md)**.
+- **Current Version**: **`v1.4.0`** — see full release history in **[`docs/CHANGE_LOG.md`](docs/CHANGE_LOG.md)**.
 - **Branch & Commit Audit Trail**: `main` maintains conventional commits (`feat`, `fix`, `docs`, `chore`) with automated CI verification on every push and pull request.
 - **Automated Cross-Platform Builds (GitHub Actions)**:
   - **[CI Workflow](.github/workflows/ci.yml)**: Runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo audit --deny warnings`, and compiles, tests & packages native installers on **Windows (`x86_64`)**, **Linux (`x86_64`)**, and **macOS (`aarch64`)**.
@@ -123,9 +124,11 @@ All technical documentation, changelog history, and security audits live inside 
 | [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md) | Installation, Cloud & On-Prem setup, OS Credential Manager, and daily workflow |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Crate layout, multi-threading/actor model, memory optimizations, and storage layout |
 | [`docs/NCX_API_INTEGRATION.md`](docs/NCX_API_INTEGRATION.md) | NCX API v4.2.5 endpoints, SSE streaming, reasoning controls, privacy shield, and usage stats |
-| [`docs/SKILLS_AND_MCP.md`](docs/SKILLS_AND_MCP.md) | Writing `SKILL.md` skills, workspace trust model, and configuring `stdio` / HTTP MCP servers |
-| [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) | Threat model, path/command sandboxing, TLS/redirect rules, and prompt-injection defenses |
-| [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md) | Baseline v0.1.0 codebase Security, CVE, and RCE Audit Report |
+| [`docs/SKILLS_AND_MCP.md`](docs/SKILLS_AND_MCP.md) | 16 Starter Skills, sanitized skill importer, workspace trust model, MCP servers, and `ncx-sdk` updater |
+| [`docs/SWARM_AND_WORKFLOWS.md`](docs/SWARM_AND_WORKFLOWS.md) | Multi-Agent Swarm (`/swarm`, `/teamwork`), full slash commands, `/schedule` cron, declarative workflows, and 5-tab right panel |
+| [`docs/THIRD_PARTY_SKILLS_LICENSES.md`](docs/THIRD_PARTY_SKILLS_LICENSES.md) | Attribution and open-source licenses for the 16 bundled pure-Markdown Starter Skills |
+| [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) | Threat model, path/command/Swarm sandboxing, SSRF/TLS/redirect rules, and prompt-injection defenses |
+| [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md) | Codebase Security, CVE, and RCE Audit Report (including v1.4.0 addendum) |
 | [`docs/SECURITY_AUDIT_v1.0.md`](docs/SECURITY_AUDIT_v1.0.md) | Comprehensive v1.0.0 GA Security, Post-Quantum & RCE Audit Report |
 
 Community & governance policies (repository root):
