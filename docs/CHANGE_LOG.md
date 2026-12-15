@@ -8,7 +8,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Release candidate verification toward `v1.0.0` GA.
+- Post-`1.0.0` enhancements.
+
+---
+
+## [1.0.0] - 2026-12-15
+
+**NCX-Agent v1.0.0 General Availability (GA)** — Production-grade, pure-Rust, Antigravity-inspired AI Agent Harness for NuCompute Exchange (NCX API v4.2.5) Cloud & On-Premises orchestrators.
+
+### Release Highlights
+- **Verified Cross-Platform Builds & Native Installers**: Windows (`x86_64` Inno Setup `.exe` + portable `.zip`, PE GUI Subsystem `2` with zero console window), Linux (`x86_64` `.deb` + `.tar.gz`), and macOS (`aarch64` `.dmg` + `.tar.gz`), shipped with `SHA256SUMS.txt`, `SHA512SUMS.txt`, CycloneDX 1.5 SBOM (`sbom-cyclonedx.json`), and conditional GitHub SLSA Build Provenance.
+- **Power-User Antigravity UX & Agent Harness**:
+  - Live streaming terminal output (`50ms` coalescing) with inline Stop, per-turn file checkpoints & one-click Revert (`N files changed +A -B [Review] [Revert]`), queued follow-up messages, turn editing/forking, zero-CVE syntax highlighting & code copy, `Ctrl+K` Command Palette, `@`-mentions (`@file:start-end`, `@mcp:server/uri`), drag-and-drop multimodal attachments (PNG/JPEG/WebP up to `4 MiB`), `/` slash + MCP prompts, and Git branch breadcrumb.
+- **1M Context Budgeting & Resilience**:
+  - Configurable `num_ctx` up to `1,048,576` (`16K | 64K | 128K | 256K | 1M` presets), live Context Budget meter with `>= 80%` Compact prompt, bounded pre-stream HTTP retries, automatic NCX swarm tool-call fallback, schema-versioned corrupt-config quarantine, and secret-redacted rotating logs + crash hook.
+- **Zero-Trust Security, OS Confinement & Post-Quantum Cryptography**:
+  - `#![forbid(unsafe_code)]` across `ncx-core` and `ncx-gui`, with minimal audited OS confinement isolated in `crates/ncx-sandbox` (Windows Job Objects + user-SID NTFS ACLs, Linux Landlock LSM, macOS Seatbelt `sandbox-exec`).
+  - NIST FIPS 203 hybrid PQ-TLS 1.3 (`X25519MLKEM768` via `rustls` + `aws-lc-rs`), opt-in CNSA 2.0 `HKDF-SHA-512` + `ChaCha20-Poly1305` local conversation encryption, Enterprise On-Prem `allowed_hosts` & `tls_pin_sha256` policies, and Cloud-only hybrid `Ed25519 + NIST FIPS 204 ML-DSA-65` release verification (strictly zero-network on On-Prem).
+- **Accessibility, Fuzzing & Live NCX Cloud E2E Verification**:
+  - WCAG AAA High-Contrast Dark & Light themes, UI Zoom (`85%`–`150%`), Reduced Motion, 54 deterministic unit/E2E/soak/adversarial tests, 5 `cargo-fuzz` targets, **0 CVEs / 0 warnings** (`cargo audit --deny warnings` across 486 crate dependencies), second full security audit ([`docs/SECURITY_AUDIT_v1.0.md`](SECURITY_AUDIT_v1.0.md)), and live NCX Cloud E2E sign-off on **Qwen 4 35B (`1M` CTX)**.
 
 ---
 
