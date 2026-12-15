@@ -110,6 +110,56 @@ pub enum SettingsTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelPickerFilter {
+    All,
+    Vision,
+    Coding,
+    Reasoning,
+    Frontier,
+    FastEdge,
+    ImageVideo,
+}
+
+impl ModelPickerFilter {
+    pub const ALL: &'static [Self] = &[
+        Self::All,
+        Self::Vision,
+        Self::Coding,
+        Self::Reasoning,
+        Self::Frontier,
+        Self::FastEdge,
+        Self::ImageVideo,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Vision => "Vision",
+            Self::Coding => "Coding",
+            Self::Reasoning => "Reasoning",
+            Self::Frontier => "Frontier",
+            Self::FastEdge => "Fast & Edge",
+            Self::ImageVideo => "Image & Video",
+        }
+    }
+
+    pub fn matches(self, model: &ModelInfo) -> bool {
+        match self {
+            Self::All => true,
+            Self::Vision => model.supports_vision(),
+            Self::Coding => model.catalog_category() == ncx_core::ModelCategory::CodingSwe,
+            Self::Reasoning => model.catalog_category() == ncx_core::ModelCategory::DeepReasoning,
+            Self::Frontier => model.catalog_category() == ncx_core::ModelCategory::FrontierMoe,
+            Self::FastEdge => model.catalog_category() == ncx_core::ModelCategory::FastEdge,
+            Self::ImageVideo => matches!(
+                model.catalog_category(),
+                ncx_core::ModelCategory::ImageGen | ncx_core::ModelCategory::TextToVideo
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsagePeriodTab {
     Days7,
     Days30,
@@ -260,6 +310,7 @@ pub struct NcxAgentApp {
     pub composer_text: String,
     pub chat_search: String,
     pub model_search: String,
+    pub model_category_filter: ModelPickerFilter,
     pub show_model_picker: bool,
     pub show_command_palette: bool,
     pub command_palette_query: String,
@@ -352,6 +403,7 @@ impl NcxAgentApp {
             composer_text: String::new(),
             chat_search: String::new(),
             model_search: String::new(),
+            model_category_filter: ModelPickerFilter::All,
             show_model_picker: false,
             show_command_palette: false,
             command_palette_query: String::new(),
@@ -430,6 +482,7 @@ impl NcxAgentApp {
             composer_text: String::new(),
             chat_search: String::new(),
             model_search: String::new(),
+            model_category_filter: ModelPickerFilter::All,
             show_model_picker: false,
             show_command_palette: false,
             command_palette_query: String::new(),

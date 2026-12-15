@@ -6,12 +6,14 @@ use std::time::Instant;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::{
     AgentMode, ApprovalDecision, ConversationTurn, GeneratedMedia, GeneratedMediaKind,
-    ModelSortOrder, PromptAttachment, ReasoningEffort, RiskLevel, ToastLevel, ToolStatus,
-    UiCommand, compare_models,
+    ModelCategory, ModelSortOrder, PromptAttachment, ReasoningEffort, RiskLevel, ToastLevel,
+    ToolStatus, UiCommand, compare_models,
 };
 use uuid::Uuid;
 
-use crate::app::{ActiveTab, NcxAgentApp, SettingsTab, get_or_load_attachment_texture};
+use crate::app::{
+    ActiveTab, ModelPickerFilter, NcxAgentApp, SettingsTab, get_or_load_attachment_texture,
+};
 use crate::highlight::render_rich_markdown;
 use crate::icons::{Icon, draw_icon_in_rect, icon_button, paint_icon};
 use crate::theme::{
@@ -1406,10 +1408,17 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                         egui::StrokeKind::Inside,
                     );
                 }
-                if model_click
-                    .on_hover_text("Switch NCX model on the fly")
-                    .clicked()
-                {
+                let model_hover = if let Some(m) = app.active_model() {
+                    format!(
+                        "{} · {}\n{}\n\nClick to switch NCX model on the fly",
+                        m.display_name(),
+                        m.category_badge(),
+                        m.short_description(),
+                    )
+                } else {
+                    "Switch NCX model on the fly".to_owned()
+                };
+                if model_click.on_hover_text(model_hover).clicked() {
                     app.show_model_picker = !app.show_model_picker;
                 }
 
@@ -1761,8 +1770,8 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
     }
     let p = app.palette;
     let screen = ctx.content_rect();
-    let modal_w = (screen.width() - 64.0).clamp(460.0, 620.0);
-    let modal_h = (screen.height() - 96.0).clamp(380.0, 540.0);
+    let modal_w = (screen.width() - 64.0).clamp(500.0, 700.0);
+    let modal_h = (screen.height() - 88.0).clamp(420.0, 620.0);
     let mut close_requested = false;
     let mut chosen_model: Option<Arc<str>> = None;
     let mut trigger_refresh = false;
@@ -1789,13 +1798,23 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
 
             // Header row: Title + Close X
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Select NCX Model")
-                        .size(15.5)
-                        .strong()
-                        .color(p.text_primary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        RichText::new("Select NCX Model")
+                            .size(15.5)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Browse by task or search by capability — each model shows what it is best suited for.",
+                        )
+                        .size(11.5)
+                        .color(p.text_muted),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                     if icon_button(
                         ui,
                         Icon::Close,
@@ -1812,7 +1831,7 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
             });
             ui.add_space(10.0);
 
-            // Search + Refresh bar
+            // Search + Refresh bar (matches model name, ID, category, and description)
             ui.horizontal(|ui| {
                 Frame::NONE
                     .fill(p.bg_code)
@@ -1824,7 +1843,9 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
                             paint_icon(ui, Icon::Search, 13.0, p.text_muted);
                             ui.add(
                                 egui::TextEdit::singleline(&mut app.model_search)
-                                    .hint_text("Search live NCX models...")
+                                    .hint_text(
+                                        "Search by model name or task (coding, vision, math, image)...",
+                                    )
                                     .frame(Frame::NONE)
                                     .desired_width((ui.available_width() - 96.0).max(160.0)),
                             );
@@ -1845,6 +1866,67 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
             });
             ui.add_space(8.0);
 
+            // Beginner-friendly Task / Category filter pills (matching ncx.one/models)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for &filter in ModelPickerFilter::ALL {
+                    let selected = app.model_category_filter == filter;
+                    let btn = egui::Button::new(
+                        RichText::new(filter.label())
+                            .size(11.5)
+                            .color(if selected {
+                                p.accent
+                            } else {
+                                p.text_secondary
+                            }),
+                    )
+                    .fill(if selected {
+                        p.accent_card_bg
+                    } else {
+                        p.bg_elevated
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if selected {
+                            p.accent_card_border
+                        } else {
+                            p.border_subtle
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(egui::vec2(0.0, 24.0));
+                    if ui.add(btn).clicked() {
+                        app.model_category_filter = filter;
+                    }
+                }
+            });
+            ui.add_space(8.0);
+
+            let q = app.model_search.trim().to_ascii_lowercase();
+            let active_filter = app.model_category_filter;
+            let mut sorted_indices: Vec<usize> = (0..app.models.len())
+                .filter(|&i| {
+                    let m = &app.models[i];
+                    if !active_filter.matches(m) {
+                        return false;
+                    }
+                    if q.is_empty() {
+                        return true;
+                    }
+                    m.id.to_ascii_lowercase().contains(&q)
+                        || m.display_name().to_ascii_lowercase().contains(&q)
+                        || m.category_badge().to_ascii_lowercase().contains(&q)
+                        || m.short_description().to_ascii_lowercase().contains(&q)
+                })
+                .collect();
+            sorted_indices.sort_by(|&a, &b| {
+                compare_models(
+                    &app.models[a],
+                    &app.models[b],
+                    app.config.model_sort_order,
+                )
+            });
+
             // Sort bar: Smallest->Largest (Params ↑), Largest->Smallest (Params ↓), or A–Z
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Sort").size(11.5).color(p.text_muted));
@@ -1861,33 +1943,17 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
                     sort_changed = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{} live models", app.models.len()))
-                            .size(11.5)
-                            .color(p.text_muted),
-                    );
+                    let count_lbl = if sorted_indices.len() == app.models.len() {
+                        format!("{} live models", app.models.len())
+                    } else {
+                        format!("{} of {} live models", sorted_indices.len(), app.models.len())
+                    };
+                    ui.label(RichText::new(count_lbl).size(11.5).color(p.text_muted));
                 });
             });
             ui.add_space(8.0);
             hairline_divider(ui, &p);
             ui.add_space(8.0);
-
-            let q = app.model_search.to_ascii_lowercase();
-            let mut sorted_indices: Vec<usize> = (0..app.models.len())
-                .filter(|&i| {
-                    let m = &app.models[i];
-                    q.is_empty()
-                        || m.id.to_ascii_lowercase().contains(&q)
-                        || m.display_name().to_ascii_lowercase().contains(&q)
-                })
-                .collect();
-            sorted_indices.sort_by(|&a, &b| {
-                compare_models(
-                    &app.models[a],
-                    &app.models[b],
-                    app.config.model_sort_order,
-                )
-            });
 
             egui::ScrollArea::vertical()
                 .id_salt("model_picker_scroll")
@@ -1901,17 +1967,37 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
                             .color(p.text_muted),
                         );
                     } else if sorted_indices.is_empty() {
-                        ui.label(
-                            RichText::new("No matching NCX models.")
-                                .size(12.5)
-                                .color(p.text_muted),
-                        );
+                        ui.add_space(12.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("No models match your current filter or search.")
+                                    .size(12.5)
+                                    .color(p.text_muted),
+                            );
+                            ui.add_space(8.0);
+                            if ui
+                                .add(styled_button(
+                                    &p,
+                                    "Reset Filters",
+                                    ButtonTone::Secondary,
+                                    112.0,
+                                    BTN_HEIGHT_SM,
+                                ))
+                                .clicked()
+                            {
+                                app.model_search.clear();
+                                app.model_category_filter = ModelPickerFilter::All;
+                            }
+                        });
                     }
 
+                    let mut saw_chat_model = false;
                     let mut showed_media_divider = false;
                     for idx in sorted_indices {
                         let model = &app.models[idx];
-                        if !model.is_chat_model() && !showed_media_divider {
+                        if model.is_chat_model() {
+                            saw_chat_model = true;
+                        } else if saw_chat_model && !showed_media_divider {
                             showed_media_divider = true;
                             ui.add_space(6.0);
                             hairline_divider(ui, &p);
@@ -1931,6 +2017,18 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
                             .as_ref()
                             .is_some_and(|id| id == &model.id);
 
+                        let category_col = match model.catalog_category() {
+                            ModelCategory::MultimodalVision => p.accent,
+                            ModelCategory::CodingSwe => p.success,
+                            ModelCategory::DeepReasoning => p.warning,
+                            ModelCategory::FrontierMoe => p.accent,
+                            ModelCategory::FastEdge => p.text_secondary,
+                            ModelCategory::ImageGen | ModelCategory::TextToVideo => p.warning,
+                            ModelCategory::GeneralChat => p.text_secondary,
+                        };
+                        let badge_label = model.category_badge();
+                        let description = model.short_description();
+
                         let row = Frame::NONE
                             .fill(if is_selected {
                                 p.accent_card_bg
@@ -1946,7 +2044,7 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
                                 },
                             ))
                             .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(12, 9))
+                            .inner_margin(Margin::symmetric(12, 10))
                             .show(ui, |ui| {
                                 ui.set_width((ui.available_width() - 24.0).max(160.0));
                                 ui.horizontal(|ui| {
@@ -1968,14 +2066,16 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if let Some(cost) = model.cost_per_1m_tokens {
-                                                pill_badge(
-                                                    ui,
-                                                    &format!("${cost:.2}/1M"),
-                                                    p.bg_code,
-                                                    p.success,
-                                                );
+                                                let price_str = if model.is_video_model() {
+                                                    format!("${cost:.2}/sec")
+                                                } else {
+                                                    format!("${cost:.2}/1M")
+                                                };
+                                                pill_badge(ui, &price_str, p.bg_code, p.success);
                                             }
-                                            if let Some(c) = model.effective_context_window() {
+                                            if model.is_chat_model()
+                                                && let Some(c) = model.effective_context_window()
+                                            {
                                                 pill_badge(
                                                     ui,
                                                     &format_ctx_short(c),
@@ -1997,12 +2097,32 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
                                         },
                                     );
                                 });
-                                ui.label(
-                                    RichText::new(model.id.as_ref())
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(p.text_muted),
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&description)
+                                            .size(12.0)
+                                            .color(p.text_secondary),
+                                    )
+                                    .wrap(),
                                 );
+                                ui.add_space(5.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    pill_badge(ui, &badge_label, p.bg_code, category_col);
+                                    if model.supports_vision()
+                                        && !badge_label.to_ascii_lowercase().contains("vision")
+                                        && !badge_label.to_ascii_lowercase().contains("vl")
+                                    {
+                                        pill_badge(ui, "Vision", p.bg_code, p.accent);
+                                    }
+                                    ui.label(
+                                        RichText::new(model.id.as_ref())
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(p.text_muted),
+                                    );
+                                });
                             })
                             .response;
 
@@ -2016,7 +2136,7 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
                         {
                             chosen_model = Some(Arc::clone(&model.id));
                         }
-                        ui.add_space(5.0);
+                        ui.add_space(6.0);
                     }
                 });
         });
@@ -2523,5 +2643,118 @@ fn open_local_media_in_os(path: &std::path::Path) {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ncx_core::ModelInfo;
+
+    fn sample_model(id: &str, name: &str, ctx: u32, cost: f64) -> ModelInfo {
+        ModelInfo {
+            id: Arc::from(id),
+            object: Some("model".to_owned()),
+            created: None,
+            owned_by: Some(Arc::from("ncx-swarm")),
+            name: Some(Arc::from(name)),
+            available: true,
+            available_workers: Some(6),
+            served_model: None,
+            context_window: Some(ctx),
+            max_context_length: Some(ctx),
+            vram_required_gb: Some(24.0),
+            cost_per_1m_tokens: Some(cost),
+            supports_system_role: true,
+            description: None,
+            category: None,
+        }
+    }
+
+    #[test]
+    fn model_picker_renders_descriptions_and_filters_by_task_category() {
+        let ctx = egui::Context::default();
+        let mut app = NcxAgentApp::new_for_test(&ctx);
+        app.models = Arc::from(vec![
+            sample_model(
+                "Qwen/Qwen4-35B-A3B",
+                "Qwen 4 35B (A3B MoE)",
+                1_048_576,
+                0.05,
+            ),
+            sample_model(
+                "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+                "Qwen 3 Coder 30B (A3B MoE)",
+                262_144,
+                0.24,
+            ),
+            sample_model(
+                "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+                "DeepSeek R1 Distill 32B",
+                131_072,
+                0.24,
+            ),
+            sample_model(
+                "black-forest-labs/FLUX.2-klein-4B",
+                "FLUX.2 Klein 4B",
+                1024,
+                0.15,
+            ),
+            sample_model(
+                "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+                "Wan 2.2 T2V A14B (Video MoE)",
+                512,
+                0.09,
+            ),
+        ]);
+        app.show_model_picker = true;
+
+        // Verify category filter matching semantics
+        let vision_matches: Vec<&str> = app
+            .models
+            .iter()
+            .filter(|m| ModelPickerFilter::Vision.matches(m))
+            .map(ModelInfo::display_name)
+            .collect();
+        assert_eq!(vision_matches, vec!["Qwen 4 35B (A3B MoE)"]);
+
+        let coding_matches: Vec<&str> = app
+            .models
+            .iter()
+            .filter(|m| ModelPickerFilter::Coding.matches(m))
+            .map(ModelInfo::display_name)
+            .collect();
+        assert_eq!(coding_matches, vec!["Qwen 3 Coder 30B (A3B MoE)"]);
+
+        let media_matches: Vec<&str> = app
+            .models
+            .iter()
+            .filter(|m| ModelPickerFilter::ImageVideo.matches(m))
+            .map(ModelInfo::display_name)
+            .collect();
+        assert_eq!(
+            media_matches,
+            vec!["FLUX.2 Klein 4B", "Wan 2.2 T2V A14B (Video MoE)"]
+        );
+
+        // Render modal headlessly with all models and with description search active
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut out1 = ctx.run_ui(raw.clone(), |ui| {
+            render_model_picker_modal(&mut app, ui.ctx());
+        });
+        out1.textures_delta.clear();
+
+        app.model_search = "screenshots".to_owned();
+        let mut out2 = ctx.run_ui(raw, |ui| {
+            render_model_picker_modal(&mut app, ui.ctx());
+        });
+        out2.textures_delta.clear();
+        assert!(app.show_model_picker);
     }
 }

@@ -35,6 +35,48 @@ pub struct ModelInfo {
     pub cost_per_1m_tokens: Option<f64>,
     #[serde(default = "default_true")]
     pub supports_system_role: bool,
+    /// Optional human-readable model description supplied by `/v1/models` (if present).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional capability/category tag supplied by `/v1/models` (if present).
+    #[serde(default)]
+    pub category: Option<String>,
+}
+
+/// High-level model category aligned with the NCX Models Catalog (`https://ncx.one/models`)
+/// so users of every technical level can quickly find the right model for their task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelCategory {
+    MultimodalVision,
+    CodingSwe,
+    DeepReasoning,
+    FrontierMoe,
+    FastEdge,
+    ImageGen,
+    TextToVideo,
+    GeneralChat,
+}
+
+impl ModelCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MultimodalVision => "Multimodal & Vision",
+            Self::CodingSwe => "Coding & SWE",
+            Self::DeepReasoning => "Deep Reasoning",
+            Self::FrontierMoe => "Frontier MoE",
+            Self::FastEdge => "Fast & Edge",
+            Self::ImageGen => "Image Gen",
+            Self::TextToVideo => "Text-to-Video",
+            Self::GeneralChat => "General Chat",
+        }
+    }
+}
+
+struct KnownModelMeta {
+    category: ModelCategory,
+    badge: &'static str,
+    supports_vision: bool,
+    description: &'static str,
 }
 
 fn default_true() -> bool {
@@ -115,6 +157,143 @@ impl ModelInfo {
             Some(format!("{}B", b.round() as u64))
         } else {
             Some(format!("{b:.1}B"))
+        }
+    }
+
+    /// Classifies this model into a primary catalog category matching `https://ncx.one/models`.
+    pub fn catalog_category(&self) -> ModelCategory {
+        if let Some(meta) = known_model_catalog_meta(&self.id, self.display_name()) {
+            return meta.category;
+        }
+        if self.is_video_model() {
+            return ModelCategory::TextToVideo;
+        }
+        if self.is_image_model() {
+            return ModelCategory::ImageGen;
+        }
+        let combined = format!(
+            "{} {} {}",
+            self.id.to_ascii_lowercase(),
+            self.display_name().to_ascii_lowercase(),
+            self.category
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        );
+        if combined.contains("coder")
+            || combined.contains("codestral")
+            || combined.contains("starcoder")
+            || combined.contains("swe")
+        {
+            ModelCategory::CodingSwe
+        } else if combined.contains("deepseek-r1")
+            || combined.contains("reason")
+            || combined.contains("qwq")
+        {
+            ModelCategory::DeepReasoning
+        } else if combined.contains("vision")
+            || combined.contains("multimodal")
+            || combined.contains("omni")
+            || combined.contains("-vl")
+            || combined.contains(" vl")
+        {
+            ModelCategory::MultimodalVision
+        } else if self.estimated_param_billions().is_some_and(|b| b >= 150.0)
+            || combined.contains("frontier")
+        {
+            ModelCategory::FrontierMoe
+        } else if self.estimated_param_billions().is_some_and(|b| b <= 4.0)
+            || combined.contains("cpu")
+            || combined.contains("micro")
+            || combined.contains("lightning")
+            || combined.contains("tiny")
+            || combined.contains("mini")
+        {
+            ModelCategory::FastEdge
+        } else {
+            ModelCategory::GeneralChat
+        }
+    }
+
+    /// Short human-friendly role badge shown beside the model name (e.g. `Coding & SWE`, `Multimodal VL`).
+    pub fn category_badge(&self) -> String {
+        if let Some(custom) = self.category.as_deref().map(sanitize_catalog_text)
+            && !custom.is_empty()
+        {
+            return custom;
+        }
+        if let Some(meta) = known_model_catalog_meta(&self.id, self.display_name()) {
+            return meta.badge.to_owned();
+        }
+        self.catalog_category().label().to_owned()
+    }
+
+    /// Returns true if this model natively understands image/screenshot inputs.
+    pub fn supports_vision(&self) -> bool {
+        if let Some(meta) = known_model_catalog_meta(&self.id, self.display_name()) {
+            return meta.supports_vision;
+        }
+        if !self.is_chat_model() {
+            return false;
+        }
+        let combined = format!(
+            "{} {}",
+            self.id.to_ascii_lowercase(),
+            self.display_name().to_ascii_lowercase()
+        );
+        combined.contains("vision")
+            || combined.contains("multimodal")
+            || combined.contains("omni")
+            || combined.contains("-vl")
+            || combined.contains(" vl")
+    }
+
+    /// Concise, plain-English description explaining what this model is best suited for.
+    /// Uses the server-supplied `description` from `/v1/models` when available, falling back to
+    /// curated NCX catalog descriptions aligned with `https://ncx.one/models` and a clean fallback
+    /// for custom On-Prem models.
+    pub fn short_description(&self) -> String {
+        if let Some(custom) = self.description.as_deref().map(sanitize_catalog_text)
+            && !custom.is_empty()
+        {
+            return custom;
+        }
+        if let Some(meta) = known_model_catalog_meta(&self.id, self.display_name()) {
+            return meta.description.to_owned();
+        }
+        match self.catalog_category() {
+            ModelCategory::ImageGen => {
+                "Text-to-image generator for creating illustrations, graphics, and visual concepts."
+                    .to_owned()
+            }
+            ModelCategory::TextToVideo => {
+                "Text-to-video generator for creating short cinematic and animated video clips."
+                    .to_owned()
+            }
+            ModelCategory::CodingSwe => {
+                "Code-focused model tuned for writing, debugging, and refactoring software projects."
+                    .to_owned()
+            }
+            ModelCategory::DeepReasoning => {
+                "Step-by-step reasoning model suited for math, logic, and complex analytical questions."
+                    .to_owned()
+            }
+            ModelCategory::MultimodalVision => {
+                "Multimodal model supporting both text conversations and pasted screenshots or images."
+                    .to_owned()
+            }
+            ModelCategory::FrontierMoe => {
+                "Large frontier model suited for demanding reasoning, writing, and multi-step projects."
+                    .to_owned()
+            }
+            ModelCategory::FastEdge => {
+                "Lightweight, low-latency model suited for instant replies and everyday quick tasks."
+                    .to_owned()
+            }
+            ModelCategory::GeneralChat => {
+                "General-purpose assistant suited for everyday chat, writing, and workspace tasks."
+                    .to_owned()
+            }
         }
     }
 }
@@ -293,6 +472,181 @@ fn known_model_param_billions(id: &str, display_name: &str) -> Option<f64> {
         return Some(12.0);
     }
 
+    None
+}
+
+fn sanitize_catalog_text(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = collapsed.chars().take(240).collect();
+    if collapsed.chars().count() > 240 {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Curated plain-English descriptions and capability categories aligned with `https://ncx.one/models`
+/// so both beginners and experienced engineers can immediately tell what each NCX model is best for.
+fn known_model_catalog_meta(id: &str, display_name: &str) -> Option<KnownModelMeta> {
+    let id_l = id.to_ascii_lowercase();
+    let name_l = display_name.to_ascii_lowercase();
+    let has = |needle: &str| id_l.contains(needle) || name_l.contains(needle);
+
+    if has("smollm2") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::FastEdge,
+            badge: "Edge CPU",
+            supports_vision: false,
+            description: "Ultra-lightweight CPU model for instant replies, simple Q&A, and quick intent routing at minimal cost.",
+        });
+    }
+    if has("qwen2.5-0.5b") || has("qwen 2.5 0.5b") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::FastEdge,
+            badge: "Edge CPU",
+            supports_vision: false,
+            description: "Fast sub-gigabyte CPU model great for lightweight planning, JSON formatting, and quick utility tasks.",
+        });
+    }
+    if has("nemotron-3.5-lightning") || has("nemotron 3.5 lightning") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::FastEdge,
+            badge: "Fast Agent",
+            supports_vision: false,
+            description: "High-speed hybrid agent model built for fast everyday chat, tool use, and autonomous workflows.",
+        });
+    }
+    if has("deepseek-r1-distill") || has("deepseek r1 distill") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::DeepReasoning,
+            badge: "Deep Reasoning",
+            supports_vision: false,
+            description: "Step-by-step chain-of-thought reasoning model ideal for math, logic problems, and deep analysis.",
+        });
+    }
+    if has("qwen3-coder") || has("qwen 3 coder") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::CodingSwe,
+            badge: "Coding & SWE",
+            supports_vision: false,
+            description: "Dedicated coding assistant tuned for writing, debugging, and refactoring code across large repositories.",
+        });
+    }
+    if has("qwen4-35b") || has("qwen 4 35b") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::MultimodalVision,
+            badge: "Multimodal VL",
+            supports_vision: true,
+            description: "Fast all-round model for chat, coding, and pasted screenshots with a massive 1M context at low cost.",
+        });
+    }
+    if has("tinfield-1") || has("tinfield 1") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::CodingSwe,
+            badge: "Agentic SWE",
+            supports_vision: false,
+            description: "180B software engineering specialist built for terminal work, multi-file edits, and long-horizon coding.",
+        });
+    }
+    if has("qwen3.8-27b") || has("qwen 3.8 27b") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::MultimodalVision,
+            badge: "Multimodal VL",
+            supports_vision: true,
+            description: "Dense vision-language and reasoning model ideal for inspecting screenshots, diagrams, and detailed analysis.",
+        });
+    }
+    if has("gemma-4-31b") || has("gemma 4 31b") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::MultimodalVision,
+            badge: "Multimodal VL",
+            supports_vision: true,
+            description: "Google DeepMind multimodal assistant for high-quality writing, general Q&A, and visual reasoning.",
+        });
+    }
+    if has("janus-pro") || has("janus pro") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::MultimodalVision,
+            badge: "Vision",
+            supports_vision: true,
+            description: "Compact unified vision model for understanding images, visual Q&A, and lightweight multimodal tasks.",
+        });
+    }
+    if has("nemotron-3.5-super") || has("nemotron 3.5 super") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::MultimodalVision,
+            badge: "Multimodal VL",
+            supports_vision: true,
+            description: "Heavyweight 120B multimodal reasoning model with 1M context for deep image, document, and complex analysis.",
+        });
+    }
+    if has("qwen3.8-flash-next") || has("qwen 3.8 flash next") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::FrontierMoe,
+            badge: "Frontier MoE",
+            supports_vision: true,
+            description: "Frontier 180B multimodal model built for hard reasoning, research synthesis, and demanding coding tasks.",
+        });
+    }
+    if has("glm-5.3-flash") || has("glm 5.3 flash") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::FrontierMoe,
+            badge: "Frontier MoE",
+            supports_vision: true,
+            description: "Flagship 321B multimodal model with 1M context for advanced reasoning, writing, and multi-step projects.",
+        });
+    }
+    if has("deepseek-v4.1") || has("deepseek v4.1") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::FrontierMoe,
+            badge: "Frontier MoE",
+            supports_vision: true,
+            description: "Cluster-scale 763B multimodal model with 1M context for frontier reasoning and complex synthesis.",
+        });
+    }
+    if has("amazon-fmr/ergo") || has("amazon ergo") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::CodingSwe,
+            badge: "Agentic SWE",
+            supports_vision: false,
+            description: "1.1T software engineering powerhouse with 1M context built for complex architecture and long-running agents.",
+        });
+    }
+    if has("kimi-k3.1") || has("kimi k3.1") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::FrontierMoe,
+            badge: "Frontier MoE",
+            supports_vision: true,
+            description: "2.78T flagship multimodal model with 1M context built for frontier cluster-scale reasoning.",
+        });
+    }
+    if has("flux.2-klein") || has("flux.2 klein") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::ImageGen,
+            badge: "Image Gen",
+            supports_vision: false,
+            description: "Sub-second photorealistic image generation and editing — also auto-routed when you ask for an image.",
+        });
+    }
+    if has("flux.1-schnell") || has("flux.1 schnell") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::ImageGen,
+            badge: "Image Gen",
+            supports_vision: false,
+            description: "Ultra-fast 1–4 step photorealistic text-to-image generator (12B) for crisp concepts and illustrations.",
+        });
+    }
+    if has("wan2.2-t2v") || has("wan 2.2 t2v") {
+        return Some(KnownModelMeta {
+            category: ModelCategory::TextToVideo,
+            badge: "Text-to-Video",
+            supports_vision: false,
+            description: "Cinematic text-to-video generator creating 480p and 720p clips at 16fps — also auto-routed in chat.",
+        });
+    }
     None
 }
 
@@ -912,6 +1266,8 @@ mod tests {
             vram_required_gb: vram,
             cost_per_1m_tokens: Some(0.05),
             supports_system_role: true,
+            description: None,
+            category: None,
         }
     }
 
@@ -1016,5 +1372,50 @@ mod tests {
                 "Wan 2.2 T2V A14B (Video MoE)",
             ]
         );
+    }
+
+    #[test]
+    fn provides_plain_english_descriptions_categories_and_api_overrides() {
+        let qwen4 = mk_model("Qwen/Qwen4-35B-A3B", "Qwen 4 35B (A3B MoE)", Some(36.0));
+        assert_eq!(qwen4.catalog_category(), ModelCategory::MultimodalVision);
+        assert_eq!(qwen4.category_badge(), "Multimodal VL");
+        assert!(qwen4.supports_vision());
+        assert!(qwen4.short_description().contains("1M context"));
+
+        let coder = mk_model(
+            "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+            "Qwen 3 Coder 30B (A3B MoE)",
+            Some(32.0),
+        );
+        assert_eq!(coder.catalog_category(), ModelCategory::CodingSwe);
+        assert!(coder.short_description().contains("coding"));
+
+        let r1 = mk_model(
+            "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+            "DeepSeek R1 Distill 32B",
+            Some(24.0),
+        );
+        assert_eq!(r1.catalog_category(), ModelCategory::DeepReasoning);
+        assert!(r1.short_description().contains("math"));
+
+        let flux = mk_model(
+            "black-forest-labs/FLUX.2-klein-4B",
+            "FLUX.2 Klein 4B",
+            Some(13.0),
+        );
+        assert_eq!(flux.catalog_category(), ModelCategory::ImageGen);
+        assert!(flux.short_description().contains("image"));
+
+        // Server-supplied description & category take precedence and strip control chars.
+        let mut custom = mk_model("onprem/My-Local-Model-7B", "My Local 7B", Some(8.0));
+        custom.description = Some("Internal\nfinance\tassistant".to_owned());
+        custom.category = Some("Private FinOps".to_owned());
+        assert_eq!(custom.short_description(), "Internal finance assistant");
+        assert_eq!(custom.category_badge(), "Private FinOps");
+
+        // Unknown On-Prem model still gets a clean fallback description.
+        let unknown = mk_model("onprem/Llama-3.3-70B-Instruct", "Llama 3.3 70B", Some(40.0));
+        assert!(!unknown.short_description().is_empty());
+        assert_eq!(unknown.catalog_category(), ModelCategory::GeneralChat);
     }
 }

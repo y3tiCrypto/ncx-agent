@@ -611,6 +611,8 @@ async fn e2e_auto_routes_image_generation_to_flux_and_restores_qwen() {
             vram_required_gb: Some(36.0),
             cost_per_1m_tokens: Some(0.05),
             supports_system_role: true,
+            description: None,
+            category: None,
         },
         ncx_core::ModelInfo {
             id: Arc::from("black-forest-labs/FLUX.2-klein-4B"),
@@ -626,6 +628,8 @@ async fn e2e_auto_routes_image_generation_to_flux_and_restores_qwen() {
             vram_required_gb: Some(13.0),
             cost_per_1m_tokens: Some(0.15),
             supports_system_role: true,
+            description: None,
+            category: None,
         },
     ]);
 

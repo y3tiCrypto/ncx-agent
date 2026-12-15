@@ -8,7 +8,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.2.1` enhancements.
+- Post-`1.2.2` enhancements.
+
+---
+
+## [1.2.2] - 2026-12-15
+
+Patch release adding plain-English **Model Descriptions**, **Task Category Badges**, and **Category Filter Chips** to the **Select NCX Model** picker (aligned with `https://ncx.one/models`) so users of every skill level can immediately choose the right model.
+
+### Added
+- **Model Catalog Descriptions & Capability Metadata (`crates/ncx-core/src/ncx/types.rs`)**:
+  - Added curated plain-English descriptions, capability categories (`ModelCategory`), category badges, and vision-support indicators for all 19 official NCX catalog models (matching `https://ncx.one/models`).
+  - Added optional `description` and `category` fields on `ModelInfo` so future NCX Cloud or custom On-Prem `/v1/models` responses override the built-in catalog automatically (with control-character sanitization and length bounds), plus sensible heuristic fallback descriptions for unlisted On-Prem models.
+- **Approachable Model Picker UX (`crates/ncx-gui/src/views/chat.rs`, `app.rs`)**:
+  - Displays each model's plain-English description, color-coded task category pill, and `Vision` indicator directly inside the **Select NCX Model** cards, with accurate `$/sec` pricing for text-to-video models (`Wan 2.2 T2V A14B`).
+  - Added one-click task filter pills (**`All`**, **`Vision`**, **`Coding`**, **`Reasoning`**, **`Frontier`**, **`Fast & Edge`**, **`Image & Video`**) and expanded search to match model descriptions and categories (e.g., searching `"screenshot"`, `"math"`, `"coding"`, or `"video"`), plus a one-click **`Reset Filters`** action.
+  - Added the active model's category and description to the composer model-pill hover tooltip.
 
 ---
 
@@ -450,7 +465,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.2...HEAD
+[1.2.2]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.3...v1.2.0
 [1.1.3]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.2...v1.1.3

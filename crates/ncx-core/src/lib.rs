@@ -53,9 +53,9 @@ pub use memory::{
 pub use ncx::{
     ChatCompletionRequest, ChatMessage, ChatMessageContent, ChatStreamEvent, ConnectionProbe,
     ContentPart, ImageGenerationItem, ImageGenerationRequest, ImageGenerationResponse,
-    ImageUrlPart, ModelInfo, NcxClient, PlatformStatusResponse, ReceiptLookup, ResponseMeta,
-    StatsMetricsResponse, TlsPqStatus, TokenUsage, ToolCall, ToolDefinition, UsageQuery,
-    UsageReport, VideoGenerationItem, VideoGenerationRequest, VideoGenerationResponse,
+    ImageUrlPart, ModelCategory, ModelInfo, NcxClient, PlatformStatusResponse, ReceiptLookup,
+    ResponseMeta, StatsMetricsResponse, TlsPqStatus, TokenUsage, ToolCall, ToolDefinition,
+    UsageQuery, UsageReport, VideoGenerationItem, VideoGenerationRequest, VideoGenerationResponse,
     compare_models, ensure_pq_tls_provider, select_best_image_model, select_best_video_model,
     sort_models,
 };
