@@ -8,7 +8,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.3.0` enhancements.
+- Post-`1.3.1` enhancements.
+
+---
+
+## [1.3.1] - 2026-12-15
+
+Patch release fixing cross-platform Linux and macOS CI/Release builds.
+
+### Fixed
+- **Cross-Platform Sidebar Nesting Test (`crates/ncx-gui/src/views/sidebar.rs`)**:
+  - Replaced hardcoded Windows backslash paths (`r"g:\NCX"`) in `sidebar_nests_conversations_under_project_containers_with_indentation_and_pagination` with portable `PathBuf::join` paths so `Path::file_name()` resolves identically on Linux, macOS, and Windows GitHub Actions runners.
 
 ---
 
@@ -502,7 +512,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.3...v1.3.0
 [1.2.3]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.2...v1.2.3
 [1.2.2]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.1...v1.2.2

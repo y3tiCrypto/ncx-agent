@@ -1069,21 +1069,23 @@ mod tests {
     fn sidebar_nests_conversations_under_project_containers_with_indentation_and_pagination() {
         let ctx = egui::Context::default();
         let mut app = NcxAgentApp::new_for_test(&ctx);
-        let proj_a = PathBuf::from(r"g:\NCX-Agent");
-        let proj_b = PathBuf::from(r"g:\NCX");
+        let proj_a = PathBuf::from("workspace").join("ProjectAlpha");
+        let proj_b = PathBuf::from("workspace").join("NCX");
+        let proj_a_str = proj_a.to_string_lossy().into_owned();
+        let proj_b_str = proj_b.to_string_lossy().into_owned();
         app.config.workspace_path = Some(proj_a.clone());
         app.config.recent_workspaces = vec![proj_a.clone(), proj_b.clone()];
 
         app.summaries = vec![
-            mk_summary("NCX-Agent Rust Application Plan", Some(r"g:\NCX-Agent")),
-            mk_summary("NCX AI Models Re-evaluation Plan", Some(r"g:\NCX")),
-            mk_summary("NCX Security Incident Response Plan", Some(r"g:\NCX")),
-            mk_summary("Testing Mac Installer And Agent", Some(r"g:\NCX")),
-            mk_summary("NCX x Plugilo", Some(r"g:\NCX")),
-            mk_summary("HydraHost API CronJob Endpoints", Some(r"g:\NCX")),
-            mk_summary("Interactive Three.js Server", Some(r"g:\NCX")),
-            mk_summary("Older Chat 7", Some(r"g:\NCX")),
-            mk_summary("Older Chat 8", Some(r"g:\NCX")),
+            mk_summary("NCX-Agent Rust Application Plan", Some(&proj_a_str)),
+            mk_summary("NCX AI Models Re-evaluation Plan", Some(&proj_b_str)),
+            mk_summary("NCX Security Incident Response Plan", Some(&proj_b_str)),
+            mk_summary("Testing Mac Installer And Agent", Some(&proj_b_str)),
+            mk_summary("NCX x Plugilo", Some(&proj_b_str)),
+            mk_summary("HydraHost API CronJob Endpoints", Some(&proj_b_str)),
+            mk_summary("Interactive Three.js Server", Some(&proj_b_str)),
+            mk_summary("Older Chat 7", Some(&proj_b_str)),
+            mk_summary("Older Chat 8", Some(&proj_b_str)),
         ];
 
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(260.0, 900.0));
@@ -1132,7 +1134,7 @@ mod tests {
             "Separate Conversations header must not render when conversations belong to projects"
         );
 
-        let proj_a_pos = pos_of("NCX-Agent");
+        let proj_a_pos = pos_of("ProjectAlpha");
         let conv_a_pos = pos_of("NCX-Agent Rust Application Plan");
         let proj_b_pos = pos_of("NCX");
         let conv_b_pos = pos_of("NCX AI Models Re-evaluation Plan");
