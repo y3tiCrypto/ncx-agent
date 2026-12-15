@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use crate::agent::{
     AgentEventSink, AgentTurnConfig, ApprovalBroker, CheckpointStore, Conversation,
-    ConversationSummary, ConversationTurn, FilesChangedSummary, SlashCommand, ToolInvocationRecord,
-    parse_slash_command, run_agent_turn,
+    ConversationSummary, ConversationTurn, FilesChangedSummary, PromptAttachment, SlashCommand,
+    ToolInvocationRecord, parse_slash_command, run_agent_turn,
 };
 use crate::config::{AppConfig, McpServerConfig};
 use crate::error::{NcxError, Result};
@@ -26,6 +26,10 @@ use crate::skills::{
     SkillSummary, create_skill, discover_skills_async, load_skill_body, load_skill_raw_async,
 };
 use crate::storage::{AppStorage, McpConfigFile};
+use crate::tools::{
+    GitRepoStatus, inspect_git_status, list_workspace_files, load_local_file_attachment,
+    load_workspace_file_attachment,
+};
 use crate::vault::{OsKeyringVault, SecretString, SecretVault};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +96,10 @@ pub enum UiCommand {
         title: String,
     },
     SendPrompt(String),
+    SendPromptWithAttachments {
+        text: String,
+        attachments: Vec<PromptAttachment>,
+    },
     QueuePrompt(String),
     RemoveQueuedPrompt(Uuid),
     SendQueuedNow(Uuid),
@@ -100,6 +108,20 @@ pub enum UiCommand {
         turn_index: usize,
         edited_prompt: String,
     },
+    AttachWorkspaceFile {
+        rel_path: String,
+        line_range: Option<(usize, usize)>,
+    },
+    AttachLocalPath(PathBuf),
+    AttachMcpResource {
+        server: String,
+        uri: String,
+    },
+    InvokeMcpPrompt {
+        server: String,
+        prompt_name: String,
+    },
+    RefreshWorkspaceContext,
     CancelActiveTurn,
     ResolveApproval {
         request_id: Uuid,
@@ -184,6 +206,16 @@ pub enum CoreEvent {
     TurnReverted {
         turn_id: Uuid,
         files_restored: usize,
+    },
+    WorkspaceContextUpdated {
+        files: Arc<[String]>,
+        git: Option<GitRepoStatus>,
+    },
+    AttachmentReady(PromptAttachment),
+    McpPromptResolved {
+        server: String,
+        prompt_name: String,
+        text: String,
     },
     SkillsLoaded(Vec<SkillSummary>),
     SkillContentLoaded {
@@ -514,6 +546,7 @@ impl BackendActor {
                         self.bridge
                             .emit_async(CoreEvent::ConversationSummaries(self.summaries.clone()))
                             .await;
+                        self.spawn_refresh_workspace_context();
 
                         // Automatically drain the next queued prompt when the active turn finished cleanly.
                         if !was_interrupted
@@ -521,7 +554,8 @@ impl BackendActor {
                             && let Some(next_q) = self.queued_prompts.pop_front()
                         {
                             self.emit_queued_prompts().await;
-                            self.dispatch_user_prompt(next_q.content, true).await;
+                            self.dispatch_user_prompt(next_q.content, Vec::new(), true)
+                                .await;
                         }
                     }
                     Err(err_msg) => {
@@ -565,6 +599,7 @@ impl BackendActor {
                 self.rebuild_client().await;
                 if workspace_changed {
                     self.refresh_skills().await;
+                    self.spawn_refresh_workspace_context();
                 }
                 self.bridge
                     .emit_async(CoreEvent::ConfigUpdated {
@@ -769,7 +804,10 @@ impl BackendActor {
                     .emit_async(CoreEvent::ConversationSummaries(self.summaries.clone()))
                     .await;
             }
-            UiCommand::SendPrompt(text) => self.handle_send_prompt(text).await,
+            UiCommand::SendPrompt(text) => self.handle_send_prompt(text, Vec::new()).await,
+            UiCommand::SendPromptWithAttachments { text, attachments } => {
+                self.handle_send_prompt(text, attachments).await;
+            }
             UiCommand::QueuePrompt(text) => self.enqueue_prompt(text).await,
             UiCommand::RemoveQueuedPrompt(id) => {
                 self.queued_prompts.retain(|q| q.id != id);
@@ -783,7 +821,8 @@ impl BackendActor {
                     if self.active_turn_cancel.is_some() {
                         self.cancel_active_turn();
                     }
-                    self.dispatch_user_prompt(item.content, true).await;
+                    self.dispatch_user_prompt(item.content, Vec::new(), true)
+                        .await;
                 }
             }
             UiCommand::RevertTurn(turn_id) => self.handle_revert_turn(turn_id).await,
@@ -793,6 +832,21 @@ impl BackendActor {
             } => {
                 self.handle_fork_from_turn(turn_index, edited_prompt).await;
             }
+            UiCommand::AttachWorkspaceFile {
+                rel_path,
+                line_range,
+            } => self.spawn_attach_workspace_file(rel_path, line_range),
+            UiCommand::AttachLocalPath(path) => self.spawn_attach_local_path(path),
+            UiCommand::AttachMcpResource { server, uri } => {
+                self.spawn_attach_mcp_resource(server, uri);
+            }
+            UiCommand::InvokeMcpPrompt {
+                server,
+                prompt_name,
+            } => {
+                self.spawn_invoke_mcp_prompt(server, prompt_name);
+            }
+            UiCommand::RefreshWorkspaceContext => self.spawn_refresh_workspace_context(),
             UiCommand::CancelActiveTurn => {
                 self.cancel_active_turn();
             }
@@ -936,7 +990,7 @@ impl BackendActor {
                 let cancel = self.root_cancel.child_token();
                 let res = {
                     let mut guard = self.mcp.write().await;
-                    guard.connect_server(&name, &cancel).await
+                    guard.connect_server_with_backoff(&name, &cancel).await
                 };
                 self.emit_mcp_snapshots().await;
                 self.publish_status().await;
@@ -1033,6 +1087,7 @@ impl BackendActor {
             .await;
 
         self.spawn_refresh_models();
+        self.spawn_refresh_workspace_context();
     }
 
     async fn rebuild_client(&mut self) {
@@ -1199,16 +1254,18 @@ impl BackendActor {
                 self.active_conversation.clone(),
             )))
             .await;
-        self.dispatch_user_prompt(trimmed, true).await;
+        self.dispatch_user_prompt(trimmed, Vec::new(), true).await;
     }
 
-    async fn handle_send_prompt(&mut self, text: String) {
+    async fn handle_send_prompt(&mut self, text: String, attachments: Vec<PromptAttachment>) {
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && attachments.is_empty() {
             return;
         }
 
-        if let Some(slash) = parse_slash_command(trimmed) {
+        if attachments.is_empty()
+            && let Some(slash) = parse_slash_command(trimmed)
+        {
             self.handle_slash_command(slash).await;
             return;
         }
@@ -1218,10 +1275,16 @@ impl BackendActor {
             return;
         }
 
-        self.dispatch_user_prompt(trimmed.to_owned(), false).await;
+        self.dispatch_user_prompt(trimmed.to_owned(), attachments, false)
+            .await;
     }
 
-    async fn dispatch_user_prompt(&mut self, trimmed: String, from_queue_or_fork: bool) {
+    async fn dispatch_user_prompt(
+        &mut self,
+        trimmed: String,
+        attachments: Vec<PromptAttachment>,
+        from_queue_or_fork: bool,
+    ) {
         let Some(client) = self.client.clone() else {
             self.bridge
                 .emit_async(CoreEvent::Toast {
@@ -1246,7 +1309,8 @@ impl BackendActor {
             .map(|m| m.supports_system_role)
             .unwrap_or(true);
 
-        self.active_conversation.push_user(trimmed.clone());
+        self.active_conversation
+            .push_user_with_attachments(trimmed.clone(), attachments);
         let turn_id = self
             .active_conversation
             .push_assistant(Arc::clone(&model_id));
@@ -1448,6 +1512,163 @@ impl BackendActor {
             cancel.cancel();
         }
         self.approvals.clear_all();
+    }
+
+    fn spawn_refresh_workspace_context(&self) {
+        let Some(ws) = self.config.workspace_path.clone() else {
+            self.bridge.emit(CoreEvent::WorkspaceContextUpdated {
+                files: Arc::from(Vec::new()),
+                git: None,
+            });
+            return;
+        };
+        let bridge = Arc::clone(&self.bridge);
+        self.tracker.spawn(async move {
+            let ws_files = ws.clone();
+            let files = tokio::task::spawn_blocking(move || list_workspace_files(&ws_files, 2000))
+                .await
+                .unwrap_or_default();
+            let git = inspect_git_status(&ws).await;
+            bridge
+                .emit_async(CoreEvent::WorkspaceContextUpdated {
+                    files: Arc::from(files),
+                    git,
+                })
+                .await;
+        });
+    }
+
+    fn spawn_attach_workspace_file(&self, rel_path: String, line_range: Option<(usize, usize)>) {
+        let Some(ws) = self.config.workspace_path.clone() else {
+            self.bridge.emit(CoreEvent::Toast {
+                level: ToastLevel::Warning,
+                message: "Open a workspace folder first to attach workspace files.".to_owned(),
+            });
+            return;
+        };
+        let bridge = Arc::clone(&self.bridge);
+        self.tracker.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                load_workspace_file_attachment(&ws, &rel_path, line_range)
+            })
+            .await;
+            match res {
+                Ok(Ok(att)) => {
+                    bridge.emit_async(CoreEvent::AttachmentReady(att)).await;
+                }
+                Ok(Err(e)) => {
+                    bridge
+                        .emit_async(CoreEvent::Toast {
+                            level: ToastLevel::Warning,
+                            message: format!("Could not attach file: {e}"),
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    bridge
+                        .emit_async(CoreEvent::Toast {
+                            level: ToastLevel::Error,
+                            message: format!("Attachment task failed: {e}"),
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
+    fn spawn_attach_local_path(&self, path: PathBuf) {
+        let ws_opt = self.config.workspace_path.clone();
+        let bridge = Arc::clone(&self.bridge);
+        self.tracker.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let rel = ws_opt
+                    .as_ref()
+                    .and_then(|ws| path.strip_prefix(ws).ok())
+                    .map(|p| p.to_string_lossy().replace('\\', "/"));
+                load_local_file_attachment(&path, rel, None)
+            })
+            .await;
+            match res {
+                Ok(Ok(att)) => {
+                    bridge.emit_async(CoreEvent::AttachmentReady(att)).await;
+                }
+                Ok(Err(e)) => {
+                    bridge
+                        .emit_async(CoreEvent::Toast {
+                            level: ToastLevel::Warning,
+                            message: format!("Could not attach file: {e}"),
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    bridge
+                        .emit_async(CoreEvent::Toast {
+                            level: ToastLevel::Error,
+                            message: format!("Attachment task failed: {e}"),
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
+    fn spawn_attach_mcp_resource(&self, server: String, uri: String) {
+        let mcp = Arc::clone(&self.mcp);
+        let cancel = self.root_cancel.child_token();
+        let bridge = Arc::clone(&self.bridge);
+        self.tracker.spawn(async move {
+            let guard = mcp.read().await;
+            match guard.read_resource(&server, &uri, &cancel).await {
+                Ok(content) => {
+                    bridge
+                        .emit_async(CoreEvent::AttachmentReady(PromptAttachment::McpResource {
+                            server,
+                            uri,
+                            content,
+                        }))
+                        .await;
+                }
+                Err(e) => {
+                    bridge
+                        .emit_async(CoreEvent::Toast {
+                            level: ToastLevel::Error,
+                            message: format!("Failed reading MCP resource: {e}"),
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
+    fn spawn_invoke_mcp_prompt(&self, server: String, prompt_name: String) {
+        let mcp = Arc::clone(&self.mcp);
+        let cancel = self.root_cancel.child_token();
+        let bridge = Arc::clone(&self.bridge);
+        self.tracker.spawn(async move {
+            let guard = mcp.read().await;
+            match guard
+                .get_prompt(&server, &prompt_name, serde_json::Value::Null, &cancel)
+                .await
+            {
+                Ok(text) => {
+                    bridge
+                        .emit_async(CoreEvent::McpPromptResolved {
+                            server,
+                            prompt_name,
+                            text,
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    bridge
+                        .emit_async(CoreEvent::Toast {
+                            level: ToastLevel::Error,
+                            message: format!("Failed resolving MCP prompt: {e}"),
+                        })
+                        .await;
+                }
+            }
+        });
     }
 
     fn spawn_refresh_models(&self) {

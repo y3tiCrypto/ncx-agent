@@ -18,6 +18,8 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
     let mut connect_name = None;
     let mut disconnect_name = None;
     let mut remove_name = None;
+    let mut attach_resource: Option<(String, String)> = None;
+    let mut invoke_prompt: Option<(String, String)> = None;
     let mut updated_configs: Option<Vec<McpServerConfig>> = None;
 
     egui::ScrollArea::vertical()
@@ -494,6 +496,68 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                             });
                                     });
                                 }
+
+                                if !snap.resources.is_empty() {
+                                    ui.add_space(4.0);
+                                    egui::CollapsingHeader::new(
+                                        RichText::new(format!(
+                                            "Exposed Resources ({})",
+                                            snap.resources.len()
+                                        ))
+                                        .size(12.0)
+                                        .color(p.text_secondary),
+                                    )
+                                    .id_salt(("mcp_res", &snap.config.name))
+                                    .show(ui, |ui| {
+                                        for r in &snap.resources {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(&r.uri)
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(p.accent),
+                                                );
+                                                if ui.small_button("Attach to Chat").clicked() {
+                                                    attach_resource = Some((
+                                                        snap.config.name.clone(),
+                                                        r.uri.clone(),
+                                                    ));
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
+
+                                if !snap.prompts.is_empty() {
+                                    ui.add_space(4.0);
+                                    egui::CollapsingHeader::new(
+                                        RichText::new(format!(
+                                            "Exposed Prompts ({})",
+                                            snap.prompts.len()
+                                        ))
+                                        .size(12.0)
+                                        .color(p.text_secondary),
+                                    )
+                                    .id_salt(("mcp_prompts", &snap.config.name))
+                                    .show(ui, |ui| {
+                                        for pr in &snap.prompts {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(&pr.name)
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(p.success),
+                                                );
+                                                if ui.small_button("Use in Chat").clicked() {
+                                                    invoke_prompt = Some((
+                                                        snap.config.name.clone(),
+                                                        pr.name.clone(),
+                                                    ));
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
                             }
                         });
                     }
@@ -514,5 +578,16 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
     }
     if let Some(name) = remove_name {
         app.send(UiCommand::RemoveMcpServer(name));
+    }
+    if let Some((server, uri)) = attach_resource {
+        app.active_tab = crate::app::ActiveTab::Chat;
+        app.send(UiCommand::AttachMcpResource { server, uri });
+    }
+    if let Some((server, prompt_name)) = invoke_prompt {
+        app.active_tab = crate::app::ActiveTab::Chat;
+        app.send(UiCommand::InvokeMcpPrompt {
+            server,
+            prompt_name,
+        });
     }
 }

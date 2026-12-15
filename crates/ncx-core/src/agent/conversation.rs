@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::agent::checkpoint::FilesChangedSummary;
-use crate::ncx::types::{ChatMessage, FunctionCall, ResponseMeta, TokenUsage, ToolCall};
+use crate::ncx::types::{
+    ChatMessage, ContentPart, FunctionCall, ImageUrlPart, ResponseMeta, TokenUsage, ToolCall,
+};
 
 const MAX_STORED_TOOL_OUTPUT_CHARS: usize = 32 * 1024;
 
@@ -69,11 +71,55 @@ pub struct AssistantTurn {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PromptAttachment {
+    FileSlice {
+        rel_path: String,
+        #[serde(default)]
+        start_line: Option<usize>,
+        #[serde(default)]
+        end_line: Option<usize>,
+        content: String,
+    },
+    Image {
+        name: String,
+        mime: String,
+        data_uri: String,
+        bytes_len: usize,
+    },
+    McpResource {
+        server: String,
+        uri: String,
+        content: String,
+    },
+}
+
+impl PromptAttachment {
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::FileSlice {
+                rel_path,
+                start_line: Some(s),
+                end_line: Some(e),
+                ..
+            } => format!("@{rel_path}:{s}-{e}"),
+            Self::FileSlice { rel_path, .. } => format!("@{rel_path}"),
+            Self::Image {
+                name, bytes_len, ..
+            } => format!("{name} ({} KB)", (*bytes_len).div_ceil(1024)),
+            Self::McpResource { server, uri, .. } => format!("@mcp:{server}/{uri}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ConversationTurn {
     User {
         id: Uuid,
         timestamp_utc: String,
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<PromptAttachment>,
     },
     Assistant(Box<AssistantTurn>),
     SystemNotice {
@@ -132,6 +178,14 @@ impl Conversation {
     }
 
     pub fn push_user(&mut self, content: String) -> Uuid {
+        self.push_user_with_attachments(content, Vec::new())
+    }
+
+    pub fn push_user_with_attachments(
+        &mut self,
+        content: String,
+        attachments: Vec<PromptAttachment>,
+    ) -> Uuid {
         let id = Uuid::new_v4();
         let now = now_utc_iso();
         if self.turns.is_empty() && self.title == "New Conversation" {
@@ -150,6 +204,7 @@ impl Conversation {
             id,
             timestamp_utc: now,
             content,
+            attachments,
         });
         id
     }
@@ -252,14 +307,62 @@ impl Conversation {
 
         for turn in &self.turns {
             match turn {
-                ConversationTurn::User { content, .. } => {
+                ConversationTurn::User {
+                    content,
+                    attachments,
+                    ..
+                } => {
+                    let mut text_block = String::new();
                     if !system_injected && !system_prompt.is_empty() {
-                        messages.push(ChatMessage::user(format!(
-                            "[System Instructions]\n{system_prompt}\n\n[User Request]\n{content}"
-                        )));
+                        text_block.push_str(&format!(
+                            "[System Instructions]\n{system_prompt}\n\n[User Request]\n"
+                        ));
                         system_injected = true;
+                    }
+                    let mut image_urls = Vec::new();
+                    for att in attachments {
+                        match att {
+                            PromptAttachment::FileSlice {
+                                rel_path,
+                                start_line,
+                                end_line,
+                                content: file_body,
+                            } => {
+                                let range_str = match (start_line, end_line) {
+                                    (Some(s), Some(e)) => format!(" lines=\"{s}-{e}\""),
+                                    _ => String::new(),
+                                };
+                                text_block.push_str(&format!(
+                                    "<attached_file path=\"{rel_path}\"{range_str}>\n{file_body}\n</attached_file>\n\n"
+                                ));
+                            }
+                            PromptAttachment::McpResource {
+                                server,
+                                uri,
+                                content: res_body,
+                            } => {
+                                text_block.push_str(&format!(
+                                    "<mcp_resource server=\"{server}\" uri=\"{uri}\" untrusted_external_data=\"true\">\n{res_body}\n</mcp_resource>\n\n"
+                                ));
+                            }
+                            PromptAttachment::Image { data_uri, .. } => {
+                                image_urls.push(data_uri.clone());
+                            }
+                        }
+                    }
+                    text_block.push_str(content);
+
+                    if image_urls.is_empty() {
+                        messages.push(ChatMessage::user(text_block));
                     } else {
-                        messages.push(ChatMessage::user(content.clone()));
+                        let mut parts = Vec::with_capacity(image_urls.len() + 1);
+                        parts.push(ContentPart::Text { text: text_block });
+                        for url in image_urls {
+                            parts.push(ContentPart::ImageUrl {
+                                image_url: ImageUrlPart { url },
+                            });
+                        }
+                        messages.push(ChatMessage::user_parts(parts));
                     }
                 }
                 ConversationTurn::Assistant(a) => {
@@ -346,6 +449,7 @@ impl Conversation {
             id: Uuid::new_v4(),
             timestamp_utc: now_utc_iso(),
             content: digest,
+            attachments: Vec::new(),
         });
         self.turns.extend(tail);
         for t in &mut self.turns {

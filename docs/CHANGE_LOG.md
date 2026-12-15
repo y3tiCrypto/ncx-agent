@@ -12,6 +12,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.5.0] - 2026-12-15
+
+Milestone 2 on the road to `v1.0.0`: Multimodal Context Attachments, `@`-Mentions, Git Status Breadcrumb & Full MCP Ecosystem.
+
+### Added
+- **Multimodal `ChatMessage` & Bounded Attachments (`ncx-core/src/ncx/types.rs`, `tools/git.rs`)**:
+  - Extended OpenAI/NCX chat payloads to support multimodal content arrays (`text` + `image_url` Base64 data URIs via pure-Rust RFC 4648 encoder, `4 MiB` cap) alongside text file slices (`128 KiB` cap, `WorkspacePathGuard`-confined).
+  - Added drag-and-drop file/image support directly onto the app window and `+` composer attachment picker with removable context pills.
+- **`@`-Mention & `/` Slash Autocomplete Popovers (`ncx-gui/src/views/chat.rs`)**:
+  - Typing `@` opens a fuzzy picker over indexed non-ignored workspace files (supporting `@path:start-end` line ranges) and connected MCP resources (`@mcp:server/uri`).
+  - Typing `/` surfaces built-in commands plus live connected MCP prompt templates (`/mcp:server:prompt`).
+- **Full MCP Ecosystem (`ncx-core/src/mcp/manager.rs`, `ncx-gui/src/views/mcp.rs`)**:
+  - Implemented `resources/read` and `prompts/get` JSON-RPC 2.0 methods, capped exponential backoff reconnect (`1s → 2s → 4s`), and interactive **Exposed Resources** / **Exposed Prompts** sections in the MCP view.
+- **Shell-Free Git Status Breadcrumb (`crates/ncx-core/src/tools/git.rs`)**:
+  - Directly executes `git status --porcelain=v2 --branch` (no shell, sanitized env, `3s` timeout) to display the active Git branch and modified-file count in the top breadcrumb bar.
+
+---
+
 ## [0.4.0] - 2026-12-15
 
 Milestone 1 on the road to `v1.0.0`: Power-User Agent Harness, live streaming terminal output, per-turn file checkpoints & one-click revert, queued follow-up messages, zero-CVE syntax highlighting, and global keyboard shortcuts.
@@ -112,7 +130,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.1.0...v0.2.0

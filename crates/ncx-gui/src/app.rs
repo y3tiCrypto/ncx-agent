@@ -7,9 +7,9 @@ use egui::{CornerRadius, Frame, Margin, RichText, Stroke};
 use egui_commonmark::CommonMarkCache;
 use ncx_core::{
     AppConfig, ApprovalRequest, ConnectionProbe, ConnectionStatusSnapshot, Conversation,
-    ConversationSummary, ConversationTurn, CoreEvent, McpServerSnapshot, ModelInfo, NcxRuntime,
-    PlatformStatusResponse, QueuedPrompt, ReceiptLookup, SkillSummary, StatsMetricsResponse,
-    ThemeMode, ToastLevel, UiCommand, UsageQuery, UsageReport,
+    ConversationSummary, ConversationTurn, CoreEvent, GitRepoStatus, McpServerSnapshot, ModelInfo,
+    NcxRuntime, PlatformStatusResponse, PromptAttachment, QueuedPrompt, ReceiptLookup,
+    SkillSummary, StatsMetricsResponse, ThemeMode, ToastLevel, UiCommand, UsageQuery, UsageReport,
 };
 use uuid::Uuid;
 
@@ -154,6 +154,9 @@ pub struct NcxAgentApp {
     pub mcp_servers: Vec<McpServerSnapshot>,
     pub pending_approvals: Vec<ApprovalRequest>,
     pub queued_prompts: Vec<QueuedPrompt>,
+    pub workspace_files: Arc<[String]>,
+    pub git_status: Option<GitRepoStatus>,
+    pub pending_attachments: Vec<PromptAttachment>,
     pub connection_probe: Option<std::result::Result<ConnectionProbe, String>>,
     pub testing_connection: bool,
 
@@ -223,6 +226,9 @@ impl NcxAgentApp {
             mcp_servers: Vec::new(),
             pending_approvals: Vec::new(),
             queued_prompts: Vec::new(),
+            workspace_files: Arc::from(Vec::new()),
+            git_status: None,
+            pending_attachments: Vec::new(),
             connection_probe: None,
             testing_connection: false,
             markdown_cache: CommonMarkCache::default(),
@@ -540,6 +546,28 @@ impl NcxAgentApp {
                     fc.reverted = true;
                 }
             }
+            CoreEvent::WorkspaceContextUpdated { files, git } => {
+                self.workspace_files = files;
+                self.git_status = git;
+            }
+            CoreEvent::AttachmentReady(att) => {
+                if self.pending_attachments.len() < 8 {
+                    self.pending_attachments.push(att);
+                } else {
+                    self.push_toast(
+                        ToastLevel::Warning,
+                        "Maximum of 8 attachments per message reached.",
+                    );
+                }
+            }
+            CoreEvent::McpPromptResolved { text, .. } => {
+                self.active_tab = ActiveTab::Chat;
+                if !self.composer_text.trim().is_empty() {
+                    self.composer_text.push_str("\n\n");
+                }
+                self.composer_text.push_str(&text);
+                self.focus_composer_requested = true;
+            }
             CoreEvent::SkillsLoaded(skills) => {
                 self.skills = skills;
             }
@@ -662,6 +690,19 @@ impl eframe::App for NcxAgentApp {
         if ctrl_l {
             self.active_tab = ActiveTab::Chat;
             self.focus_composer_requested = true;
+        }
+
+        // Handle Drag-and-Drop images & workspace files directly into composer attachments
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        for path in dropped {
+            self.active_tab = ActiveTab::Chat;
+            self.send(UiCommand::AttachLocalPath(path));
         }
     }
 

@@ -202,7 +202,11 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
 
     for (turn_idx, turn) in app.active_conversation.turns.iter().enumerate() {
         match turn {
-            ConversationTurn::User { content, .. } => {
+            ConversationTurn::User {
+                content,
+                attachments,
+                ..
+            } => {
                 let is_editing_this =
                     matches!(&app.editing_turn, Some((idx, _)) if *idx == turn_idx);
                 Frame::NONE
@@ -252,6 +256,19 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                                     egui::vec2(text_w, 0.0),
                                     egui::Layout::top_down(egui::Align::LEFT),
                                     |ui| {
+                                        if !attachments.is_empty() {
+                                            ui.horizontal_wrapped(|ui| {
+                                                for att in attachments {
+                                                    pill_badge(
+                                                        ui,
+                                                        &att.display_label(),
+                                                        p.bg_code,
+                                                        p.accent,
+                                                    );
+                                                }
+                                            });
+                                            ui.add_space(4.0);
+                                        }
                                         ui.label(
                                             RichText::new(content).size(13.5).color(p.text_primary),
                                         );
@@ -900,14 +917,51 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
             ui.set_width((col_w - 28.0).max(200.0));
 
             if app.composer_text.starts_with('/') {
-                ui.label(
-                    RichText::new(
-                        "/agent  /plan  /chat  /model <name>  /compact  /clear  /skills  /mcp  /stats",
-                    )
-                    .size(11.5)
-                    .color(p.accent),
-                );
-                ui.add_space(2.0);
+                render_slash_popover_inline(app, ui);
+                ui.add_space(4.0);
+            } else if let Some(at_query) = trailing_at_mention(&app.composer_text) {
+                render_at_mention_popover_inline(app, ui, &at_query);
+                ui.add_space(4.0);
+            }
+
+            // Pending context & multimodal attachment chips above text box
+            if !app.pending_attachments.is_empty() {
+                let mut remove_idx: Option<usize> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (idx, att) in app.pending_attachments.iter().enumerate() {
+                        Frame::NONE
+                            .fill(p.bg_elevated)
+                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.label(
+                                        RichText::new(att.display_label())
+                                            .size(11.5)
+                                            .color(p.accent),
+                                    );
+                                    if icon_button(
+                                        ui,
+                                        Icon::Close,
+                                        10.0,
+                                        p.text_muted,
+                                        p.bg_hover,
+                                        "Remove attachment",
+                                    )
+                                    .clicked()
+                                    {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                            });
+                    }
+                });
+                if let Some(i) = remove_idx {
+                    app.pending_attachments.remove(i);
+                }
+                ui.add_space(4.0);
             }
 
             let send_hotkey = ui.input(|i| {
@@ -921,9 +975,9 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
             let hint = if is_streaming {
                 "Type a follow-up to queue while NCX is streaming..."
             } else if app.config.send_with_ctrl_enter {
-                "Ask anything, / for actions, Ctrl+K for commands (Ctrl+Enter to send)"
+                "Ask anything, @ to mention files/MCP, / for actions (Ctrl+Enter to send)"
             } else {
-                "Ask anything, / for actions, Ctrl+K for commands"
+                "Ask anything, @ to mention files/MCP, / for actions"
             };
 
             let resp = ui.add(
@@ -945,7 +999,7 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                         app.composer_text.pop();
                     }
                 }
-                if !app.composer_text.trim().is_empty() {
+                if !app.composer_text.trim().is_empty() || !app.pending_attachments.is_empty() {
                     trigger_send = true;
                 }
             }
@@ -955,7 +1009,7 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
             // Antigravity Bottom Composer Control Strip:
             // Left: [+]  [✦ Model Name ⌄]   |   Right: [Think ⌄]  [Mode ⌄]  [(↑) Send / (■ Stop)]
             ui.horizontal(|ui| {
-                // Quick '+' workspace folder button
+                // Quick '+' file / image attachment picker button (drag-and-drop also supported!)
                 let (plus_rect, plus_resp) =
                     ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
                 if plus_resp.hovered() {
@@ -968,11 +1022,19 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                     p.text_secondary,
                 );
                 if plus_resp
-                    .on_hover_text("Open workspace project folder")
+                    .on_hover_text("Attach image or file (or drag & drop onto window)")
                     .clicked()
-                    && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                    && let Some(file) = rfd::FileDialog::new()
+                        .add_filter(
+                            "Code, Text & Images",
+                            &[
+                                "png", "jpg", "jpeg", "webp", "rs", "py", "ts", "tsx", "js", "jsx",
+                                "json", "toml", "yaml", "yml", "md", "txt", "sql", "sh", "ps1",
+                            ],
+                        )
+                        .pick_file()
                 {
-                    app.select_workspace(folder);
+                    app.send(UiCommand::AttachLocalPath(file));
                 }
 
                 // Clean Antigravity Model Picker Pill (`✦ Model Name ⌄` — pure vector icons, ZERO `▯`!)
@@ -989,11 +1051,7 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             paint_icon(ui, Icon::Sparkle, 13.0, p.accent);
-                            ui.label(
-                                RichText::new(&model_text)
-                                    .size(12.5)
-                                    .color(p.text_primary),
-                            );
+                            ui.label(RichText::new(&model_text).size(12.5).color(p.text_primary));
                             paint_icon(ui, Icon::ChevronDown, 11.0, p.text_muted);
                         });
                     })
@@ -1047,14 +1105,11 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                         }
                     } else {
                         // Antigravity signature circular electric-blue Up-Arrow Send button!
-                        let can_send = !app.composer_text.trim().is_empty();
+                        let can_send = !app.composer_text.trim().is_empty()
+                            || !app.pending_attachments.is_empty();
                         let (btn_rect, send_resp) =
                             ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
-                        let circle_fill = if can_send {
-                            p.accent
-                        } else {
-                            p.bg_active_row
-                        };
+                        let circle_fill = if can_send { p.accent } else { p.bg_active_row };
                         ui.painter()
                             .circle_filled(btn_rect.center(), 14.0, circle_fill);
                         draw_icon_in_rect(
@@ -1084,7 +1139,11 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                         .show_ui(ui, |ui| {
                             for mode in [AgentMode::Agent, AgentMode::Plan, AgentMode::Chat] {
                                 if ui
-                                    .selectable_value(&mut app.config.agent_mode, mode, mode.label())
+                                    .selectable_value(
+                                        &mut app.config.agent_mode,
+                                        mode,
+                                        mode.label(),
+                                    )
                                     .changed()
                                 {
                                     mode_changed = true;
@@ -1135,20 +1194,208 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
 
             if trigger_send {
                 let prompt = std::mem::take(&mut app.composer_text);
+                let attachments = std::mem::take(&mut app.pending_attachments);
                 let trimmed = prompt.trim().to_owned();
-                if !trimmed.is_empty() {
+                if !trimmed.is_empty() || !attachments.is_empty() {
                     if is_streaming && !trimmed.starts_with('/') {
                         app.send(UiCommand::QueuePrompt(trimmed));
-                    } else {
+                    } else if attachments.is_empty() {
                         if !trimmed.starts_with('/') {
                             app.active_conversation.push_user(trimmed.clone());
                             app.auto_scroll_chat = true;
                         }
                         app.send(UiCommand::SendPrompt(trimmed));
+                    } else {
+                        app.active_conversation
+                            .push_user_with_attachments(trimmed.clone(), attachments.clone());
+                        app.auto_scroll_chat = true;
+                        app.send(UiCommand::SendPromptWithAttachments {
+                            text: trimmed,
+                            attachments,
+                        });
                     }
                 }
             }
         });
+}
+
+fn trailing_at_mention(text: &str) -> Option<String> {
+    let last_tok = text.split_whitespace().last()?;
+    let rest = last_tok.strip_prefix('@')?;
+    if rest.contains('\n') {
+        return None;
+    }
+    Some(rest.to_owned())
+}
+
+fn strip_trailing_token(text: &mut String) {
+    if let Some(pos) = text.rfind(char::is_whitespace) {
+        text.truncate(pos + 1);
+    } else {
+        text.clear();
+    }
+}
+
+fn parse_path_and_line_range(query: &str) -> (&str, Option<(usize, usize)>) {
+    if let Some((path, range_str)) = query.rsplit_once(':')
+        && let Some((a, b)) = range_str.split_once('-')
+        && let (Ok(s), Ok(e)) = (a.parse::<usize>(), b.parse::<usize>())
+    {
+        return (path, Some((s, e)));
+    }
+    (query, None)
+}
+
+fn render_at_mention_popover_inline(app: &mut NcxAgentApp, ui: &mut Ui, raw_query: &str) {
+    let p = app.palette;
+    let (path_part, line_range) = parse_path_and_line_range(raw_query);
+    let q = path_part.to_ascii_lowercase();
+
+    let mut chosen_file: Option<(String, Option<(usize, usize)>)> = None;
+    let mut chosen_mcp_res: Option<(String, String)> = None;
+
+    Frame::NONE
+        .fill(p.bg_code)
+        .stroke(Stroke::new(1.0, p.border_subtle))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Attach context (@file or @file:10-40)")
+                        .size(11.0)
+                        .color(p.text_muted),
+                );
+            });
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                let mut shown = 0usize;
+                for file in app.workspace_files.iter() {
+                    if !q.is_empty() && !file.to_ascii_lowercase().contains(&q) {
+                        continue;
+                    }
+                    let label = match line_range {
+                        Some((s, e)) => format!("@{file}:{s}-{e}"),
+                        None => format!("@{file}"),
+                    };
+                    let btn = egui::Button::new(RichText::new(label).size(11.5).color(p.accent))
+                        .fill(p.bg_elevated)
+                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .corner_radius(CornerRadius::same(6));
+                    if ui.add(btn).clicked() {
+                        chosen_file = Some((file.clone(), line_range));
+                    }
+                    shown += 1;
+                    if shown >= 8 {
+                        break;
+                    }
+                }
+                for srv in &app.mcp_servers {
+                    for res in &srv.resources {
+                        let tag = format!("mcp:{}/{}", srv.config.name, res.uri);
+                        if !q.is_empty() && !tag.to_ascii_lowercase().contains(&q) {
+                            continue;
+                        }
+                        let btn = egui::Button::new(
+                            RichText::new(format!("@{tag}")).size(11.5).color(p.success),
+                        )
+                        .fill(p.bg_elevated)
+                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add(btn).clicked() {
+                            chosen_mcp_res = Some((srv.config.name.clone(), res.uri.clone()));
+                        }
+                        shown += 1;
+                        if shown >= 12 {
+                            break;
+                        }
+                    }
+                }
+                if shown == 0 {
+                    ui.label(
+                        RichText::new(if app.config.workspace_path.is_none() {
+                            "Open a workspace folder in the sidebar to mention project files."
+                        } else {
+                            "No matching files or MCP resources."
+                        })
+                        .size(11.5)
+                        .color(p.text_muted),
+                    );
+                }
+            });
+        });
+
+    if let Some((rel_path, range)) = chosen_file {
+        strip_trailing_token(&mut app.composer_text);
+        app.send(UiCommand::AttachWorkspaceFile {
+            rel_path,
+            line_range: range,
+        });
+    }
+    if let Some((server, uri)) = chosen_mcp_res {
+        strip_trailing_token(&mut app.composer_text);
+        app.send(UiCommand::AttachMcpResource { server, uri });
+    }
+}
+
+fn render_slash_popover_inline(app: &mut NcxAgentApp, ui: &mut Ui) {
+    let p = app.palette;
+    let q = app.composer_text.trim().to_ascii_lowercase();
+    let mut set_cmd: Option<String> = None;
+    let mut invoke_mcp: Option<(String, String)> = None;
+
+    Frame::NONE
+        .fill(p.bg_code)
+        .stroke(Stroke::new(1.0, p.border_subtle))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for cmd in [
+                    "/agent", "/plan", "/chat", "/model ", "/compact", "/clear", "/skills", "/mcp",
+                    "/stats",
+                ] {
+                    if !cmd.starts_with(&q) && q != "/" {
+                        continue;
+                    }
+                    let btn = egui::Button::new(RichText::new(cmd).size(11.5).color(p.accent))
+                        .fill(p.bg_elevated)
+                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .corner_radius(CornerRadius::same(6));
+                    if ui.add(btn).clicked() {
+                        set_cmd = Some(cmd.to_owned());
+                    }
+                }
+                for srv in &app.mcp_servers {
+                    for prompt in &srv.prompts {
+                        let slash = format!("/mcp:{}:{}", srv.config.name, prompt.name);
+                        if q != "/" && !slash.to_ascii_lowercase().contains(&q) {
+                            continue;
+                        }
+                        let btn =
+                            egui::Button::new(RichText::new(&slash).size(11.5).color(p.success))
+                                .fill(p.bg_elevated)
+                                .stroke(Stroke::new(1.0, p.border_subtle))
+                                .corner_radius(CornerRadius::same(6));
+                        if ui.add(btn).clicked() {
+                            invoke_mcp = Some((srv.config.name.clone(), prompt.name.clone()));
+                        }
+                    }
+                }
+            });
+        });
+
+    if let Some(cmd) = set_cmd {
+        app.composer_text = cmd;
+        app.focus_composer_requested = true;
+    }
+    if let Some((server, prompt_name)) = invoke_mcp {
+        app.composer_text.clear();
+        app.send(UiCommand::InvokeMcpPrompt {
+            server,
+            prompt_name,
+        });
+    }
 }
 
 fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {

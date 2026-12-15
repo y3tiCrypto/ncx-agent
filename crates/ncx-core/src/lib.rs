@@ -17,8 +17,9 @@ pub mod vault;
 
 pub use agent::{
     AgentEventSink, AgentTurnConfig, ApprovalBroker, AssistantTurn, CheckpointStore, Conversation,
-    ConversationSummary, ConversationTurn, FileChangeStat, FilesChangedSummary, SessionUsageTotals,
-    SlashCommand, ToolInvocationRecord, ToolStatus, parse_slash_command, run_agent_turn,
+    ConversationSummary, ConversationTurn, FileChangeStat, FilesChangedSummary, PromptAttachment,
+    SessionUsageTotals, SlashCommand, ToolInvocationRecord, ToolStatus, parse_slash_command,
+    run_agent_turn,
 };
 pub use config::{
     AgentMode, AppConfig, ApprovalPolicy, ConnectionProfile, InferenceDefaults, McpServerConfig,
@@ -30,9 +31,10 @@ pub use mcp::{
     McpToolDef, ncx_official_mcp_preset,
 };
 pub use ncx::{
-    ChatCompletionRequest, ChatMessage, ChatStreamEvent, ConnectionProbe, ModelInfo, NcxClient,
-    PlatformStatusResponse, ReceiptLookup, ResponseMeta, StatsMetricsResponse, TokenUsage,
-    ToolCall, ToolDefinition, UsageQuery, UsageReport,
+    ChatCompletionRequest, ChatMessage, ChatMessageContent, ChatStreamEvent, ConnectionProbe,
+    ContentPart, ImageUrlPart, ModelInfo, NcxClient, PlatformStatusResponse, ReceiptLookup,
+    ResponseMeta, StatsMetricsResponse, TokenUsage, ToolCall, ToolDefinition, UsageQuery,
+    UsageReport,
 };
 pub use runtime::{
     ConnectionStatusSnapshot, CoreEvent, NcxRuntime, QueuedPrompt, ToastLevel, UiCommand,
@@ -47,6 +49,8 @@ pub use skills::{
 };
 pub use storage::AppStorage;
 pub use tools::{
-    ToolExecutionOutcome, builtin_tool_definitions, execute_builtin_tool, prepare_builtin_approval,
+    GitRepoStatus, ToolExecutionOutcome, builtin_tool_definitions, execute_builtin_tool,
+    inspect_git_status, list_workspace_files, load_local_file_attachment,
+    load_workspace_file_attachment, prepare_builtin_approval,
 };
 pub use vault::{InMemoryVault, OsKeyringVault, SecretString, SecretVault};

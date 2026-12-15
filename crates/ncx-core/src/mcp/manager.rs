@@ -362,6 +362,111 @@ impl McpManager {
         serde_json::from_value(raw)
             .map_err(|e| NcxError::Mcp(format!("invalid MCP tools/call response: {e}")))
     }
+
+    /// Reads an exposed MCP resource (`resources/read`) as bounded displayable text.
+    pub async fn read_resource(
+        &self,
+        server_name: &str,
+        uri: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        let conn = self
+            .connected
+            .get(server_name)
+            .ok_or_else(|| NcxError::Mcp(format!("MCP server '{server_name}' is not connected")))?;
+        let raw = conn
+            .transport
+            .request(
+                "resources/read",
+                Some(json!({ "uri": uri })),
+                Duration::from_secs(30),
+                cancel,
+            )
+            .await?;
+        let mut out = String::new();
+        if let Some(arr) = raw.get("contents").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(txt) = item.get("text").and_then(Value::as_str) {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(txt);
+                }
+            }
+        }
+        if out.is_empty() {
+            out = serde_json::to_string_pretty(&raw).unwrap_or_default();
+        }
+        Ok(out.chars().take(64 * 1024).collect())
+    }
+
+    /// Resolves an exposed MCP prompt template (`prompts/get`) into ready-to-send text.
+    pub async fn get_prompt(
+        &self,
+        server_name: &str,
+        prompt_name: &str,
+        arguments: Value,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        let conn = self
+            .connected
+            .get(server_name)
+            .ok_or_else(|| NcxError::Mcp(format!("MCP server '{server_name}' is not connected")))?;
+        let params = if arguments.is_null() {
+            json!({ "name": prompt_name })
+        } else {
+            json!({ "name": prompt_name, "arguments": arguments })
+        };
+        let raw = conn
+            .transport
+            .request("prompts/get", Some(params), Duration::from_secs(30), cancel)
+            .await?;
+        let mut parts = Vec::new();
+        if let Some(msgs) = raw.get("messages").and_then(Value::as_array) {
+            for msg in msgs {
+                if let Some(txt) = msg
+                    .get("content")
+                    .and_then(|c| c.get("text"))
+                    .and_then(Value::as_str)
+                {
+                    parts.push(txt.to_owned());
+                } else if let Some(txt) = msg.get("content").and_then(Value::as_str) {
+                    parts.push(txt.to_owned());
+                }
+            }
+        }
+        if parts.is_empty() {
+            Ok(serde_json::to_string_pretty(&raw).unwrap_or_default())
+        } else {
+            Ok(parts.join("\n\n"))
+        }
+    }
+
+    /// Connects a trusted MCP server with capped exponential backoff (`1s -> 2s -> 4s`) on transient errors.
+    pub async fn connect_server_with_backoff(
+        &mut self,
+        name: &str,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let delays_ms = [1000u64, 2000, 4000];
+        let mut last_err = None;
+        for attempt in 0..=delays_ms.len() {
+            match self.connect_server(name, cancel).await {
+                Ok(()) => return Ok(()),
+                Err(NcxError::Security(msg)) => return Err(NcxError::Security(msg)),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < delays_ms.len() {
+                        tokio::select! {
+                            _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+                            _ = tokio::time::sleep(Duration::from_millis(delays_ms[attempt])) => {}
+                        }
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| NcxError::Mcp("MCP connection failed".to_owned())))
+    }
 }
 
 /// Official NCX MCP server (`ncx-mcp` from `pip install ncx-sdk`) ready-to-enable template.

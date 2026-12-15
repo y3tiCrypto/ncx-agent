@@ -118,10 +118,30 @@ fn default_function_type() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageUrlPart {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Text { text: String },
+    ImageUrl { image_url: ImageUrlPart },
+}
+
+/// Supports both standard string content and OpenAI/NCX multimodal content arrays.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ChatMessageContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<ChatMessageContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,7 +154,7 @@ impl ChatMessage {
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: "system".to_owned(),
-            content: Some(content.into()),
+            content: Some(ChatMessageContent::Text(content.into())),
             tool_calls: None,
             tool_call_id: None,
             name: None,
@@ -144,7 +164,17 @@ impl ChatMessage {
     pub fn user(content: impl Into<String>) -> Self {
         Self {
             role: "user".to_owned(),
-            content: Some(content.into()),
+            content: Some(ChatMessageContent::Text(content.into())),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn user_parts(parts: Vec<ContentPart>) -> Self {
+        Self {
+            role: "user".to_owned(),
+            content: Some(ChatMessageContent::Parts(parts)),
             tool_calls: None,
             tool_call_id: None,
             name: None,
@@ -154,7 +184,7 @@ impl ChatMessage {
     pub fn assistant(content: Option<String>, tool_calls: Option<Vec<ToolCall>>) -> Self {
         Self {
             role: "assistant".to_owned(),
-            content,
+            content: content.map(ChatMessageContent::Text),
             tool_calls,
             tool_call_id: None,
             name: None,
@@ -168,7 +198,7 @@ impl ChatMessage {
     ) -> Self {
         Self {
             role: "tool".to_owned(),
-            content: Some(content.into()),
+            content: Some(ChatMessageContent::Text(content.into())),
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
             name: Some(name.into()),

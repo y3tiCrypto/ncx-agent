@@ -11,14 +11,14 @@ use ncx_core::{PrivacyShieldMode, ThemeMode, UiCommand};
 
 use crate::app::{ActiveTab, NcxAgentApp, SettingsTab};
 use crate::icons::{Icon, icon_button, paint_icon};
-use crate::theme::status_dot;
+use crate::theme::{pill_badge, status_dot};
 
 pub fn show_top_bar(app: &mut NcxAgentApp, ctx: &egui::Context, ui: &mut Ui) {
     let p = app.palette;
 
     ui.centered_and_justified(|ui| {
         ui.horizontal(|ui| {
-            // Left: Antigravity-style clean breadcrumb `Workspace / Title`
+            // Left: Antigravity-style clean breadcrumb `Workspace / Title` + Git branch pill
             match app.active_tab {
                 ActiveTab::Chat => {
                     if let Some(ws) = &app.config.workspace_path {
@@ -27,6 +27,23 @@ pub fn show_top_bar(app: &mut NcxAgentApp, ctx: &egui::Context, ui: &mut Ui) {
                             .and_then(|s| s.to_str())
                             .unwrap_or("Workspace");
                         ui.label(RichText::new(name).size(13.0).color(p.text_muted));
+                        if let Some(git) = &app.git_status {
+                            let badge = if git.dirty_count > 0 {
+                                format!("{} · {}", git.branch, git.dirty_count)
+                            } else {
+                                git.branch.clone()
+                            };
+                            pill_badge(
+                                ui,
+                                &badge,
+                                p.bg_elevated,
+                                if git.dirty_count > 0 {
+                                    p.warning
+                                } else {
+                                    p.text_muted
+                                },
+                            );
+                        }
                         ui.label(RichText::new("/").size(13.0).color(p.text_muted));
                     }
                     ui.label(
