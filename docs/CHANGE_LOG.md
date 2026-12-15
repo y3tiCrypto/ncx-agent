@@ -8,7 +8,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Future enhancements and post-v0.2.0 improvements will be tracked here.
+- Future enhancements and post-v0.3.0 improvements will be tracked here.
+
+---
+
+## [0.3.0] - 2026-12-15
+
+Major UI/UX overhaul aligning NCX-Agent closely with Antigravity's calm neutral-carbon visual system while fixing Windows desktop polish issues.
+
+### Added
+- **Two-Column Floating Settings Modal (`crates/ncx-gui/src/views/settings.rs`)**:
+  - Replaced the flat inline Settings page with an Antigravity-style centered overlay modal (`Esc` or backdrop click to dismiss) featuring live **Search settings** filtering, a matte left navigation rail (`General`, `NCX Connection`, `Models & Inference`, `Security & Privacy`, `Appearance`, `About`), side-by-side selectable option cards (Agent / Plan / Chat, Cloud / On-Prem, Dark / Light), grouped hairline panels, and rounded segmented pill toggles (`Enter | Ctrl+Enter`, `Auto-Read | Ask Always`, `Redact | Strict | Off`, `Auto | Off | Low | Med | High`).
+- **Custom Vector Icon Library (`crates/ncx-gui/src/icons.rs`)**:
+  - Added DPI-independent `egui::Painter` geometric icons (`Plus`, `ChevronDown`, `ArrowUp`, `StopSquare`, `Sidebar`, `Search`, `Folder`, `Gear`, `Sparkle`, `Plug`, `Layers`, `Chart`, `Shield`, `Sun`, `Moon`, `PanelRight`, `Pin`, `Trash`, `Close`, `Refresh`, `Cloud`, `Server`, `Code`, `Sliders`, `Info`), eliminating all Unicode missing-glyph (`▯`) boxes across Windows, macOS, and Linux.
+- **Native OS Typography Loading (`theme::install_native_fonts`)**:
+  - Loads crisp platform UI & monospace fonts (`Segoe UI`/`Consolas` on Windows, `SF Pro`/`Menlo` on macOS, `Inter`/`DejaVu Sans` on Linux) with `system_font_fallback: false`.
+- **Sidebar Projects & Pinned Conversations**:
+  - Added `Pinned` conversation pinning, `Projects` recent workspace switcher (`recent_workspaces` persisted in `config.json`), relative timestamps (`now`, `12m`, `3h`), inline search toggle, and pinned bottom `Settings` & profile indicator.
+- **Live Fleet GPU & Node Distribution Charts (`crates/ncx-gui/src/views/usage.rs`)**:
+  - Added custom laser-aligned horizontal distribution bar charts rendering live NCX `GET /v1/stats/metrics` fleet node breakdowns and GPU hardware distribution alongside uniform equal-width KPI rows, segmented period tabs (`7d | 30d | UTC Month | Range`), and Platform Operational Status.
+
+### Changed
+- **True Antigravity Neutral-Carbon Palette**: Replaced blue-slate fills with pure neutral carbon (`#0A0A0C` canvas, `#111114` sidebar, `#141418` cards, `#1A1A1F` elevated controls, `#24242A` hairlines, `#4F7DF3` electric-blue accent, `#DC4C4C` stop red) and crisp studio white Light Mode.
+- **Seamless Bottom-Pinned Floating Composer**: Anchored the prompt composer cleanly to the bottom of `CentralPanel` with a centered `780px` borderless assistant reading column, `+` workspace attachment, pure-vector model picker pill, compact `Think` & `Agent` selectors, circular electric-blue send arrow, red `■ Stop` pill during streaming, and configurable `Enter` vs `Ctrl+Enter` submission.
+- **Uniform Centered Inner Pages**: Redesigned `Usage & Stats`, `Skills`, and `MCP Servers` inside centered `960px` full-width uniform cards with consistent margins and hairline dividers.
+- **Cleaner Startup Layout**: Defaulted the right-hand Context Inspector panel to hidden on startup (`show_inspector: false`) with a one-click toggle in the minimal 44px top breadcrumb bar.
+
+### Fixed
+- **Eliminated Windows Console Window Popup**: Added `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` in `crates/ncx-gui/src/main.rs` so release builds link with `IMAGE_SUBSYSTEM_WINDOWS_GUI` and launch directly as a clean native desktop app without opening a command prompt window.
+- **Eliminated Missing-Glyph Font Warnings**: Eliminated runtime `No font has "▾"` warnings and missing `▾` / `→` glyph boxes by replacing raw Unicode UI symbols with pure vector icons and native OS fonts.
 
 ---
 
@@ -70,6 +98,7 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/y3tiCrypto/ncx-agent/releases/tag/v0.1.0

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/CHANGE_LOG.md"><img src="https://img.shields.io/badge/Version-v0.2.0-6384FF.svg" alt="Version v0.2.0" /></a>
+  <a href="docs/CHANGE_LOG.md"><img src="https://img.shields.io/badge/Version-v0.3.0-4F7DF3.svg" alt="Version v0.3.0" /></a>
   <a href="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml"><img src="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml"><img src="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024%20Edition-orange.svg" alt="Rust 2024" /></a>
@@ -21,7 +21,7 @@
 
 ## Highlights
 
-- **Antigravity-Style Native UX (`eframe` / `egui` 0.38)**: Single self-contained ~13 MiB native desktop binary with zero WebView, Chromium, or Node.js dependencies — collapsible left sidebar, rich streaming Markdown timeline, collapsible "Thought Process" reasoning drawers, interactive unified-diff approval cards, right-hand inspector, and a floating composer bar.
+- **Antigravity-Inspired Native UX (`eframe` / `egui` 0.38)**: Single self-contained pure-Rust desktop binary with zero WebView, zero Windows console popup, native OS typography (`Segoe UI` / `SF Pro` / `Inter`), crisp custom vector icons, pure neutral-carbon Dark (Default) & studio white Light palettes, a true bottom-pinned floating composer, collapsible sidebar with Pinned & Projects sections, a floating two-column Settings modal, and a toggleable context inspector.
 - **Dark Mode (Default) & Light Mode**: Custom Antigravity-inspired design token palettes with one-click instant switching and persisted preference.
 - **Live On-the-Fly Model Switching**: Models are dynamically pulled from `GET /v1/models` with live availability, worker counts, context window sizes, and market-indexed `$ / 1M` token pricing. Swap models mid-conversation without losing chat history.
 - **NCX Cloud & On-Premises Support**:
