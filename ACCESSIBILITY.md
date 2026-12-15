@@ -6,33 +6,27 @@
 
 ## Current Accessibility Support
 
-- **High-Contrast Dark & Light Themes**:
-  - Ships with carefully balanced **Dark Mode (Default)** and **Light Mode** palettes ([`crates/ncx-gui/src/theme.rs`](crates/ncx-gui/src/theme.rs)) designed for crisp legibility across text, code blocks, badges, and unified diffs.
-  - Instant one-click switching from the top navigation bar or **Settings**, persisted across launches.
+- **WCAG AAA High-Contrast & Standard Themes**:
+  - Ships with **Dark Mode (Default)**, **Light Mode**, **High-Contrast Dark (WCAG AAA)**, and **High-Contrast Light (WCAG AAA)** palettes ([`crates/ncx-gui/src/theme.rs`](crates/ncx-gui/src/theme.rs)) selectable in **Settings → Appearance** and persisted across launches.
+  - Instant one-click dark/light toggle from the top navigation bar.
+- **In-App UI Zoom Scaling & Reduced Motion**:
+  - Configurable **UI Zoom Scale** (`85%`–`150%` with one-click `100%` reset) on top of native OS DPI / HiDPI scaling.
+  - Configurable **Reduced Motion** mode setting `animation_time = 0.0` alongside reactive-only repainting.
 - **Non-Color-Only Status Signaling**:
-  - Tool approvals, risk levels (`Read-Only`, `Mutating`, `High Risk`), MCP connection states (`Connected`, `Disconnected`, `Error`), and NCX Privacy Shield modes always pair status dots and colors with explicit text labels.
-  - Unified diff lines use explicit `+`, `-`, and `@@` prefixes in addition to subtle green/red tinting.
-- **Keyboard Workflow & Navigation**:
-  - Chat composer supports `Enter` to send and `Shift+Enter` for multiline input.
-  - Slash commands (`/agent`, `/plan`, `/chat`, `/model <name>`, `/compact`, `/clear`, `/skills`, `/mcp`, `/stats`, `/help`) provide fast keyboard-first navigation without requiring pointer interaction.
-  - Standard OS clipboard shortcuts (`Ctrl+C`/`Cmd+C`, `Ctrl+V`/`Cmd+V`, `Ctrl+A`/`Cmd+A`) work natively in all text inputs.
-- **Responsive Layout & Display Scaling**:
+  - Tool approvals, risk levels (`Read-Only`, `Mutating`, `High Risk`), MCP connection states (`Connected`, `Disconnected`, `Error`), context budget warnings, and NCX Privacy Shield modes always pair status dots and colors with explicit text labels.
+  - Unified diff lines use explicit `+`, `-`, and `@@` prefixes in addition to green/red tinting.
+- **Keyboard-First Workflow & Global Shortcuts**:
+  - Global shortcuts: `Ctrl+K` Command Palette, `Ctrl+N` New Conversation, `Ctrl+,` Settings, `Ctrl+B` Toggle Sidebar, `Ctrl+L` Focus Composer, and `Esc` Dismiss Modal/Overlay.
+  - Configurable `Enter` vs `Ctrl+Enter` prompt submission (`Shift+Enter` for multiline), `@`-mention file/MCP picker, and `/` slash commands (`/agent`, `/plan`, `/chat`, `/model <name>`, `/compact`, `/clear`, `/skills`, `/mcp`, `/stats`, `/help`).
+- **Responsive Layout**:
   - Resizable left sidebar and right inspector panels with a collapsible sidebar mode for smaller viewports (minimum `960×640`).
-  - Inherits OS DPI / HiDPI scaling natively via `eframe`/`winit`.
-- **Zero Flashing or Continuous Motion**:
-  - Reactive-only repainting eliminates gratuitous animations or high-frequency visual flicker.
 
 ---
 
 ## Known Limitations & Roadmap
 
-- **Native Screen Reader Bridges (AccessKit)**:
-  - `eframe`'s `accesskit` feature is currently omitted on Linux/cross-platform release builds to keep our `Cargo.lock` free of unmaintained transitive Linux AT-SPI D-Bus crates (`zvariant` / `zbus_names` flagged by RustSec).
-  - As soon as upstream `accesskit_unix` updates off those unmaintained transitive dependencies, we plan to enable `accesskit` by default for Windows Narrator, macOS VoiceOver, and Linux Orca support.
-- **Configurable Font Zoom**:
-  - Planned in a future minor release: an in-app UI scale / font-size slider (`90%`–`150%`) alongside OS DPI scaling.
-- **Full Keyboard Focus Cycling**:
-  - Expanding `Tab` / `Shift+Tab` traversal and global keyboard shortcuts for opening the Model Picker, approving/rejecting tool prompts, and toggling panels.
+- **Native Screen Reader Bridges**:
+  - `egui 0.38` includes `accesskit 0.25.2` (zero-CVE) core tree bindings; full end-to-end Windows Narrator, macOS VoiceOver, and Linux Orca semantic labeling for custom canvas-drawn widgets (such as fleet bar charts and vector icons) continues to be expanded in `1.x` minor releases.
 
 ---
 

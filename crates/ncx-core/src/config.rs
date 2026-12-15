@@ -426,6 +426,10 @@ pub struct AppConfig {
     /// Disables UI transitions & animations for users who prefer reduced motion.
     #[serde(default)]
     pub reduced_motion: bool,
+    /// Check GitHub Releases for updates automatically when connected to NCX Cloud.
+    /// Strictly ignored (zero outbound traffic) whenever an On-Prem profile is active.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppConfig {
@@ -452,6 +456,7 @@ impl Default for AppConfig {
             encrypt_local_conversations: false,
             ui_scale: 1.0,
             reduced_motion: false,
+            auto_check_updates: true,
         }
     }
 }

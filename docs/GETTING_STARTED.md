@@ -13,13 +13,42 @@ This guide walks through building NCX-Agent from source, connecting to either **
 
 ---
 
-## 2. Build & Launch
+## 2. Install Prebuilt Packages (Unsigned Open-Source) or Build from Source
+
+Prebuilt native installers and portable archives are published on [GitHub Releases](https://github.com/y3tiCrypto/ncx-agent/releases) alongside **`SHA256SUMS.txt`**, **`SHA512SUMS.txt`**, a **CycloneDX SBOM (`sbom-cyclonedx.json`)**, and **GitHub SLSA Build Provenance** attestations.
+
+> **Note on Unsigned Open-Source Installers**: NCX-Agent is distributed as a free, open-source project without paid Authenticode or Apple Developer ID certificates. Always verify the release SHA-256 checksum (or GitHub attestation via `gh attestation verify`) before running a downloaded binary.
+
+### Verify Checksums Before Installing
+
+```powershell
+# Windows (PowerShell)
+Get-FileHash .\ncx-agent-windows-x86_64-setup.exe -Algorithm SHA256
+# Compare against SHA256SUMS.txt from the GitHub Release
+```
+
+```bash
+# macOS / Linux
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing   # macOS
+sha256sum -c SHA256SUMS.txt --ignore-missing       # Linux
+```
+
+### First-Run OS Prompts
+
+- **Windows (`ncx-agent-windows-x86_64-setup.exe`)**: If Windows Defender SmartScreen shows *"Windows protected your PC"*, click **More info** → **Run anyway** after verifying the SHA-256 hash.
+- **macOS (`ncx-agent-macos-aarch64.dmg`)**: Drag `NCX-Agent.app` into `/Applications`, then clear the download quarantine attribute:
+  ```bash
+  xattr -dr com.apple.quarantine /Applications/NCX-Agent.app
+  ```
+- **Linux (`ncx-agent-linux-x86_64.deb`)**: Install via `sudo apt install ./ncx-agent-linux-x86_64.deb` (installs the desktop launcher and `hicolor` app icons).
+
+### Build from Source
 
 ```bash
 git clone https://github.com/y3tiCrypto/ncx-agent.git
 cd ncx-agent
 
-# Build optimized release binary (~13 MiB self-contained executable)
+# Build optimized release binary (pure Rust, zero WebView, Windows GUI subsystem)
 cargo build --release --bin ncx-agent
 
 # Launch NCX-Agent
@@ -27,6 +56,11 @@ cargo run --release --bin ncx-agent
 ```
 
 The release binary is output to `target/release/ncx-agent` (or `target\release\ncx-agent.exe` on Windows).
+
+### Cloud-Only Update Checks
+
+- **NCX Cloud profiles**: NCX-Agent optionally checks GitHub Releases on startup (toggleable in **Settings → General → Cloud-Only Auto-Update Checks**) and verifies hybrid `Ed25519 + NIST FIPS 204 ML-DSA-65` signed release manifests.
+- **On-Prem / LAN profiles**: Automatic update checks are **strictly short-circuited** (`UpdateCheckOutcome::DisabledOnPrem`) with **zero outbound network traffic** to GitHub or external hosts.
 
 ---
 

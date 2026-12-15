@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/CHANGE_LOG.md"><img src="https://img.shields.io/badge/Version-v0.8.0-4F7DF3.svg" alt="Version v0.8.0" /></a>
+  <a href="docs/CHANGE_LOG.md"><img src="https://img.shields.io/badge/Version-v0.9.0--rc1-4F7DF3.svg" alt="Version v0.9.0-rc1" /></a>
   <a href="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml"><img src="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml"><img src="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024%20Edition-orange.svg" alt="Rust 2024" /></a>
@@ -35,9 +35,10 @@
   - Account usage queries (`GET /v1/usage?days=N`, `?month=YYYY-MM`, `?from=&to=`).
   - Per-call billing reconciliation (`GET /v1/usage?request_id=...`) directly from any assistant turn.
   - Ecosystem telemetry graphs (`GET /v1/stats/metrics`) rendered natively with `egui_plot`, plus live infrastructure health (`GET /api/v1/status`).
-- **Security, Memory & Multi-Threading First**:
-  - `#![forbid(unsafe_code)]` across the entire workspace; API keys stored exclusively in the native OS Credential Manager (`keyring-core` + `zeroize`).
-  - Lazy single-conversation residency, bounded buffers, `Arc<str>` zero-copy sharing, reactive-only repainting, tuned Tokio thread pools, 16ms SSE delta coalescing, and clean zero-zombie shutdown.
+- **Security, Post-Quantum Cryptography, Memory & Multi-Threading First**:
+  - `#![forbid(unsafe_code)]` enforced across `ncx-core` and `ncx-gui`, with minimal OS confinement FFI isolated inside `crates/ncx-sandbox` (Windows Job Objects + user-SID NTFS ACLs, Linux Landlock LSM, macOS Seatbelt `sandbox-exec`).
+  - **Post-Quantum Future-Proofed**: Hybrid NIST FIPS 203 **`X25519MLKEM768`** PQ-TLS 1.3 in transit (`rustls` + `aws-lc-rs`), opt-in CNSA 2.0 **`HKDF-SHA-512` + 256-bit `ChaCha20-Poly1305`** local at-rest conversation encryption keyed from the OS Credential Manager (`keyring-core` + `zeroize`), and Cloud-only hybrid **`Ed25519` + NIST FIPS 204 `ML-DSA-65`** release verification (zero outbound traffic on On-Prem).
+  - **Power-User Harness & 1M Context Support**: Live streaming terminal output, per-turn file checkpoints & one-click Revert, queued follow-up messages, `@`-mentions & drag-and-drop multimodal attachments, 1M context budgeting (`16K`–`1M` presets), WCAG AAA High-Contrast themes + UI zoom scaling, and zero-CVE dependencies (`cargo audit --deny warnings`).
 
 ---
 
@@ -90,11 +91,11 @@ cargo run --release --bin ncx-agent
 
 NCX-Agent follows **[Semantic Versioning 2.0.0](https://semver.org/)** (`vMAJOR.MINOR.PATCH`), sourced centrally from `[workspace.package].version` in [`Cargo.toml`](Cargo.toml):
 
-- **Current Version**: **`v0.2.0`** — see full release history in **[`docs/CHANGE_LOG.md`](docs/CHANGE_LOG.md)**.
+- **Current Version**: **`v0.9.0-rc1`** — see full release history in **[`docs/CHANGE_LOG.md`](docs/CHANGE_LOG.md)**.
 - **Branch & Commit Audit Trail**: `main` maintains conventional commits (`feat`, `fix`, `docs`, `chore`) with automated CI verification on every push and pull request.
 - **Automated Cross-Platform Builds (GitHub Actions)**:
   - **[CI Workflow](.github/workflows/ci.yml)**: Runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo audit --deny warnings`, and compiles, tests & packages native installers on **Windows (`x86_64`)**, **Linux (`x86_64`)**, and **macOS (`aarch64`)**.
-  - **[Release Workflow](.github/workflows/release.yml)**: Pushing any semantic version tag (e.g., `git tag -a v0.2.0 -m "v0.2.0" && git push origin v0.2.0`) automatically builds, checksums (`SHA256SUMS.txt`), and publishes Windows `.exe`, macOS `.dmg`, Linux `.deb`, and portable archives to GitHub Releases.
+  - **[Release Workflow](.github/workflows/release.yml)**: Pushing any semantic version tag (e.g., `git tag -a v1.0.0 -m "v1.0.0" && git push origin v1.0.0`) automatically builds, checksums (`SHA256SUMS.txt` & `SHA512SUMS.txt`), generates a CycloneDX SBOM (`sbom-cyclonedx.json`), attests GitHub SLSA Build Provenance, and publishes Windows `.exe`, macOS `.dmg`, Linux `.deb`, and portable archives to GitHub Releases.
 
 ---
 
@@ -121,7 +122,8 @@ All technical documentation, changelog history, and security audits live inside 
 | [`docs/NCX_API_INTEGRATION.md`](docs/NCX_API_INTEGRATION.md) | NCX API v4.2.5 endpoints, SSE streaming, reasoning controls, privacy shield, and usage stats |
 | [`docs/SKILLS_AND_MCP.md`](docs/SKILLS_AND_MCP.md) | Writing `SKILL.md` skills, workspace trust model, and configuring `stdio` / HTTP MCP servers |
 | [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) | Threat model, path/command sandboxing, TLS/redirect rules, and prompt-injection defenses |
-| [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md) | Completed post-build codebase Security, CVE, and RCE Audit Report |
+| [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md) | Baseline v0.1.0 codebase Security, CVE, and RCE Audit Report |
+| [`docs/SECURITY_AUDIT_v1.0.md`](docs/SECURITY_AUDIT_v1.0.md) | Comprehensive v1.0.0 GA Security, Post-Quantum & RCE Audit Report |
 
 Community & governance policies (repository root):
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Developer setup, architecture standards, and PR checklist

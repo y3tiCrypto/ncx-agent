@@ -275,10 +275,9 @@ pub async fn run_sandboxed_command_streaming(
             }
         }
     };
-    drop(confinement);
-
     let (stdout_bytes, out_trunc) = out_task.await.unwrap_or_default();
     let (stderr_bytes, err_trunc) = err_task.await.unwrap_or_default();
+    let _ = confinement;
 
     Ok(CommandOutput {
         exit_code: status.code(),

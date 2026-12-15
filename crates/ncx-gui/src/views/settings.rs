@@ -555,6 +555,58 @@ fn render_general_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut boo
                 }
             },
         );
+        ui.add_space(8.0);
+        hairline_divider(ui, &p);
+        ui.add_space(8.0);
+        let is_cloud = app.status_snap.is_cloud;
+        setting_row(
+            ui,
+            &p,
+            "Cloud-Only Auto-Update Checks",
+            if is_cloud {
+                "Checks GitHub Releases on Cloud profiles (verified via hybrid Ed25519 + ML-DSA-65 manifests). Always disabled on On-Prem."
+            } else {
+                "Strictly disabled on On-Prem / LAN profiles (zero outbound update traffic)."
+            },
+            |ui| {
+                if is_cloud {
+                    if ui.button("Check Now").clicked() {
+                        app.send(UiCommand::CheckForUpdates);
+                    }
+                    if segmented_control(
+                        ui,
+                        &p,
+                        &mut app.config.auto_check_updates,
+                        &[(false, "Off"), (true, "Cloud Auto")],
+                    ) {
+                        *config_dirty = true;
+                    }
+                } else {
+                    pill_badge(ui, "Disabled (On-Prem)", p.bg_elevated, p.text_muted);
+                }
+            },
+        );
+        if let Some(status) = &app.update_status {
+            ui.add_space(4.0);
+            let msg = match status {
+                ncx_core::UpdateCheckOutcome::DisabledOnPrem => {
+                    "Updates disabled for On-Prem profile (zero outbound network calls).".to_owned()
+                }
+                ncx_core::UpdateCheckOutcome::DisabledByUser => {
+                    "Automatic update checks are turned off.".to_owned()
+                }
+                ncx_core::UpdateCheckOutcome::UpToDate { current } => {
+                    format!("NCX-Agent v{current} is up to date.")
+                }
+                ncx_core::UpdateCheckOutcome::UpdateAvailable(u) => {
+                    format!("New release v{} available: {}", u.version, u.notes_summary)
+                }
+                ncx_core::UpdateCheckOutcome::CheckFailed(e) => {
+                    format!("Update check note: {e}")
+                }
+            };
+            ui.label(RichText::new(msg).size(11.5).color(p.text_muted));
+        }
     });
 
     ui.add_space(18.0);

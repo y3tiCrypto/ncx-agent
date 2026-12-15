@@ -8,7 +8,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Future milestones tracked toward `v1.0.0`.
+- Release candidate verification toward `v1.0.0` GA.
+
+---
+
+## [0.9.0-rc1] - 2026-12-15
+
+Milestone 6 Release Candidate: Cloud-Only Hybrid Post-Quantum Signed Auto-Updater (`Ed25519 + ML-DSA-65`), CycloneDX SBOM & SLSA Build Provenance, Unsigned Open-Source Verification Guide, and Second Comprehensive Security, Post-Quantum & RCE Audit.
+
+### Added
+- **Cloud-Only Hybrid Post-Quantum Auto-Updater (`crates/ncx-core/src/updater.rs`, `ncx-gui/src/views/{mod,settings}.rs`)**:
+  - Strictly short-circuits (`UpdateCheckOutcome::DisabledOnPrem`) on `ProfileKind::OnPrem` with **zero outbound network traffic** for private/air-gapped LAN setups.
+  - Verifies signed release manifests using **BOTH** `ed25519-dalek 3.0.0` (`verify_strict`) AND pure-Rust NIST FIPS 204 `ml-dsa 0.1.3` (`ML-DSA-65`) over domain-separated `SHA-512`, enforcing SemVer anti-downgrade ordering, official GitHub release URL pinning, and SHA-256 + SHA-512 asset digest verification.
+  - Surfaces a non-intrusive top-bar **Update vX.Y.Z** pill on Cloud profiles and a toggleable **Cloud-Only Auto-Update Checks** control in Settings → General.
+- **Release Supply Chain & Unsigned Installer Docs (`.github/workflows/release.yml`, `docs/GETTING_STARTED.md`)**:
+  - Added `SHA512SUMS.txt`, CycloneDX 1.5 SBOM (`sbom-cyclonedx.json`), and GitHub SLSA Build Provenance (`actions/attest-build-provenance@v2`) to the automated cross-platform release workflow.
+  - Added clear unsigned open-source installer verification and first-run guidance (Windows SmartScreen, macOS Gatekeeper `xattr`, SHA-256 checksum checks) in `docs/GETTING_STARTED.md`.
+- **Second Full Adversarial Security, Post-Quantum & RCE Audit (`docs/SECURITY_AUDIT_v1.0.md`)**:
+  - Completed full line-by-line audit of `v0.4.0–v0.9.0` surfaces (`ncx-sandbox` Win32/Linux/macOS confinement, `X25519MLKEM768` PQ-TLS, `HKDF-SHA-512 + ChaCha20-Poly1305`, hybrid `Ed25519 + ML-DSA-65` updater, multimodal bounds, redacted logs), confirming 0 CVEs and 0 warnings across 486 crate dependencies.
+
+### Fixed
+- **Cross-Platform Linux Clippy (`crates/ncx-core/src/security/command_guard.rs`)**:
+  - Removed explicit `drop(confinement)` call that triggered `clippy::drop_non_drop` on Linux/macOS targets while retaining RAII Win32 Job Object cleanup on Windows.
 
 ---
 

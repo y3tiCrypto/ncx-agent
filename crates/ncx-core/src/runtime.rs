@@ -32,6 +32,7 @@ use crate::tools::{
     GitRepoStatus, inspect_git_status, list_workspace_files, load_local_file_attachment,
     load_workspace_file_attachment,
 };
+use crate::updater::{UpdateCheckOutcome, check_for_cloud_update};
 use crate::vault::{OsKeyringVault, SecretString, SecretVault};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +158,7 @@ pub enum UiCommand {
         markdown: bool,
     },
     WipeLocalData,
+    CheckForUpdates,
     Shutdown,
 }
 
@@ -234,6 +236,7 @@ pub enum CoreEvent {
     ReceiptLoaded(std::result::Result<ReceiptLookup, String>),
     StatsMetricsLoaded(std::result::Result<StatsMetricsResponse, String>),
     PlatformStatusLoaded(std::result::Result<PlatformStatusResponse, String>),
+    UpdateStatusChanged(UpdateCheckOutcome),
     LocalDataWiped,
     NavigateToTab(&'static str),
     Toast {
@@ -1141,6 +1144,7 @@ impl BackendActor {
                     }
                 }
             }
+            UiCommand::CheckForUpdates => self.spawn_check_updates(),
             UiCommand::Shutdown => {}
         }
     }
@@ -1223,6 +1227,12 @@ impl BackendActor {
 
         self.spawn_refresh_models();
         self.spawn_refresh_workspace_context();
+        // Automatically check for updates ONLY on Cloud profiles (zero traffic on On-Prem).
+        if self.config.auto_check_updates
+            && self.config.active_profile().is_some_and(|p| p.is_cloud())
+        {
+            self.spawn_check_updates();
+        }
     }
 
     async fn rebuild_client(&mut self) {
@@ -1887,6 +1897,21 @@ impl BackendActor {
                 .await
                 .map_err(|e| e.to_string());
             bridge.emit_async(CoreEvent::StatsMetricsLoaded(res)).await;
+        });
+    }
+
+    fn spawn_check_updates(&self) {
+        let Some(profile) = self.config.active_profile().cloned() else {
+            return;
+        };
+        let auto_enabled = self.config.auto_check_updates;
+        let cancel = self.root_cancel.child_token();
+        let bridge = Arc::clone(&self.bridge);
+        self.tracker.spawn(async move {
+            let outcome = check_for_cloud_update(&profile, auto_enabled, &cancel).await;
+            bridge
+                .emit_async(CoreEvent::UpdateStatusChanged(outcome))
+                .await;
         });
     }
 

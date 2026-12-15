@@ -9,7 +9,8 @@ use ncx_core::{
     AppConfig, ApprovalRequest, ConnectionProbe, ConnectionStatusSnapshot, Conversation,
     ConversationSummary, ConversationTurn, CoreEvent, GitRepoStatus, McpServerSnapshot, ModelInfo,
     NcxRuntime, PlatformStatusResponse, PromptAttachment, QueuedPrompt, ReceiptLookup,
-    SkillSummary, StatsMetricsResponse, ThemeMode, ToastLevel, UiCommand, UsageQuery, UsageReport,
+    SkillSummary, StatsMetricsResponse, ThemeMode, ToastLevel, UiCommand, UpdateCheckOutcome,
+    UsageQuery, UsageReport,
 };
 use uuid::Uuid;
 
@@ -160,6 +161,7 @@ pub struct NcxAgentApp {
     pub pending_attachments: Vec<PromptAttachment>,
     pub connection_probe: Option<std::result::Result<ConnectionProbe, String>>,
     pub testing_connection: bool,
+    pub update_status: Option<UpdateCheckOutcome>,
 
     // Bounded Markdown rendering cache (cleared when switching/clearing chats to cap RAM).
     pub markdown_cache: CommonMarkCache,
@@ -235,6 +237,7 @@ impl NcxAgentApp {
             pending_attachments: Vec::new(),
             connection_probe: None,
             testing_connection: false,
+            update_status: None,
             markdown_cache: CommonMarkCache::default(),
             composer_text: String::new(),
             chat_search: String::new(),
@@ -629,6 +632,9 @@ impl NcxAgentApp {
             CoreEvent::PlatformStatusLoaded(res) => {
                 self.usage_ui.loading_status = false;
                 self.usage_ui.status = Some(res);
+            }
+            CoreEvent::UpdateStatusChanged(outcome) => {
+                self.update_status = Some(outcome);
             }
             CoreEvent::LocalDataWiped => {
                 self.summaries.clear();

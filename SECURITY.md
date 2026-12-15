@@ -2,7 +2,8 @@
 
 Security is a first-class design requirement of **NCX-Agent**. For architectural details and our completed codebase audit, see:
 - [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md)
-- [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md)
+- [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md) *(v0.1.0 baseline audit)*
+- [`docs/SECURITY_AUDIT_v1.0.md`](docs/SECURITY_AUDIT_v1.0.md) *(v1.0.0 GA security, Post-Quantum & RCE audit)*
 
 ---
 
@@ -12,9 +13,9 @@ Only the latest minor release receives active security patches and dependency up
 
 | Version | Supported |
 |---|---|
-| `0.2.x` *(upcoming)* | :white_check_mark: Yes |
-| `0.1.x` | :white_check_mark: Yes |
-| `< 0.1.0` | :x: No |
+| `1.0.x` *(GA)* | :white_check_mark: Yes |
+| `0.9.x` *(RC)* | :white_check_mark: Yes |
+| `< 0.9.0` | :x: No |
 
 ---
 

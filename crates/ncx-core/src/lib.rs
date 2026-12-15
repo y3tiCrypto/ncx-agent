@@ -15,6 +15,7 @@ pub mod security;
 pub mod skills;
 pub mod storage;
 pub mod tools;
+pub mod updater;
 pub mod vault;
 
 pub use agent::{
@@ -65,5 +66,11 @@ pub use tools::{
     GitRepoStatus, ToolExecutionOutcome, builtin_tool_definitions, execute_builtin_tool,
     inspect_git_status, list_workspace_files, load_local_file_attachment,
     load_workspace_file_attachment, prepare_builtin_approval,
+};
+pub use updater::{
+    ALLOWED_RELEASE_URL_PREFIX, HybridManifestSignature, ReleaseAsset, ReleaseManifest,
+    UpdateCheckOutcome, VerifiedReleaseUpdate, check_for_cloud_update, is_allowed_release_url,
+    is_strictly_newer_semver, manifest_digest_sha512, sign_hybrid_release_manifest,
+    verify_asset_digests, verify_hybrid_release_manifest,
 };
 pub use vault::{InMemoryVault, OsKeyringVault, SecretString, SecretVault};

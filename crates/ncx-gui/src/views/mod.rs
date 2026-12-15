@@ -200,6 +200,30 @@ pub fn show_top_bar(app: &mut NcxAgentApp, ctx: &egui::Context, ui: &mut Ui) {
                 {
                     app.open_settings(SettingsTab::Connection);
                 }
+
+                // Subtle Cloud-Only Update Available pill (never shown on On-Prem profiles)
+                if app.status_snap.is_cloud
+                    && let Some(ncx_core::UpdateCheckOutcome::UpdateAvailable(upd)) =
+                        &app.update_status
+                {
+                    let release_url = upd.release_url.clone();
+                    let label = format!("Update v{}", upd.version);
+                    let upd_btn = egui::Button::new(
+                        RichText::new(label)
+                            .size(11.5)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(p.accent)
+                    .corner_radius(CornerRadius::same(12));
+                    if ui
+                        .add(upd_btn)
+                        .on_hover_text("Open official NCX-Agent GitHub Release")
+                        .clicked()
+                    {
+                        ctx.open_url(egui::OpenUrl::new_tab(release_url));
+                    }
+                }
             });
         });
     });
