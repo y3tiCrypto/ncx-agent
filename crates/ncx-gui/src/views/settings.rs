@@ -1,8 +1,8 @@
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::config::{CLOUD_GATEWAY_PRESETS, ROUTING_MODES};
 use ncx_core::{
-    AgentMode, ApprovalPolicy, ConnectionProfile, PrivacyShieldMode, ProfileKind, ReasoningEffort,
-    SecretString, ThemeMode, UiCommand,
+    AgentMode, ApprovalPolicy, ConnectionProfile, MAX_NUM_CTX, PrivacyShieldMode, ProfileKind,
+    ReasoningEffort, SecretString, ThemeMode, ToastLevel, UiCommand,
 };
 use uuid::Uuid;
 
@@ -1142,17 +1142,48 @@ fn render_models_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool
             ui,
             &p,
             "Context Window (num_ctx)",
-            "Requested token window allocated on the NCX worker (4,096 to 131,072).",
+            "Requested token window allocated on the NCX worker (4K up to 1M tokens for long-context models).",
             |ui| {
-                if ui
-                    .add(
-                        egui::Slider::new(&mut app.config.inference.num_ctx, 4096..=131_072)
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        for (val, label) in [
+                            (16_384u32, "16K"),
+                            (65_536, "64K"),
+                            (131_072, "128K"),
+                            (262_144, "256K"),
+                            (MAX_NUM_CTX, "1M"),
+                        ] {
+                            let active = app.config.inference.num_ctx == val;
+                            let btn = egui::Button::new(RichText::new(label).size(11.0).color(
+                                if active {
+                                    Color32::WHITE
+                                } else {
+                                    p.text_secondary
+                                },
+                            ))
+                            .fill(if active { p.accent } else { p.bg_elevated })
+                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add(btn).clicked() {
+                                app.config.inference.num_ctx = val;
+                                *config_dirty = true;
+                            }
+                        }
+                    });
+                    if ui
+                        .add(
+                            egui::Slider::new(
+                                &mut app.config.inference.num_ctx,
+                                4096..=MAX_NUM_CTX,
+                            )
+                            .logarithmic(true)
                             .step_by(4096.0),
-                    )
-                    .changed()
-                {
-                    *config_dirty = true;
-                }
+                        )
+                        .changed()
+                    {
+                        *config_dirty = true;
+                    }
+                });
             },
         );
 
@@ -1374,7 +1405,7 @@ fn render_appearance_tab(
     });
 }
 
-fn render_about_tab(app: &NcxAgentApp, ui: &mut Ui) {
+fn render_about_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
     let p = app.palette;
 
     grouped_settings_box(ui, &p, |ui| {
@@ -1431,5 +1462,50 @@ fn render_about_tab(app: &NcxAgentApp, ui: &mut Ui) {
             });
             ui.add_space(4.0);
         }
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Redacted Diagnostics Bundle")
+                        .size(12.5)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.label(
+                    RichText::new(
+                        "Copies version, OS/arch, active profile type, and last 40 redacted log lines (all keys scrubbed).",
+                    )
+                    .size(11.5)
+                    .color(p.text_secondary),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let btn = egui::Button::new(
+                    RichText::new("Copy Diagnostics")
+                        .size(12.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(p.accent)
+                .corner_radius(CornerRadius::same(7));
+                if ui.add(btn).clicked() {
+                    let bundle = ncx_core::build_redacted_diagnostics_bundle(
+                        app.status_snap.profile_name.as_ref(),
+                        app.status_snap.is_cloud,
+                        app.models.len(),
+                        Some(&app.logs_dir),
+                    );
+                    ui.ctx().copy_text(bundle);
+                    app.push_toast(
+                        ToastLevel::Success,
+                        "Copied redacted diagnostics bundle to clipboard.",
+                    );
+                }
+            });
+        });
     });
 }

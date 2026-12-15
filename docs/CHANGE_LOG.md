@@ -12,6 +12,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.6.0] - 2026-12-15
+
+Milestone 3 on the road to `v1.0.0`: Production Resilience, 1M Context Window Budgeting, Corrupt-Config Quarantine & Redacted Diagnostics.
+
+### Added
+- **1M Context Window Budget Meter (`crates/ncx-core/src/agent/budget.rs`, `ncx-gui/src/views/{inspector,chat,settings}.rs`)**:
+  - Raised configurable `num_ctx` ceiling to `1,048,576` (`1M` tokens) with one-click `16K | 64K | 128K | 256K | 1M` presets in Settings → Models & Inference to fully utilize 1M-context NCX models such as **Qwen 4 35B**.
+  - Added live pre-flight token budget estimation across conversation history, system/skill/MCP schemas, draft text, and attachments (`ContextBudget`), rendered in the Context Inspector progress bar and surfaced as an amber/red composer warning banner with a one-click **Compact** button at `>= 80%` utilization.
+- **Transient Pre-Stream HTTP Retries (`crates/ncx-core/src/ncx/client.rs`)**:
+  - Implemented bounded pre-stream retries (max 3 attempts, capped jittered backoff honoring `Retry-After` up to `5s`) for transient connect/timeout errors and HTTP `429` / `502` / `503` / `504` on `/models` and `/chat/completions`, strictly before stream bytes are consumed.
+- **Schema Versioning & Corrupt-File Quarantine (`crates/ncx-core/src/{config,storage,runtime}.rs`)**:
+  - Added `schema_version` (`CURRENT_SCHEMA_VERSION = 1`) to `AppConfig`, `McpConfigFile`, and `Conversation`.
+  - Unreadable or corrupt JSON files are automatically quarantined to `<file>.corrupt.<timestamp>.bak` with a user warning toast instead of failing startup or silently losing user data.
+- **Redacted Rotating Diagnostics & Crash Hook (`crates/ncx-core/src/diagnostics.rs`, `ncx-gui/src/views/settings.rs`)**:
+  - Added bounded rotating logs (`3 × 2 MiB`) and a panic crash hook that scrubs all API keys (`mf_api_*`, `sk-mf-*`, `sk-ncx-*`, `Bearer *`, `Authorization`) before writing to disk.
+  - Added one-click **Copy Diagnostics** in Settings → About to copy a secret-redacted diagnostic bundle for issue reporting.
+
+---
+
 ## [0.5.0] - 2026-12-15
 
 Milestone 2 on the road to `v1.0.0`: Multimodal Context Attachments, `@`-Mentions, Git Status Breadcrumb & Full MCP Ecosystem.

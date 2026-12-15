@@ -14,7 +14,8 @@ use crate::agent::{
     ConversationSummary, ConversationTurn, FilesChangedSummary, PromptAttachment, SlashCommand,
     ToolInvocationRecord, parse_slash_command, run_agent_turn,
 };
-use crate::config::{AppConfig, McpServerConfig};
+use crate::config::{AppConfig, CURRENT_SCHEMA_VERSION, McpServerConfig};
+use crate::diagnostics::append_rotating_log;
 use crate::error::{NcxError, Result};
 use crate::mcp::{McpManager, McpServerSnapshot};
 use crate::ncx::{
@@ -489,6 +490,11 @@ impl BackendActor {
                         .await;
                 }
                 Err(msg) => {
+                    append_rotating_log(
+                        &self.storage.logs_dir(),
+                        "WARN",
+                        &format!("Model list refresh failed: {msg}"),
+                    );
                     self.bridge
                         .emit_async(CoreEvent::Toast {
                             level: ToastLevel::Warning,
@@ -559,6 +565,11 @@ impl BackendActor {
                         }
                     }
                     Err(err_msg) => {
+                        append_rotating_log(
+                            &self.storage.logs_dir(),
+                            "ERROR",
+                            &format!("Agent turn failed: {err_msg}"),
+                        );
                         if self.active_conversation.id == conversation_id {
                             self.active_conversation
                                 .push_notice(format!("Error: {err_msg}"));
@@ -981,7 +992,10 @@ impl BackendActor {
                         let _ = guard.upsert_config(s.clone());
                     }
                 }
-                let file = McpConfigFile { servers };
+                let file = McpConfigFile {
+                    schema_version: CURRENT_SCHEMA_VERSION,
+                    servers,
+                };
                 let storage = self.storage.clone();
                 let _ = tokio::task::spawn_blocking(move || storage.save_mcp_config(&file)).await;
                 self.emit_mcp_snapshots().await;
@@ -1004,6 +1018,11 @@ impl BackendActor {
                             .await;
                     }
                     Err(e) => {
+                        append_rotating_log(
+                            &self.storage.logs_dir(),
+                            "ERROR",
+                            &format!("MCP connect failed for `{name}`: {e}"),
+                        );
                         self.bridge
                             .emit_async(CoreEvent::Toast {
                                 level: ToastLevel::Error,
@@ -1028,7 +1047,10 @@ impl BackendActor {
                     guard.configs().to_vec()
                 };
                 let storage = self.storage.clone();
-                let file = McpConfigFile { servers: remaining };
+                let file = McpConfigFile {
+                    schema_version: CURRENT_SCHEMA_VERSION,
+                    servers: remaining,
+                };
                 let _ = tokio::task::spawn_blocking(move || storage.save_mcp_config(&file)).await;
                 self.emit_mcp_snapshots().await;
                 self.publish_status().await;
@@ -1044,23 +1066,54 @@ impl BackendActor {
     async fn bootstrap(&mut self) {
         let storage = self.storage.clone();
         let loaded = tokio::task::spawn_blocking(move || {
-            let cfg = storage.load_config().unwrap_or_default();
-            let mcp = storage.load_mcp_config().unwrap_or_default();
+            let mut quarantined: Vec<PathBuf> = Vec::new();
+            let (cfg_opt, cfg_q) =
+                storage.read_json_or_quarantine::<AppConfig>(&storage.config_path());
+            if let Some(q) = cfg_q {
+                quarantined.push(q);
+            }
+            let mut cfg = cfg_opt.unwrap_or_default();
+            cfg.sanitize();
+
+            let (mcp_opt, mcp_q) =
+                storage.read_json_or_quarantine::<McpConfigFile>(&storage.mcp_config_path());
+            if let Some(q) = mcp_q {
+                quarantined.push(q);
+            }
+            let mcp = mcp_opt.unwrap_or_default();
+
             let index_path = storage.conversation_index_path();
-            let summaries: Vec<ConversationSummary> = if index_path.exists() {
-                storage.read_json(&index_path).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            (cfg, mcp, summaries)
+            let (sum_opt, sum_q) =
+                storage.read_json_or_quarantine::<Vec<ConversationSummary>>(&index_path);
+            if let Some(q) = sum_q {
+                quarantined.push(q);
+            }
+            let summaries = sum_opt.unwrap_or_default();
+            (cfg, mcp, summaries, quarantined)
         })
         .await;
 
-        if let Ok((cfg, mcp_file, summaries)) = loaded {
+        let mut quarantined_files = Vec::new();
+        if let Ok((cfg, mcp_file, summaries, quarantined)) = loaded {
             self.config = cfg;
             self.summaries = summaries;
+            quarantined_files = quarantined;
             let mut guard = self.mcp.write().await;
             *guard = McpManager::new(mcp_file.servers, Arc::clone(&self.vault));
+        }
+
+        if !quarantined_files.is_empty() {
+            let msg = format!(
+                "Quarantined {} unreadable config file(s) as .corrupt.*.bak and restored safe defaults.",
+                quarantined_files.len()
+            );
+            append_rotating_log(&self.storage.logs_dir(), "WARN", &msg);
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message: msg,
+                })
+                .await;
         }
 
         self.rebuild_client().await;

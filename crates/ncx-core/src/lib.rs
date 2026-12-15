@@ -5,6 +5,7 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod agent;
 pub mod config;
+pub mod diagnostics;
 pub mod error;
 pub mod mcp;
 pub mod ncx;
@@ -16,14 +17,19 @@ pub mod tools;
 pub mod vault;
 
 pub use agent::{
-    AgentEventSink, AgentTurnConfig, ApprovalBroker, AssistantTurn, CheckpointStore, Conversation,
-    ConversationSummary, ConversationTurn, FileChangeStat, FilesChangedSummary, PromptAttachment,
-    SessionUsageTotals, SlashCommand, ToolInvocationRecord, ToolStatus, parse_slash_command,
+    AgentEventSink, AgentTurnConfig, ApprovalBroker, AssistantTurn, CheckpointStore, ContextBudget,
+    Conversation, ConversationSummary, ConversationTurn, FileChangeStat, FilesChangedSummary,
+    MAX_SUPPORTED_CONTEXT_WINDOW, PromptAttachment, SessionUsageTotals, SlashCommand,
+    ToolInvocationRecord, ToolStatus, estimate_conversation_budget, parse_slash_command,
     run_agent_turn,
 };
 pub use config::{
-    AgentMode, AppConfig, ApprovalPolicy, ConnectionProfile, InferenceDefaults, McpServerConfig,
-    McpTransportConfig, PrivacyShieldMode, ProfileKind, ReasoningEffort, ThemeMode,
+    AgentMode, AppConfig, ApprovalPolicy, CURRENT_SCHEMA_VERSION, ConnectionProfile,
+    InferenceDefaults, MAX_NUM_CTX, McpServerConfig, McpTransportConfig, PrivacyShieldMode,
+    ProfileKind, ReasoningEffort, ThemeMode,
+};
+pub use diagnostics::{
+    append_rotating_log, build_redacted_diagnostics_bundle, install_crash_hook, redact_secrets,
 };
 pub use error::{NcxError, Result};
 pub use mcp::{

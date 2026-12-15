@@ -248,17 +248,71 @@ impl NcxClient {
         })
     }
 
+    /// Sends an HTTP request with bounded retry + capped jittered backoff (honoring `Retry-After`)
+    /// strictly BEFORE any response stream bytes are consumed. Retries ONLY transient network errors
+    /// or HTTP 429 / 502 / 503 / 504 up to 3 attempts total.
+    async fn send_with_retry<F>(
+        &self,
+        cancel: &CancellationToken,
+        mut build_req: F,
+    ) -> Result<reqwest::Response>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        const MAX_ATTEMPTS: u32 = 3;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let sent = tokio::select! {
+                _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+                res = build_req().send() => res,
+            };
+
+            match sent {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let retryable = matches!(
+                        status,
+                        StatusCode::TOO_MANY_REQUESTS
+                            | StatusCode::BAD_GATEWAY
+                            | StatusCode::SERVICE_UNAVAILABLE
+                            | StatusCode::GATEWAY_TIMEOUT
+                    );
+                    if !retryable || attempt == MAX_ATTEMPTS {
+                        return Ok(resp);
+                    }
+                    let delay = parse_retry_after(resp.headers())
+                        .unwrap_or_else(|| retry_backoff_delay(attempt));
+                    drop(resp);
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+                Err(err) => {
+                    let transient = err.is_connect() || err.is_timeout();
+                    if !transient || attempt == MAX_ATTEMPTS {
+                        return Err(NcxError::Network(sanitize_reqwest_error(&err)));
+                    }
+                    let delay = retry_backoff_delay(attempt);
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+            }
+        }
+        Err(NcxError::Network(
+            "exhausted transient HTTP retry attempts".to_owned(),
+        ))
+    }
+
     /// Fetches available models from `GET {base_url}/models`.
     pub async fn list_models(&self, cancel: &CancellationToken) -> Result<Arc<[ModelInfo]>> {
         let url = self.endpoint("models");
         // NCX public catalog `/v1/models` works both authenticated and unauthenticated.
         let headers = self.build_headers(false, None)?;
-        let resp = tokio::select! {
-            _ = cancel.cancelled() => return Err(NcxError::Cancelled),
-            res = self.http.get(&url).headers(headers).send() => {
-                res.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?
-            }
-        };
+        let resp = self
+            .send_with_retry(cancel, || self.http.get(&url).headers(headers.clone()))
+            .await?;
         let resp = Self::check_status(resp, "/models").await?;
         let bytes = Self::read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES, cancel).await?;
         let parsed: ModelsListResponse = serde_json::from_slice(&bytes)
@@ -308,12 +362,11 @@ impl NcxClient {
         let url = self.endpoint("chat/completions");
         let headers = self.build_headers(true, Some((privacy_shield, request_id)))?;
 
-        let resp = tokio::select! {
-            _ = cancel.cancelled() => return Err(NcxError::Cancelled),
-            res = self.http.post(&url).headers(headers).json(request).send() => {
-                res.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?
-            }
-        };
+        let resp = self
+            .send_with_retry(cancel, || {
+                self.http.post(&url).headers(headers.clone()).json(request)
+            })
+            .await?;
 
         let resp = Self::check_status(resp, "/chat/completions").await?;
         let meta = extract_response_meta(resp.headers(), request_id);
@@ -725,6 +778,22 @@ fn parse_token_usage(val: &Value) -> TokenUsage {
     }
 }
 
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs.min(5)))
+}
+
+fn retry_backoff_delay(attempt: u32) -> Duration {
+    let base_ms: u64 = match attempt {
+        1 => 250,
+        2 => 750,
+        _ => 1500,
+    };
+    let jitter_ms = (jiff::Timestamp::now().subsec_nanosecond().unsigned_abs() as u64) % 120;
+    Duration::from_millis(base_ms + jitter_ms)
+}
+
 fn extract_response_meta(headers: &HeaderMap, fallback_req_id: &str) -> ResponseMeta {
     let hdr = |name: &str| -> Option<String> {
         headers
@@ -959,6 +1028,66 @@ mod tests {
             .await
             .unwrap();
         assert!(!receipt.billed);
+    }
+
+    #[tokio::test]
+    async fn retries_transient_503_before_streaming_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let sse = "data: {\"id\":\"chatcmpl-retry\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Recovered\"}}]}\n\ndata: [DONE]\n\n";
+            let responses = [
+                "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_owned(),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                ),
+            ];
+            for resp in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req_buf = vec![0u8; 4096];
+                let _ = socket.read(&mut req_buf).await;
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client =
+            NcxClient::from_profile(&on_prem_profile(format!("http://{addr}/v1")), None).unwrap();
+        let req = ChatCompletionRequest {
+            model: "Qwen/Qwen4-35B-A3B".to_owned(),
+            messages: vec![ChatMessage::user("hi")],
+            tools: None,
+            tool_choice: None,
+            stream: true,
+            temperature: None,
+            top_p: None,
+            max_tokens: Some(32),
+            num_ctx: Some(4096),
+            keep_alive: None,
+            routing_mode: None,
+            reasoning_effort: None,
+            enable_thinking: None,
+        };
+
+        let mut content = String::new();
+        client
+            .stream_chat_completion(
+                &req,
+                PrivacyShieldMode::Redact,
+                "req-retry-1",
+                &CancellationToken::new(),
+                |ev| {
+                    if let ChatStreamEvent::ContentDelta(c) = ev {
+                        content.push_str(&c);
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(content, "Recovered");
     }
 
     #[tokio::test]

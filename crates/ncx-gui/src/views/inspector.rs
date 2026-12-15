@@ -57,6 +57,61 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
             hairline_divider(ui, &p);
             ui.add_space(10.0);
 
+            // Context Window Budget Meter (supports up to 1M CTX models like Qwen 4 35B)
+            let budget = app.active_context_budget();
+            let bar_col = if budget.over_limit {
+                p.danger
+            } else if budget.warn_high {
+                p.warning
+            } else {
+                p.accent
+            };
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Context Budget")
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{:.0}%", budget.utilization_pct.min(999.0)))
+                            .size(11.5)
+                            .strong()
+                            .color(bar_col),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            let frac = (budget.utilization_pct / 100.0).clamp(0.0, 1.0);
+            let (bar_rect, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width().max(80.0), 6.0),
+                egui::Sense::hover(),
+            );
+            ui.painter()
+                .rect_filled(bar_rect, egui::CornerRadius::same(3), p.bg_elevated);
+            if frac > 0.0 {
+                let fill_rect = egui::Rect::from_min_size(
+                    bar_rect.min,
+                    egui::vec2((bar_rect.width() * frac).max(3.0), bar_rect.height()),
+                );
+                ui.painter()
+                    .rect_filled(fill_rect, egui::CornerRadius::same(3), bar_col);
+            }
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(format!(
+                    "~{} / {} tokens",
+                    format_tokens_short(budget.estimated_tokens),
+                    format_tokens_short(budget.limit_tokens)
+                ))
+                .size(11.0)
+                .color(p.text_muted),
+            );
+
+            ui.add_space(12.0);
+            hairline_divider(ui, &p);
+            ui.add_space(10.0);
+
             // Active Session Config
             ui.label(RichText::new("Runtime").size(11.5).color(p.text_muted));
             ui.add_space(4.0);

@@ -6,17 +6,32 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::config::{AppConfig, McpServerConfig};
+use crate::config::{AppConfig, CURRENT_SCHEMA_VERSION, McpServerConfig};
 use crate::error::{NcxError, Result};
+
+fn default_mcp_schema_version() -> u32 {
+    CURRENT_SCHEMA_VERSION
+}
 
 /// Maximum JSON file size read from local app storage (16 MiB) to guard against
 /// accidental corruption or memory exhaustion.
 const MAX_STORAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpConfigFile {
+    #[serde(default = "default_mcp_schema_version")]
+    pub schema_version: u32,
     #[serde(default)]
     pub servers: Vec<McpServerConfig>,
+}
+
+impl Default for McpConfigFile {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            servers: Vec::new(),
+        }
+    }
 }
 
 /// Manages atomic, pure-Rust JSON persistence inside the OS-standard NCX-Agent
@@ -41,6 +56,7 @@ impl AppStorage {
         fs::create_dir_all(&base_dir)?;
         fs::create_dir_all(base_dir.join("conversations"))?;
         fs::create_dir_all(base_dir.join("skills"))?;
+        fs::create_dir_all(base_dir.join("logs"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -65,6 +81,10 @@ impl AppStorage {
         self.base_dir.join("conversations")
     }
 
+    pub fn logs_dir(&self) -> PathBuf {
+        self.base_dir.join("logs")
+    }
+
     pub fn config_path(&self) -> PathBuf {
         self.base_dir.join("config.json")
     }
@@ -87,9 +107,31 @@ impl AppStorage {
         if !path.exists() {
             return Ok(AppConfig::default());
         }
-        let mut cfg: AppConfig = read_json_bounded(&path)?;
-        cfg.sanitize();
-        Ok(cfg)
+        match read_json_bounded::<AppConfig>(&path) {
+            Ok(mut cfg) => {
+                cfg.sanitize();
+                Ok(cfg)
+            }
+            Err(_) => {
+                let _ = quarantine_corrupt_file(&path);
+                Ok(AppConfig::default())
+            }
+        }
+    }
+
+    /// Reads JSON from `path`, quarantining corrupt files to `<name>.corrupt.<ts>.bak`
+    /// so user state is never silently wiped during upgrades.
+    pub fn read_json_or_quarantine<T: DeserializeOwned>(
+        &self,
+        path: &Path,
+    ) -> (Option<T>, Option<PathBuf>) {
+        if !path.exists() {
+            return (None, None);
+        }
+        match read_json_bounded::<T>(path) {
+            Ok(val) => (Some(val), None),
+            Err(_) => (None, quarantine_corrupt_file(path)),
+        }
     }
 
     pub fn save_config(&self, config: &AppConfig) -> Result<()> {
@@ -122,6 +164,23 @@ impl AppStorage {
             fs::remove_file(path)?;
         }
         Ok(())
+    }
+}
+
+/// Quarantines an unreadable or corrupt JSON file to `<name>.corrupt.<ts>.bak`
+/// so user state is never silently lost during upgrades or power loss.
+pub fn quarantine_corrupt_file(path: &Path) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    let parent = path.parent()?;
+    let file_name = path.file_name()?.to_string_lossy();
+    let ts = jiff::Timestamp::now().as_second();
+    let backup = parent.join(format!("{file_name}.corrupt.{ts}.bak"));
+    if fs::rename(path, &backup).is_ok() {
+        Some(backup)
+    } else {
+        None
     }
 }
 
@@ -203,15 +262,30 @@ mod tests {
             theme: crate::config::ThemeMode::Light,
             ..AppConfig::default()
         };
-        cfg.inference.num_ctx = 999_999; // should be clamped on load
+        cfg.inference.num_ctx = 2_000_000; // should be clamped on load
 
         storage.save_config(&cfg).unwrap();
         let loaded = storage.load_config().unwrap();
         assert_eq!(loaded.theme, crate::config::ThemeMode::Light);
-        assert_eq!(loaded.inference.num_ctx, 131_072);
+        assert_eq!(loaded.inference.num_ctx, crate::config::MAX_NUM_CTX);
 
         // Second overwrite exercises Windows atomic replacement path.
         storage.save_config(&loaded).unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn quarantines_corrupt_config_without_losing_backup() {
+        let dir = std::env::temp_dir().join(format!("ncx-agent-corrupt-{}", Uuid::new_v4()));
+        let storage = AppStorage::at_dir(dir.clone()).unwrap();
+        fs::write(storage.config_path(), "{ not valid json").unwrap();
+
+        let (parsed, backup) = storage.read_json_or_quarantine::<AppConfig>(&storage.config_path());
+        assert!(parsed.is_none());
+        let backup_path = backup.expect("corrupt file should be quarantined");
+        assert!(backup_path.exists());
+        assert!(!storage.config_path().exists());
+
         let _ = fs::remove_dir_all(dir);
     }
 }

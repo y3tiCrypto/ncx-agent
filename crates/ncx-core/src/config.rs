@@ -8,6 +8,15 @@ use uuid::Uuid;
 
 use crate::error::{NcxError, Result};
 
+/// Current configuration & storage schema version for forward-compatible upgrades.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+/// Maximum supported context window (`1M` tokens — supports 1M CTX models like Qwen 4 35B).
+pub const MAX_NUM_CTX: u32 = 1_048_576;
+
+pub(crate) fn default_schema_version() -> u32 {
+    CURRENT_SCHEMA_VERSION
+}
+
 /// Official NCX Cloud gateway presets from NCX API v4.2.5 documentation.
 pub const CLOUD_GATEWAY_PRESETS: &[(&str, &str)] = &[
     ("Global Anycast (Default)", "https://api.ncx.one/v1"),
@@ -332,6 +341,8 @@ impl Default for InferenceDefaults {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub theme: ThemeMode,
     pub profiles: Vec<ConnectionProfile>,
     pub active_profile_id: Uuid,
@@ -366,6 +377,7 @@ impl Default for AppConfig {
         let on_prem = ConnectionProfile::default_on_prem();
         let active_profile_id = cloud.id;
         Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
             theme: ThemeMode::Dark,
             profiles: vec![cloud, on_prem],
             active_profile_id,
@@ -411,9 +423,10 @@ impl AppConfig {
         if !self.profiles.iter().any(|p| p.id == self.active_profile_id) {
             self.active_profile_id = self.profiles[0].id;
         }
+        self.schema_version = CURRENT_SCHEMA_VERSION;
         self.inference.temperature = self.inference.temperature.clamp(0.0, 2.0);
         self.inference.top_p = self.inference.top_p.clamp(0.01, 1.0);
-        self.inference.num_ctx = self.inference.num_ctx.clamp(2048, 131_072);
+        self.inference.num_ctx = self.inference.num_ctx.clamp(2048, MAX_NUM_CTX);
         self.inference.max_tokens = self.inference.max_tokens.clamp(64, 65_536);
         self.inference.max_agent_steps = self.inference.max_agent_steps.clamp(1, 50);
         self.inference.command_timeout_secs = self.inference.command_timeout_secs.clamp(5, 300);

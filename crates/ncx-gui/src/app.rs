@@ -131,6 +131,7 @@ impl Default for UsageUiState {
 
 pub struct NcxAgentApp {
     pub runtime: Option<NcxRuntime>,
+    pub logs_dir: PathBuf,
     pub app_icon_tex: Option<egui::TextureHandle>,
     pub config: AppConfig,
     pub applied_theme: ThemeMode,
@@ -194,6 +195,7 @@ impl NcxAgentApp {
         ctx: &egui::Context,
         runtime: NcxRuntime,
         icon_data: Option<egui::IconData>,
+        logs_dir: PathBuf,
     ) -> Self {
         let default_mode = ThemeMode::Dark;
         let palette = apply_theme(ctx, default_mode);
@@ -206,6 +208,7 @@ impl NcxAgentApp {
         });
         Self {
             runtime: Some(runtime),
+            logs_dir,
             app_icon_tex,
             config: AppConfig::default(),
             applied_theme: default_mode,
@@ -303,6 +306,31 @@ impl NcxAgentApp {
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
+    }
+
+    pub fn active_context_budget(&self) -> ncx_core::ContextBudget {
+        let model_ctx = self
+            .config
+            .selected_model_id
+            .as_ref()
+            .and_then(|id| self.models.iter().find(|m| &m.id == id))
+            .or_else(|| self.models.first())
+            .and_then(|m| m.effective_context_window());
+        let active_skills = self
+            .skills
+            .iter()
+            .filter(|s| s.trusted && s.enabled)
+            .count();
+        let mcp_tools: usize = self.mcp_servers.iter().map(|s| s.tools.len()).sum();
+        ncx_core::estimate_conversation_budget(
+            &self.active_conversation,
+            &self.composer_text,
+            &self.pending_attachments,
+            model_ctx,
+            self.config.inference.num_ctx,
+            active_skills,
+            mcp_tools,
+        )
     }
 
     pub fn selected_model_display(&self) -> String {

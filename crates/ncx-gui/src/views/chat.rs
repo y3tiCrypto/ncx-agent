@@ -964,6 +964,53 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                 ui.add_space(4.0);
             }
 
+            let budget = app.active_context_budget();
+            if budget.warn_high {
+                let warn_col = if budget.over_limit {
+                    p.danger
+                } else {
+                    p.warning
+                };
+                Frame::NONE
+                    .fill(p.bg_code)
+                    .stroke(Stroke::new(1.0, warn_col))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            status_dot(ui, warn_col);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Context budget at {:.0}% (~{} / {} tok)",
+                                    budget.utilization_pct.min(999.0),
+                                    format_tokens_short(budget.estimated_tokens),
+                                    format_tokens_short(budget.limit_tokens)
+                                ))
+                                .size(11.5)
+                                .color(warn_col),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let compact_btn = egui::Button::new(
+                                        RichText::new("Compact")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    )
+                                    .fill(p.bg_elevated)
+                                    .stroke(Stroke::new(1.0, p.border_subtle))
+                                    .corner_radius(CornerRadius::same(6));
+                                    if ui.add(compact_btn).clicked() {
+                                        app.send(UiCommand::CompactConversation);
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+
             let send_hotkey = ui.input(|i| {
                 if app.config.send_with_ctrl_enter {
                     i.key_pressed(egui::Key::Enter) && (i.modifiers.ctrl || i.modifiers.command)

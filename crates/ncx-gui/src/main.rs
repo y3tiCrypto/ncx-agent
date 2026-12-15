@@ -26,6 +26,8 @@ fn main() -> eframe::Result {
         let fallback = std::env::temp_dir().join("ncx-agent-data");
         AppStorage::at_dir(fallback).expect("failed to initialize local storage")
     });
+    let logs_dir = storage.logs_dir();
+    ncx_core::install_crash_hook(logs_dir.clone());
     let vault: Arc<dyn SecretVault> = Arc::new(OsKeyringVault::new());
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -63,6 +65,7 @@ fn main() -> eframe::Result {
                 &cc.egui_ctx,
                 runtime,
                 decoded_icon,
+                logs_dir,
             )))
         }),
     )

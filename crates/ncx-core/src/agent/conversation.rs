@@ -6,9 +6,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::agent::checkpoint::FilesChangedSummary;
+use crate::config::CURRENT_SCHEMA_VERSION;
 use crate::ncx::types::{
     ChatMessage, ContentPart, FunctionCall, ImageUrlPart, ResponseMeta, TokenUsage, ToolCall,
 };
+
+fn default_conv_schema_version() -> u32 {
+    CURRENT_SCHEMA_VERSION
+}
 
 const MAX_STORED_TOOL_OUTPUT_CHARS: usize = 32 * 1024;
 
@@ -155,6 +160,8 @@ pub struct SessionUsageTotals {
 /// Full active conversation (only one loaded into RAM at a time).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conversation {
+    #[serde(default = "default_conv_schema_version")]
+    pub schema_version: u32,
     pub id: Uuid,
     pub title: String,
     pub created_utc: String,
@@ -168,6 +175,7 @@ impl Conversation {
     pub fn new() -> Self {
         let now = now_utc_iso();
         Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             title: "New Conversation".to_owned(),
             created_utc: now.clone(),
