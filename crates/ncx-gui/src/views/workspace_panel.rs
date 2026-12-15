@@ -1,5 +1,5 @@
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
-use ncx_core::{ConversationTurn, ToastLevel, UiCommand};
+use ncx_core::{ConversationTurn, SwarmRunStatus, SwarmWorkerState, ToastLevel, UiCommand};
 use uuid::Uuid;
 
 use crate::app::{ChangesFilter, FilesFilter, NcxAgentApp, RightPanelTab};
@@ -520,11 +520,341 @@ fn render_files_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
 fn render_swarm_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
     let p = app.palette;
     let mut launch_swarm_goal: Option<String> = None;
+    let mut stop_swarm = false;
+    let mut continue_over_budget = false;
+    let mut post_board_msg: Option<String> = None;
 
     egui::ScrollArea::vertical()
         .id_salt("right_swarm_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // Live Swarm Session Monitor (Coordinator + Workers + Shared @mention Board)
+            if let Some(snap) = app.swarm_snapshot.clone() {
+                Frame::NONE
+                    .fill(p.bg_surface)
+                    .stroke(Stroke::new(1.0, p.border_strong))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 20.0).max(160.0));
+                        ui.horizontal(|ui| {
+                            if snap.status.is_active() {
+                                ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                            } else {
+                                paint_icon(ui, Icon::Layers, 14.0, p.accent);
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&snap.title)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(p.text_primary),
+                                )
+                                .wrap(),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if snap.status.is_active()
+                                    && ui
+                                        .add(styled_button(
+                                            &p,
+                                            "Stop Swarm",
+                                            ButtonTone::Danger,
+                                            88.0,
+                                            24.0,
+                                        ))
+                                        .clicked()
+                                {
+                                    stop_swarm = true;
+                                }
+                                let st_col = match snap.status {
+                                    SwarmRunStatus::Completed => p.success,
+                                    SwarmRunStatus::PausedSpendCap => p.warning,
+                                    SwarmRunStatus::Failed(_) | SwarmRunStatus::Cancelled => {
+                                        p.danger
+                                    }
+                                    SwarmRunStatus::Planning | SwarmRunStatus::Running => p.accent,
+                                };
+                                pill_badge(ui, snap.status.label(), p.bg_elevated, st_col);
+                            });
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            pill_badge(
+                                ui,
+                                &format!(
+                                    "Spend ${:.4} / ${:.2}",
+                                    snap.total_cost_usd, snap.spend_cap_usd
+                                ),
+                                p.bg_elevated,
+                                if snap.total_cost_usd > snap.spend_cap_usd {
+                                    p.warning
+                                } else {
+                                    p.success
+                                },
+                            );
+                            pill_badge(
+                                ui,
+                                &format!("{} tok", crate::theme::format_tokens_short(snap.total_tokens)),
+                                p.bg_elevated,
+                                p.text_secondary,
+                            );
+                            pill_badge(
+                                ui,
+                                &format!("{} max concurrent", snap.max_concurrent_workers),
+                                p.bg_elevated,
+                                p.text_muted,
+                            );
+                        });
+
+                        if snap.status == SwarmRunStatus::PausedSpendCap {
+                            ui.add_space(8.0);
+                            Frame::NONE
+                                .fill(p.bg_canvas)
+                                .stroke(Stroke::new(1.0, p.warning))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "Swarm paused because cumulative spend exceeded the soft spend cap.",
+                                            )
+                                            .size(11.5)
+                                            .color(p.warning),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(styled_button(
+                                                &p,
+                                                "Continue Over Cap",
+                                                ButtonTone::Primary,
+                                                126.0,
+                                                BTN_HEIGHT_SM,
+                                            ))
+                                            .clicked()
+                                        {
+                                            continue_over_budget = true;
+                                        }
+                                        if ui
+                                            .add(styled_button(
+                                                &p,
+                                                "Stop Swarm",
+                                                ButtonTone::Danger,
+                                                92.0,
+                                                BTN_HEIGHT_SM,
+                                            ))
+                                            .clicked()
+                                        {
+                                            stop_swarm = true;
+                                        }
+                                    });
+                                });
+                        }
+                    });
+
+                ui.add_space(10.0);
+
+                // Worker Roster Cards
+                if !snap.workers.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Workers ({})", snap.workers.len()))
+                            .size(11.5)
+                            .strong()
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    for w in &snap.workers {
+                        Frame::NONE
+                            .fill(p.bg_surface)
+                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width() - 16.0).max(150.0));
+                                ui.horizontal(|ui| {
+                                    if w.state == SwarmWorkerState::Working {
+                                        ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                                    } else {
+                                        status_dot(
+                                            ui,
+                                            match w.state {
+                                                SwarmWorkerState::Done => p.success,
+                                                SwarmWorkerState::Failed
+                                                | SwarmWorkerState::Cancelled => p.danger,
+                                                SwarmWorkerState::Working => p.accent,
+                                                SwarmWorkerState::Queued
+                                                | SwarmWorkerState::Waiting => p.text_muted,
+                                            },
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("@{}", w.name))
+                                            .monospace()
+                                            .strong()
+                                            .size(12.0)
+                                            .color(p.accent),
+                                    );
+                                    ui.label(
+                                        RichText::new(&w.role)
+                                            .size(11.5)
+                                            .color(p.text_secondary),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            pill_badge(
+                                                ui,
+                                                w.state.label(),
+                                                p.bg_elevated,
+                                                match w.state {
+                                                    SwarmWorkerState::Done => p.success,
+                                                    SwarmWorkerState::Working => p.accent,
+                                                    SwarmWorkerState::Failed => p.danger,
+                                                    _ => p.text_muted,
+                                                },
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    let short_m = w
+                                        .model_id
+                                        .rsplit('/')
+                                        .next()
+                                        .unwrap_or(&w.model_id);
+                                    pill_badge(ui, short_m, p.bg_canvas, p.text_muted);
+                                    if w.tokens_used > 0 {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} tok · ${:.4}",
+                                                crate::theme::format_tokens_short(w.tokens_used),
+                                                w.cost_usd
+                                            ))
+                                            .size(10.5)
+                                            .color(p.text_muted),
+                                        );
+                                    }
+                                });
+                                if !w.touched_files.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Files: {}",
+                                            w.touched_files.join(", ")
+                                        ))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(p.text_muted),
+                                    );
+                                }
+                                if !w.transcript_preview.is_empty() {
+                                    egui::CollapsingHeader::new(
+                                        RichText::new("Worker Output")
+                                            .size(11.0)
+                                            .color(p.text_secondary),
+                                    )
+                                    .id_salt(("swarm_worker_out", snap.run_id, &w.name))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&w.transcript_preview)
+                                                    .size(11.0)
+                                                    .color(p.text_secondary),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                }
+                            });
+                        ui.add_space(6.0);
+                    }
+                }
+
+                // Shared @mention Message Board
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Message Board ({})", snap.board.len()))
+                        .size(11.5)
+                        .strong()
+                        .color(p.text_muted),
+                );
+                ui.add_space(4.0);
+                Frame::NONE
+                    .fill(p.bg_code)
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 16.0).max(150.0));
+                        for msg in snap.board.iter().rev().take(24).rev() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("@{}", msg.author))
+                                        .monospace()
+                                        .strong()
+                                        .size(11.0)
+                                        .color(if msg.author == "coordinator" {
+                                            p.accent
+                                        } else if msg.author == "user" {
+                                            p.success
+                                        } else {
+                                            p.warning
+                                        }),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&msg.body)
+                                            .size(11.5)
+                                            .color(p.text_primary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+
+                // Interactive User Steering Input on Active Swarm Board
+                if snap.status.is_active() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 56.0).max(120.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut app.swarm_board_input)
+                                .hint_text("@coordinator or @worker steer...")
+                                .desired_width(w),
+                        );
+                        if resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && !app.swarm_board_input.trim().is_empty()
+                        {
+                            post_board_msg = Some(app.swarm_board_input.trim().to_owned());
+                        }
+                        if ui
+                            .add(styled_button(
+                                &p,
+                                "Post",
+                                ButtonTone::AccentSoft,
+                                48.0,
+                                BTN_HEIGHT_SM,
+                            ))
+                            .clicked()
+                            && !app.swarm_board_input.trim().is_empty()
+                        {
+                            post_board_msg = Some(app.swarm_board_input.trim().to_owned());
+                        }
+                    });
+                }
+
+                ui.add_space(12.0);
+                hairline_divider(ui, &p);
+                ui.add_space(10.0);
+            }
+
+            // Swarm Launcher Card
             Frame::NONE
                 .fill(p.bg_surface)
                 .stroke(Stroke::new(1.0, p.border_subtle))
@@ -535,7 +865,7 @@ fn render_swarm_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                     ui.horizontal(|ui| {
                         paint_icon(ui, Icon::Layers, 14.0, p.accent);
                         ui.label(
-                            RichText::new("Multi-Agent Swarm")
+                            RichText::new("Launch Multi-Agent Swarm")
                                 .size(13.0)
                                 .strong()
                                 .color(p.text_primary),
@@ -574,15 +904,22 @@ fn render_swarm_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                             .desired_width(ui.available_width()),
                     );
                     ui.add_space(6.0);
+                    let swarm_busy = app
+                        .swarm_snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.status.is_active());
                     ui.horizontal(|ui| {
                         if ui
-                            .add(styled_button(
-                                &p,
-                                "Launch /swarm",
-                                ButtonTone::Primary,
-                                110.0,
-                                BTN_HEIGHT_SM,
-                            ))
+                            .add_enabled(
+                                !swarm_busy,
+                                styled_button(
+                                    &p,
+                                    "Launch /swarm",
+                                    ButtonTone::Primary,
+                                    110.0,
+                                    BTN_HEIGHT_SM,
+                                ),
+                            )
                             .clicked()
                             && !app.swarm_goal_draft.trim().is_empty()
                         {
@@ -592,13 +929,16 @@ fn render_swarm_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                             ));
                         }
                         if ui
-                            .add(styled_button(
-                                &p,
-                                "Teamwork Preset",
-                                ButtonTone::Secondary,
-                                118.0,
-                                BTN_HEIGHT_SM,
-                            ))
+                            .add_enabled(
+                                !swarm_busy,
+                                styled_button(
+                                    &p,
+                                    "Teamwork Preset",
+                                    ButtonTone::Secondary,
+                                    118.0,
+                                    BTN_HEIGHT_SM,
+                                ),
+                            )
                             .clicked()
                             && !app.swarm_goal_draft.trim().is_empty()
                         {
@@ -611,6 +951,16 @@ fn render_swarm_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                 });
         });
 
+    if stop_swarm {
+        app.send(UiCommand::StopSwarm);
+    }
+    if continue_over_budget {
+        app.send(UiCommand::ContinueSwarmOverBudget);
+    }
+    if let Some(msg) = post_board_msg {
+        app.swarm_board_input.clear();
+        app.send(UiCommand::PostSwarmBoardMessage(msg));
+    }
     if let Some(cmd) = launch_swarm_goal {
         app.swarm_goal_draft.clear();
         app.send(UiCommand::SendPrompt(cmd));
@@ -1103,6 +1453,40 @@ mod tests {
             }],
             fetched_utc: "2026-12-15T22:00:00Z".to_owned(),
         }));
+
+        app.swarm_snapshot = Some(ncx_core::SwarmSnapshot {
+            run_id: Uuid::new_v4(),
+            title: "Build & Review Demo".to_owned(),
+            goal: "Implement module and audit security".to_owned(),
+            status: SwarmRunStatus::Running,
+            max_concurrent_workers: 4,
+            spend_cap_usd: 1.0,
+            total_tokens: 1200,
+            total_cost_usd: 0.012,
+            workers: vec![ncx_core::SwarmWorkerSnapshot {
+                name: "builder".to_owned(),
+                role: "Implementer".to_owned(),
+                brief: "Write code".to_owned(),
+                model_id: std::sync::Arc::from("Qwen/Qwen4-35B-A3B"),
+                state: SwarmWorkerState::Working,
+                tokens_used: 800,
+                cost_usd: 0.008,
+                steps_completed: 2,
+                touched_files: vec!["src/main.rs".to_owned()],
+                summary: None,
+                transcript_preview: "Editing src/main.rs...".to_owned(),
+                worktree_path: None,
+            }],
+            board: vec![ncx_core::SwarmBoardMessage {
+                id: Uuid::new_v4(),
+                seq: 1,
+                author: "coordinator".to_owned(),
+                mentions: vec!["builder".to_owned()],
+                body: "@builder implement feature".to_owned(),
+                timestamp_utc: "2026-12-15T22:00:00Z".to_owned(),
+            }],
+            final_report: None,
+        });
 
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(420.0, 760.0));
         for tab in [

@@ -16,6 +16,7 @@ pub mod scheduler;
 pub mod security;
 pub mod skills;
 pub mod storage;
+pub mod swarm;
 pub mod tools;
 pub mod updater;
 pub mod vault;
@@ -92,6 +93,12 @@ pub use skills::{
     load_skill_body, load_skill_raw_async, validate_skill_slug,
 };
 pub use storage::AppStorage;
+pub use swarm::orchestrator::SwarmControlHandle;
+pub use swarm::{
+    MAX_BOARD_MESSAGES, SwarmBoard, SwarmBoardMessage, SwarmEventCallback, SwarmLaunchRequest,
+    SwarmOrchestrator, SwarmRunStatus, SwarmSnapshot, SwarmWorkerSnapshot, SwarmWorkerState,
+    WorkspaceFileLocks, sanitize_worker_name, select_swarm_worker_model,
+};
 pub use tools::{
     ExtractedHtml, GitRepoStatus, ToolExecutionOutcome, WebPageLink, WebPageSnapshot,
     WorkspaceGitDiff, builtin_tool_definitions, execute_builtin_tool, execute_web_tool,

@@ -12,8 +12,9 @@ use ncx_core::{
     ConversationSummary, ConversationTurn, CoreEvent, GitRepoStatus, McpServerSnapshot,
     MemoryCategory, MemoryEntry, MemoryScope, MemoryStats, ModelInfo, NcxRuntime,
     NcxSdkUpdateStatus, PlatformStatusResponse, PromptAttachment, QueuedPrompt, ReceiptLookup,
-    RepoMemoryStatus, ScheduledJob, SkillSummary, StatsMetricsResponse, ThemeMode, ToastLevel,
-    UiCommand, UpdateCheckOutcome, UsageQuery, UsageReport, WebPageSnapshot, WorkspaceGitDiff,
+    RepoMemoryStatus, ScheduledJob, SkillSummary, StatsMetricsResponse, SwarmSnapshot, ThemeMode,
+    ToastLevel, UiCommand, UpdateCheckOutcome, UsageQuery, UsageReport, WebPageSnapshot,
+    WorkspaceGitDiff,
 };
 use uuid::Uuid;
 
@@ -381,6 +382,8 @@ pub struct NcxAgentApp {
     pub new_schedule_spec: String,
     pub new_schedule_prompt: String,
     pub swarm_goal_draft: String,
+    pub swarm_board_input: String,
+    pub swarm_snapshot: Option<SwarmSnapshot>,
     pub copied_tag: Option<(String, Instant)>,
     pub focus_composer_requested: bool,
     pub auto_scroll_chat: bool,
@@ -495,6 +498,8 @@ impl NcxAgentApp {
             new_schedule_spec: String::new(),
             new_schedule_prompt: String::new(),
             swarm_goal_draft: String::new(),
+            swarm_board_input: String::new(),
+            swarm_snapshot: None,
             copied_tag: None,
             focus_composer_requested: false,
             auto_scroll_chat: false,
@@ -595,6 +600,8 @@ impl NcxAgentApp {
             new_schedule_spec: String::new(),
             new_schedule_prompt: String::new(),
             swarm_goal_draft: String::new(),
+            swarm_board_input: String::new(),
+            swarm_snapshot: None,
             copied_tag: None,
             focus_composer_requested: false,
             auto_scroll_chat: false,
@@ -871,7 +878,11 @@ impl NcxAgentApp {
         // or media generation call is active; drops back to 0 Hz when idle.
         let any_panel_loading = self.web_panel.loading
             || self.loading_workspace_diff
-            || self.btw_panel.as_ref().is_some_and(|b| b.loading);
+            || self.btw_panel.as_ref().is_some_and(|b| b.loading)
+            || self
+                .swarm_snapshot
+                .as_ref()
+                .is_some_and(|s| s.status.is_active());
         if self.status_snap.is_streaming || self.routed_model_badge.is_some() || any_panel_loading {
             if self.status_snap.is_streaming || self.routed_model_badge.is_some() {
                 self.active_turn_started_at.get_or_insert(now);
@@ -1283,6 +1294,9 @@ impl NcxAgentApp {
             }
             CoreEvent::ScheduledJobsUpdated(jobs) => {
                 self.scheduled_jobs = jobs;
+            }
+            CoreEvent::SwarmUpdated(snap) => {
+                self.swarm_snapshot = Some(*snap);
             }
             CoreEvent::Toast { level, message } => {
                 self.push_toast(level, message);

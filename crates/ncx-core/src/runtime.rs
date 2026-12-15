@@ -43,6 +43,8 @@ use crate::skills::{
     load_skill_raw_async,
 };
 use crate::storage::{AppStorage, McpConfigFile};
+use crate::swarm::orchestrator::SwarmControlHandle;
+use crate::swarm::{SwarmLaunchRequest, SwarmOrchestrator, SwarmSnapshot};
 use crate::tools::{
     GitRepoStatus, WebPageSnapshot, WorkspaceGitDiff, fetch_public_web_page, inspect_git_status,
     inspect_workspace_git_diff, list_workspace_files, load_local_file_attachment,
@@ -221,6 +223,9 @@ pub enum UiCommand {
     DeleteScheduledJob(Uuid),
     RunScheduledJobNow(Uuid),
     ExecutePlanInAgentMode(String),
+    StopSwarm,
+    ContinueSwarmOverBudget,
+    PostSwarmBoardMessage(String),
     Shutdown,
 }
 
@@ -336,6 +341,7 @@ pub enum CoreEvent {
         answer: std::result::Result<String, String>,
     },
     ScheduledJobsUpdated(Vec<ScheduledJob>),
+    SwarmUpdated(Box<SwarmSnapshot>),
     Toast {
         level: ToastLevel,
         message: String,
@@ -498,6 +504,11 @@ enum InternalEvent {
         turn_id: Uuid,
         result: std::result::Result<String, String>,
     },
+    SwarmCompleted {
+        conversation_id: Uuid,
+        turn_id: Uuid,
+        result: std::result::Result<Box<SwarmSnapshot>, String>,
+    },
 }
 
 struct BackendActor {
@@ -524,6 +535,7 @@ struct BackendActor {
     queued_prompts: VecDeque<QueuedPrompt>,
     scheduled_jobs: Vec<ScheduledJob>,
     active_turn_cancel: Option<CancellationToken>,
+    active_swarm: Option<Arc<SwarmControlHandle>>,
     internal_tx: mpsc::Sender<InternalEvent>,
     internal_rx: mpsc::Receiver<InternalEvent>,
 }
@@ -563,6 +575,7 @@ impl BackendActor {
             queued_prompts: VecDeque::new(),
             scheduled_jobs: Vec::new(),
             active_turn_cancel: None,
+            active_swarm: None,
             internal_tx,
             internal_rx,
         }
@@ -595,6 +608,9 @@ impl BackendActor {
         self.root_cancel.cancel();
         if let Some(cancel) = self.active_turn_cancel.take() {
             cancel.cancel();
+        }
+        if let Some(swarm) = self.active_swarm.take() {
+            swarm.stop();
         }
         self.approvals.clear_all();
         {
@@ -923,6 +939,89 @@ impl BackendActor {
                     }
                 }
             }
+            InternalEvent::SwarmCompleted {
+                conversation_id,
+                turn_id,
+                result,
+            } => {
+                self.active_swarm = None;
+                self.active_turn_cancel = None;
+                self.publish_status().await;
+                match result {
+                    Ok(snap) => {
+                        let report = snap
+                            .final_report
+                            .clone()
+                            .unwrap_or_else(|| "Swarm run finished.".to_owned());
+                        let mut touched = Vec::new();
+                        for w in &snap.workers {
+                            for f in &w.touched_files {
+                                if !touched.contains(f) {
+                                    touched.push(f.clone());
+                                }
+                            }
+                        }
+                        if self.active_conversation.id == conversation_id {
+                            if let Some(ConversationTurn::Assistant(a)) = self
+                                .active_conversation
+                                .turns
+                                .iter_mut()
+                                .rev()
+                                .find(|t| {
+                                    matches!(t, ConversationTurn::Assistant(a) if a.id == turn_id)
+                                })
+                            {
+                                a.content = report;
+                            }
+                            for f in &touched {
+                                self.active_conversation.record_touched_file(f);
+                            }
+                            self.persist_active_conversation().await;
+                            self.bridge
+                                .emit_async(CoreEvent::ConversationLoaded(Box::new(
+                                    self.active_conversation.clone(),
+                                )))
+                                .await;
+                        }
+                        self.bridge.emit_async(CoreEvent::SwarmUpdated(snap)).await;
+                        self.bridge
+                            .emit_async(CoreEvent::TurnFinished {
+                                conversation_id,
+                                turn_id,
+                                usage: None,
+                                meta: None,
+                                interrupted: false,
+                                touched_files: touched,
+                                files_changed: None,
+                                generated_media: Vec::new(),
+                            })
+                            .await;
+                        self.spawn_refresh_workspace_context();
+                    }
+                    Err(err_msg) => {
+                        self.bridge
+                            .emit_async(CoreEvent::TurnFinished {
+                                conversation_id,
+                                turn_id,
+                                usage: None,
+                                meta: None,
+                                interrupted: true,
+                                touched_files: Vec::new(),
+                                files_changed: None,
+                                generated_media: Vec::new(),
+                            })
+                            .await;
+                        if err_msg != "operation cancelled" {
+                            self.bridge
+                                .emit_async(CoreEvent::Toast {
+                                    level: ToastLevel::Warning,
+                                    message: format!("Swarm ended: {err_msg}"),
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1226,6 +1325,9 @@ impl BackendActor {
             }
             UiCommand::RefreshWorkspaceContext => self.spawn_refresh_workspace_context(),
             UiCommand::CancelActiveTurn => {
+                if let Some(swarm) = self.active_swarm.take() {
+                    swarm.stop();
+                }
                 self.cancel_active_turn();
             }
             UiCommand::ResolveApproval {
@@ -1972,6 +2074,31 @@ impl BackendActor {
                 self.dispatch_user_prompt(exec_prompt, Vec::new(), true)
                     .await;
             }
+            UiCommand::StopSwarm => {
+                if let Some(swarm) = self.active_swarm.take() {
+                    swarm.stop();
+                    self.approvals.clear_all();
+                    self.bridge
+                        .emit_async(CoreEvent::Toast {
+                            level: ToastLevel::Info,
+                            message: "Stopping Swarm workers...".to_owned(),
+                        })
+                        .await;
+                }
+            }
+            UiCommand::ContinueSwarmOverBudget => {
+                if let Some(swarm) = &self.active_swarm {
+                    swarm.approve_continue_over_budget();
+                }
+            }
+            UiCommand::PostSwarmBoardMessage(msg) => {
+                let clean = msg.trim().to_owned();
+                if !clean.is_empty()
+                    && let Some(swarm) = &self.active_swarm
+                {
+                    swarm.post_user_message(clean);
+                }
+            }
             UiCommand::Shutdown => {}
         }
     }
@@ -2635,22 +2762,10 @@ impl BackendActor {
                 self.spawn_boost_synthesis(task).await;
             }
             SlashCommand::Swarm(goal) => {
-                self.bridge
-                    .emit_async(CoreEvent::OpenRightPanelTab("swarm"))
-                    .await;
-                let prompt = format!(
-                    "[SWARM MODE — Preview]\nDecompose this goal into independent parallel workstreams with clear ownership and verification steps:\n\n{goal}"
-                );
-                self.dispatch_user_prompt(prompt, Vec::new(), true).await;
+                self.spawn_swarm_run(goal, false).await;
             }
             SlashCommand::Teamwork(project) => {
-                self.bridge
-                    .emit_async(CoreEvent::OpenRightPanelTab("swarm"))
-                    .await;
-                let prompt = format!(
-                    "[TEAMWORK — Architect + Builder + Reviewer]\nPlan and coordinate a multi-role workflow (Architect, Builder, Reviewer) to deliver:\n\n{project}"
-                );
-                self.dispatch_user_prompt(prompt, Vec::new(), true).await;
+                self.spawn_swarm_run(project, true).await;
             }
             SlashCommand::OpenPlugins => {
                 self.bridge
@@ -3324,6 +3439,149 @@ impl BackendActor {
             let outcome = check_for_cloud_update(&profile, auto_enabled, &cancel).await;
             bridge
                 .emit_async(CoreEvent::UpdateStatusChanged(outcome))
+                .await;
+        });
+    }
+
+    async fn spawn_swarm_run(&mut self, goal: String, teamwork_preset: bool) {
+        self.bridge
+            .emit_async(CoreEvent::OpenRightPanelTab("swarm"))
+            .await;
+
+        if self.active_swarm.is_some() || self.active_turn_cancel.is_some() {
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message: "Wait for the active run or Swarm to finish (or stop it first)."
+                        .to_owned(),
+                })
+                .await;
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Error,
+                    message: "Active NCX profile is not ready. Configure it in Settings."
+                        .to_owned(),
+                })
+                .await;
+            return;
+        };
+
+        let model_id: Arc<str> = self
+            .config
+            .selected_model_id
+            .clone()
+            .or_else(|| self.models.first().map(|m| Arc::clone(&m.id)))
+            .unwrap_or_else(|| Arc::from("Qwen/Qwen4-35B-A3B"));
+
+        let prefix = if teamwork_preset {
+            "/teamwork"
+        } else {
+            "/swarm"
+        };
+        let display_prompt = format!("{prefix} {goal}");
+        self.active_conversation.push_user(display_prompt.clone());
+        let turn_id = self
+            .active_conversation
+            .push_assistant(Arc::clone(&model_id));
+        let conversation_id = self.active_conversation.id;
+
+        let enabled_skills: Vec<SkillSummary> = self
+            .skills
+            .iter()
+            .filter(|s| s.trusted && s.enabled)
+            .cloned()
+            .collect();
+        let loaded_skills = tokio::task::spawn_blocking(move || {
+            enabled_skills
+                .into_iter()
+                .filter_map(|s| load_skill_body(&s).ok().map(|body| (s, body)))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+
+        let ws_files_preview = if let Some(ws) = self.config.workspace_path.clone() {
+            tokio::task::spawn_blocking(move || list_workspace_files(&ws, 60))
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let run_id = Uuid::new_v4();
+        let swarm_cancel = self.root_cancel.child_token();
+        let control = Arc::new(SwarmControlHandle::new(run_id, swarm_cancel.clone()));
+        self.active_swarm = Some(Arc::clone(&control));
+        self.active_turn_cancel = Some(swarm_cancel);
+        self.publish_status().await;
+
+        self.bridge
+            .emit_async(CoreEvent::TurnStarted {
+                conversation_id,
+                turn_id,
+                model_id: Arc::clone(&model_id),
+                queued_user_prompt: Some(display_prompt),
+            })
+            .await;
+
+        let memory_store = self.storage.memory_store().ok();
+        let memory_master_key = self.resolve_memory_master_key(false).await;
+        let launch = SwarmLaunchRequest {
+            run_id,
+            goal,
+            teamwork_preset,
+            profile_id: self.config.active_profile_id,
+            active_model_id: model_id,
+            available_models: Arc::clone(&self.models),
+            swarm_config: self.config.swarm.clone(),
+            inference: self.config.inference.clone(),
+            approval_policy: self.config.approval_policy,
+            workspace_path: self.config.workspace_path.clone(),
+            workspace_files_preview: ws_files_preview,
+            loaded_skills,
+            memory_config: self.config.memory.clone(),
+            memory_store,
+            memory_master_key,
+            generated_media_dir: self.storage.generated_media_dir(),
+        };
+
+        let mcp = Arc::clone(&self.mcp);
+        let approvals = Arc::clone(&self.approvals);
+        let session_approved = Arc::clone(&self.session_approved_tools);
+        let checkpoints = Arc::clone(&self.checkpoints);
+        let parent_sink: Arc<dyn AgentEventSink> =
+            Arc::clone(&self.bridge) as Arc<dyn AgentEventSink>;
+        let bridge_cb = Arc::clone(&self.bridge);
+        let on_update: crate::swarm::SwarmEventCallback = Arc::new(move |snap| {
+            bridge_cb.emit(CoreEvent::SwarmUpdated(Box::new(snap)));
+        });
+        let internal_tx = self.internal_tx.clone();
+
+        self.tracker.spawn(async move {
+            let res = SwarmOrchestrator::run(
+                launch,
+                control,
+                client,
+                mcp,
+                approvals,
+                session_approved,
+                checkpoints,
+                parent_sink,
+                on_update,
+            )
+            .await
+            .map(Box::new)
+            .map_err(|e| e.to_string());
+
+            let _ = internal_tx
+                .send(InternalEvent::SwarmCompleted {
+                    conversation_id,
+                    turn_id,
+                    result: res,
+                })
                 .await;
         });
     }

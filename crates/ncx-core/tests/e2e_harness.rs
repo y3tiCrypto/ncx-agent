@@ -1161,3 +1161,307 @@ fn e2e_auto_memory_respects_opt_in_and_captures_harness_creations() {
     drop(rt);
     let _ = fs::remove_dir_all(base);
 }
+
+#[tokio::test]
+async fn e2e_swarm_coordinator_spawns_parallel_workers_routes_approvals_and_synthesizes() {
+    use ncx_core::{
+        SwarmConfig, SwarmControlHandle, SwarmLaunchRequest, SwarmOrchestrator, SwarmRunStatus,
+        SwarmWorkerState,
+    };
+
+    let ws = std::env::temp_dir().join(format!("ncx-e2e-swarm-{}", Uuid::new_v4()));
+    fs::create_dir_all(&ws).unwrap();
+
+    // Mock local NCX server handling Coordinator plan, 2 parallel Workers (1 with mutating tool call),
+    // and Coordinator final synthesis.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // Expect up to 5 requests:
+        // 1) Coordinator plan -> returns JSON with `builder` + `reviewer`
+        // 2) `builder` step 1 -> calls write_file("hello_swarm.txt", "built by swarm")
+        // 3) `builder` step 2 -> returns completion summary
+        // 4) `reviewer` step 1 -> returns review summary
+        // 5) Coordinator final synthesis -> returns unified executive report
+        for _ in 0..5 {
+            let Ok((mut sock, _)) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                    .await
+                    .unwrap_or(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timeout",
+                    )))
+            else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut expected_total: Option<usize> = None;
+                while let Ok(Ok(n)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), sock.read(&mut chunk))
+                        .await
+                {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none()
+                        && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let cl = hdr_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(hdr_end + 4 + cl);
+                    }
+                    if let Some(tot) = expected_total
+                        && raw.len() >= tot
+                    {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw).into_owned();
+
+                let body = if req_str.contains("Swarm Coordinator planner") {
+                    let plan = serde_json::json!({
+                        "title": "Build & Review Module",
+                        "workers": [
+                            {
+                                "name": "builder",
+                                "role": "Implementer",
+                                "brief": "Create hello_swarm.txt with greeting",
+                                "owns_files": ["hello_swarm.txt"]
+                            },
+                            {
+                                "name": "reviewer",
+                                "role": "Security Reviewer",
+                                "brief": "Audit workspace invariants"
+                            }
+                        ]
+                    })
+                    .to_string();
+                    serde_json::json!({
+                        "id": "chatcmpl-swarm-plan",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": plan },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 50, "completion_tokens": 40, "total_tokens": 90 }
+                    })
+                    .to_string()
+                } else if req_str.contains("Swarm Coordinator. Synthesize") {
+                    serde_json::json!({
+                        "id": "chatcmpl-swarm-synth",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "Swarm completed cleanly: hello_swarm.txt written and audited."
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 80, "completion_tokens": 25, "total_tokens": 105 }
+                    })
+                    .to_string()
+                } else if req_str.contains("You are Swarm Worker `@builder`")
+                    && !req_str.contains("\"role\":\"tool\"")
+                {
+                    serde_json::json!({
+                        "id": "chatcmpl-builder-1",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_swarm_write",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "write_file",
+                                        "arguments": r#"{"path":"hello_swarm.txt","content":"built by swarm"}"#
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "prompt_tokens": 60, "completion_tokens": 20, "total_tokens": 80 }
+                    })
+                    .to_string()
+                } else if req_str.contains("@builder") {
+                    serde_json::json!({
+                        "id": "chatcmpl-builder-2",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "@coordinator Created hello_swarm.txt successfully."
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 70, "completion_tokens": 15, "total_tokens": 85 }
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "id": "chatcmpl-reviewer-1",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "@coordinator Security audit passed with zero issues."
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 45, "completion_tokens": 15, "total_tokens": 60 }
+                    })
+                    .to_string()
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let profile = ConnectionProfile {
+        id: Uuid::new_v4(),
+        name: "Mock Swarm Orchestrator".to_owned(),
+        kind: ProfileKind::OnPrem {
+            base_url: format!("http://{addr}/v1"),
+            custom_ca_pem_path: None,
+            auth_optional: true,
+            tls_pin_sha256: None,
+            allowed_hosts: Vec::new(),
+        },
+    };
+    let client = NcxClient::from_profile(&profile, None).unwrap();
+    let approvals = Arc::new(ApprovalBroker::new());
+    let seen_approval_sources = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    struct SwarmApprovalSink {
+        broker: Arc<ApprovalBroker>,
+        sources: Arc<Mutex<Vec<String>>>,
+    }
+    impl AgentEventSink for SwarmApprovalSink {
+        fn on_stream_delta(&self, _turn_id: Uuid, _content: String, _reasoning: String) {}
+        fn on_tool_update(&self, _turn_id: Uuid, _record: ToolInvocationRecord) {}
+        fn on_approval_required(&self, request: ApprovalRequest) {
+            self.sources.lock().unwrap().push(request.source_label);
+            self.broker
+                .resolve(request.id, ApprovalDecision::ApproveOnce);
+        }
+    }
+
+    let parent_sink: Arc<dyn AgentEventSink> = Arc::new(SwarmApprovalSink {
+        broker: Arc::clone(&approvals),
+        sources: Arc::clone(&seen_approval_sources),
+    });
+
+    let run_id = Uuid::new_v4();
+    let control = Arc::new(SwarmControlHandle::new(run_id, CancellationToken::new()));
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let snapshots_cb = Arc::clone(&snapshots);
+
+    let launch = SwarmLaunchRequest {
+        run_id,
+        goal: "Build hello_swarm.txt and audit it".to_owned(),
+        teamwork_preset: false,
+        profile_id: profile.id,
+        active_model_id: Arc::from("Qwen/Qwen4-35B-A3B"),
+        available_models: Arc::from(Vec::new()),
+        swarm_config: SwarmConfig {
+            max_concurrent_workers: 4,
+            spend_cap_usd: 1.0,
+            max_steps_per_worker: 6,
+            allow_specialist_models: true,
+            use_worktree_isolation: false,
+        },
+        inference: InferenceDefaults::default(),
+        approval_policy: ApprovalPolicy::AutoReadAskMutate,
+        workspace_path: Some(ws.clone()),
+        workspace_files_preview: Vec::new(),
+        loaded_skills: Vec::new(),
+        memory_config: ncx_core::MemoryConfig::default(),
+        memory_store: None,
+        memory_master_key: None,
+        generated_media_dir: ws.join("generated"),
+    };
+
+    let final_snap = SwarmOrchestrator::run(
+        launch,
+        control,
+        client,
+        Arc::new(tokio::sync::RwLock::new(McpManager::new(
+            Vec::new(),
+            Arc::new(InMemoryVault::new()),
+        ))),
+        approvals,
+        Arc::new(Mutex::new(HashSet::new())),
+        Arc::new(CheckpointStore::new()),
+        parent_sink,
+        Arc::new(move |snap| {
+            snapshots_cb.lock().unwrap().push(snap);
+        }),
+    )
+    .await
+    .unwrap();
+
+    let _ = server.await;
+
+    assert_eq!(final_snap.status, SwarmRunStatus::Completed);
+    assert_eq!(final_snap.workers.len(), 2);
+    assert!(
+        final_snap
+            .workers
+            .iter()
+            .all(|w| w.state == SwarmWorkerState::Done)
+    );
+    assert!(
+        final_snap
+            .final_report
+            .as_deref()
+            .unwrap_or("")
+            .contains("hello_swarm.txt written and audited")
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("hello_swarm.txt")).unwrap(),
+        "built by swarm"
+    );
+    // Verify mutating worker write_file routed through ApprovalBroker tagged with worker name!
+    let sources = seen_approval_sources.lock().unwrap();
+    assert!(
+        sources.iter().any(|s| s.contains("Swarm Worker (builder)")),
+        "Expected Swarm worker approval tag, got: {:?}",
+        *sources
+    );
+    // Verify shared @mention Message Board captured coordinator + worker posts.
+    assert!(
+        final_snap
+            .board
+            .iter()
+            .any(|m| m.author == "builder" && m.mentions.contains(&"coordinator".to_owned()))
+    );
+    assert!(
+        final_snap
+            .board
+            .iter()
+            .any(|m| m.author == "reviewer" && m.mentions.contains(&"coordinator".to_owned()))
+    );
+
+    let _ = fs::remove_dir_all(ws);
+}
