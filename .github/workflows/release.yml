@@ -211,6 +211,7 @@ jobs:
           PY
 
       - name: Attest SLSA Build Provenance
+        if: github.event.repository.private == false
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
