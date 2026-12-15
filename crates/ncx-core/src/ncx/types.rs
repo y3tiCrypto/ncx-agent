@@ -327,6 +327,31 @@ pub fn select_best_image_model(models: &[ModelInfo], preferred: Option<&str>) ->
         .cloned()
 }
 
+/// Selects an alternate live NCX image generation model if the primary model fails or times out
+/// during auto-routing (e.g. failing over from `FLUX.2 Klein 4B` to `FLUX.1 Schnell`).
+pub fn select_fallback_image_model(models: &[ModelInfo], failed_id: &str) -> Option<ModelInfo> {
+    let failed_l = failed_id.to_ascii_lowercase();
+    models
+        .iter()
+        .find(|m| {
+            m.available
+                && m.is_image_model()
+                && !m.id.eq_ignore_ascii_case(failed_id)
+                && !m.id.to_ascii_lowercase().contains(&failed_l)
+                && (m.id.to_ascii_lowercase().contains("flux.1")
+                    || m.id.to_ascii_lowercase().contains("flux.2"))
+        })
+        .or_else(|| {
+            models.iter().find(|m| {
+                m.available
+                    && m.is_image_model()
+                    && !m.id.eq_ignore_ascii_case(failed_id)
+                    && !m.id.to_ascii_lowercase().contains("janus")
+            })
+        })
+        .cloned()
+}
+
 /// Selects the best live NCX text-to-video generation model (preferring available `Wan2.2-T2V-A14B`).
 pub fn select_best_video_model(models: &[ModelInfo], preferred: Option<&str>) -> Option<ModelInfo> {
     if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
@@ -827,6 +852,8 @@ pub struct ImageGenerationRequest {
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub n: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]

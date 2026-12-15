@@ -8,7 +8,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.2.2` enhancements.
+- Post-`1.2.3` enhancements.
+
+---
+
+## [1.2.3] - 2026-12-15
+
+Patch release adding a live animated **Generation Spinner & Elapsed Timer**, fixing stale auto-routing text on stopped turns, and speeding up NCX image generation with explicit 4-step FLUX parameters, fast default sizing, and automatic `FLUX.2` → `FLUX.1 Schnell` failover.
+
+### Added
+- **Live Animated Spinner & Elapsed Timer (`crates/ncx-gui/src/app.rs`, `views/chat.rs`)**:
+  - Displays a live rotating `egui::Spinner` and ticking elapsed seconds counter (`0.1s` updates at lightweight 10 Hz only while generating; 0 Hz when idle) on running tool/media cards (`Generating... 12.4s`), on the active turn's status line, and inside the composer's **`Auto-routing → <Model>`** pill.
+  - Added an inline **`Stop`** button on running media generation cards and surfaced failed image/video errors immediately inside the card (with a regional-gateway hint on timeout/5xx errors) instead of hiding them in a collapsed drawer.
+- **Faster NCX Image Generation & Automatic Failover (`crates/ncx-core/src/ncx/{client,types}.rs`, `agent/harness.rs`)**:
+  - Passes `"steps": 4` on 4-step distilled FLUX models (`FLUX.2 Klein 4B` and `FLUX.1 Schnell`, per `https://ncx.one/api-docs`) so workers don't fall back to slow 20–28 step defaults.
+  - Defaults auto-routed image prompts to fast **`768x768`** (~2.5× lower diffusion compute and ~2× smaller base64 transfer while staying crisp in chat), automatically upgrading to `1024x1024` (for `HD` / `4K` / `1024` / `wallpaper` / `poster`), `1280x720` (widescreen/landscape/banner), or `720x1280` (portrait/vertical) when requested.
+  - Removed 3× blind retries on slow `/v1/images/generations` & `/v1/videos/generations` calls (which previously turned a single 30s timeout into a 95s stall) and added automatic failover from `FLUX.2 Klein 4B` to `FLUX.1 Schnell` on timeout / 5xx gateway errors, plus `Content-Length` pre-allocation in `read_bounded_bytes`.
+
+### Fixed
+- **Stale `Auto-routing...` Indicator on Previous Turns (`crates/ncx-gui/src/views/chat.rs`)**:
+  - Scoped the streaming/generating spinner strictly to the active turn (`active_turn_id`) so previous stopped or failed empty turns never show active generation status text.
 
 ---
 
@@ -465,7 +484,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.2...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.3...HEAD
+[1.2.3]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.2...v1.2.3
 [1.2.2]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.3...v1.2.0

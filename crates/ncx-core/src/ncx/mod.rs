@@ -8,5 +8,6 @@ pub use types::{
     ImageGenerationResponse, ImageUrlPart, ModelCategory, ModelInfo, PlatformStatusResponse,
     ReceiptLookup, ResponseMeta, StatsMetricsResponse, TokenUsage, ToolCall, ToolDefinition,
     UsageQuery, UsageReport, VideoGenerationItem, VideoGenerationRequest, VideoGenerationResponse,
-    compare_models, select_best_image_model, select_best_video_model, sort_models,
+    compare_models, select_best_image_model, select_best_video_model, select_fallback_image_model,
+    sort_models,
 };

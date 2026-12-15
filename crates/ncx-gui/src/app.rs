@@ -307,6 +307,8 @@ pub struct NcxAgentApp {
     pub attachment_textures: HashMap<u64, egui::TextureHandle>,
     pub clipboard_paste_seq: u32,
     pub routed_model_badge: Option<Arc<str>>,
+    pub active_turn_id: Option<Uuid>,
+    pub active_turn_started_at: Option<Instant>,
     pub composer_text: String,
     pub chat_search: String,
     pub model_search: String,
@@ -400,6 +402,8 @@ impl NcxAgentApp {
             attachment_textures: HashMap::new(),
             clipboard_paste_seq: 0,
             routed_model_badge: None,
+            active_turn_id: None,
+            active_turn_started_at: None,
             composer_text: String::new(),
             chat_search: String::new(),
             model_search: String::new(),
@@ -479,6 +483,8 @@ impl NcxAgentApp {
             attachment_textures: HashMap::new(),
             clipboard_paste_seq: 0,
             routed_model_badge: None,
+            active_turn_id: None,
+            active_turn_started_at: None,
             composer_text: String::new(),
             chat_search: String::new(),
             model_search: String::new(),
@@ -728,6 +734,15 @@ impl NcxAgentApp {
         {
             self.copied_tag = None;
         }
+        // Keep spinner animations and live elapsed timers ticking smoothly (~10 Hz) while a turn
+        // or media generation call is active; drops back to 0 Hz when idle.
+        if self.status_snap.is_streaming || self.routed_model_badge.is_some() {
+            self.active_turn_started_at.get_or_insert(now);
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else {
+            self.active_turn_id = None;
+            self.active_turn_started_at = None;
+        }
     }
 
     fn handle_event(&mut self, ctx: &egui::Context, event: CoreEvent) {
@@ -786,6 +801,8 @@ impl NcxAgentApp {
             CoreEvent::ConversationLoaded(conv) => {
                 self.active_conversation = *conv;
                 self.pending_approvals.clear();
+                self.active_turn_id = None;
+                self.active_turn_started_at = None;
                 self.editing_turn = None;
                 self.expanded_review_turns.clear();
                 self.reset_markdown_cache();
@@ -797,6 +814,8 @@ impl NcxAgentApp {
                 model_id,
                 queued_user_prompt,
             } => {
+                self.active_turn_id = Some(turn_id);
+                self.active_turn_started_at = Some(Instant::now());
                 if self.active_conversation.id == conversation_id {
                     if let Some(prompt_text) = queued_user_prompt {
                         self.active_conversation.push_user(prompt_text);
@@ -920,6 +939,8 @@ impl NcxAgentApp {
             } => {
                 self.pending_approvals.clear();
                 self.routed_model_badge = None;
+                self.active_turn_id = None;
+                self.active_turn_started_at = None;
                 if self.active_conversation.id == conversation_id {
                     if let Some(ConversationTurn::Assistant(a)) =
                         self.active_conversation.turns.iter_mut().rev().find(

@@ -57,7 +57,7 @@ pub use ncx::{
     ResponseMeta, StatsMetricsResponse, TlsPqStatus, TokenUsage, ToolCall, ToolDefinition,
     UsageQuery, UsageReport, VideoGenerationItem, VideoGenerationRequest, VideoGenerationResponse,
     compare_models, ensure_pq_tls_provider, select_best_image_model, select_best_video_model,
-    sort_models,
+    select_fallback_image_model, sort_models,
 };
 pub use ncx_sandbox::{
     SandboxKind, SandboxStatus, SingleInstanceGuard, SingleInstanceOutcome, active_sandbox_status,

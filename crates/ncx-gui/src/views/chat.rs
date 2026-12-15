@@ -211,6 +211,10 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
     let mut save_media_src: Option<(PathBuf, GeneratedMediaKind)> = None;
     let mut copy_media_image_path: Option<PathBuf> = None;
     let copied_active = app.copied_tag.as_ref().map(|(k, _)| k.clone());
+    let total_turns = app.active_conversation.turns.len();
+    let active_elapsed_sec = app
+        .active_turn_started_at
+        .map(|ts| ts.elapsed().as_secs_f32());
 
     for (turn_idx, turn) in app.active_conversation.turns.iter().enumerate() {
         match turn {
@@ -388,6 +392,9 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                 ui.add_space(16.0);
             }
             ConversationTurn::Assistant(a) => {
+                let is_active_turn = is_streaming
+                    && (app.active_turn_id == Some(a.id)
+                        || (app.active_turn_id.is_none() && turn_idx + 1 == total_turns));
                 // Antigravity borderless assistant flow directly on deep canvas!
                 if !a.reasoning.is_empty() {
                     egui::CollapsingHeader::new(
@@ -414,22 +421,31 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                     ui.add_space(6.0);
                 }
 
-                // Compact hairline tool cards (with live streaming shell output + Stop button!)
+                // Compact hairline tool cards (with live animated spinner, elapsed timer & Stop button!)
                 for inv in &a.tool_invocations {
+                    let is_media_tool =
+                        inv.tool_name == "generate_image" || inv.tool_name == "generate_video";
+                    let is_running = inv.status == ToolStatus::Running;
                     let (status_str, status_col) = match inv.status {
                         ToolStatus::PendingApproval => ("Approval Needed", p.warning),
-                        ToolStatus::Running => ("Running", p.accent),
+                        ToolStatus::Running => {
+                            if is_media_tool {
+                                ("Generating...", p.accent)
+                            } else {
+                                ("Running", p.accent)
+                            }
+                        }
                         ToolStatus::Succeeded => ("Completed", p.success),
                         ToolStatus::Rejected => ("Rejected", p.warning),
                         ToolStatus::Failed => ("Failed", p.danger),
                     };
-                    let is_running_cmd =
-                        inv.status == ToolStatus::Running && inv.tool_name == "run_command";
+                    let is_running_cmd = is_running && inv.tool_name == "run_command";
+                    let show_stop = is_running && (is_running_cmd || is_media_tool);
                     Frame::NONE
                         .fill(p.bg_surface)
                         .stroke(Stroke::new(
                             1.0,
-                            if is_running_cmd {
+                            if is_running {
                                 p.accent_card_border
                             } else {
                                 p.border_subtle
@@ -440,7 +456,11 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                         .show(ui, |ui| {
                             ui.set_width((ui.available_width() - 24.0).max(120.0));
                             ui.horizontal(|ui| {
-                                status_dot(ui, status_col);
+                                if is_running {
+                                    ui.add(egui::Spinner::new().size(12.5).color(p.accent));
+                                } else {
+                                    status_dot(ui, status_col);
+                                }
                                 ui.label(
                                     RichText::new(&inv.tool_name)
                                         .monospace()
@@ -455,7 +475,7 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if is_running_cmd {
+                                        if show_stop {
                                             let stop = styled_button(
                                                 &p,
                                                 "Stop",
@@ -467,9 +487,25 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                                                 cancel_running_cmd = true;
                                             }
                                         }
-                                        if inv.duration_ms > 0 {
+                                        if is_running
+                                            && is_active_turn
+                                            && let Some(secs) = active_elapsed_sec
+                                        {
                                             ui.label(
-                                                RichText::new(format!("{}ms", inv.duration_ms))
+                                                RichText::new(format!("{secs:.1}s"))
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(p.text_muted),
+                                            );
+                                        } else if inv.duration_ms > 0 {
+                                            let dur_lbl = if inv.duration_ms >= 1000 {
+                                                format!("{:.1}s", inv.duration_ms as f64 / 1000.0)
+                                            } else {
+                                                format!("{}ms", inv.duration_ms)
+                                            };
+                                            ui.label(
+                                                RichText::new(dur_lbl)
+                                                    .monospace()
                                                     .size(11.0)
                                                     .color(p.text_muted),
                                             );
@@ -514,6 +550,45 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                                                         .color(p.text_secondary),
                                                 );
                                             });
+                                    });
+                            } else if inv.status == ToolStatus::Failed
+                                && is_media_tool
+                                && !inv.output.is_empty()
+                            {
+                                ui.add_space(6.0);
+                                Frame::NONE
+                                    .fill(p.bg_code)
+                                    .stroke(Stroke::new(1.0, p.danger))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.set_width((ui.available_width() - 16.0).max(120.0));
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&inv.output)
+                                                    .size(11.5)
+                                                    .color(p.danger),
+                                            )
+                                            .wrap(),
+                                        );
+                                        let lower_err = inv.output.to_ascii_lowercase();
+                                        if lower_err.contains("timeout")
+                                            || lower_err.contains("504")
+                                            || lower_err.contains("502")
+                                            || lower_err.contains("503")
+                                        {
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "Tip: Switch to a direct regional NCX gateway (e.g. api-lon-01 or api-us-01) in Settings → Connection for longer timeouts and lower latency.",
+                                                    )
+                                                    .size(11.0)
+                                                    .color(p.text_muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
                                     });
                             } else if !inv.output.is_empty() {
                                 egui::CollapsingHeader::new(
@@ -571,15 +646,18 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                         copied_active.as_deref(),
                         &mut copy_action,
                     );
-                } else if is_streaming {
+                } else if is_active_turn {
+                    let elapsed_suffix = active_elapsed_sec
+                        .map(|s| format!(" ({s:.1}s)"))
+                        .unwrap_or_default();
                     let status_msg = if let Some(routed) = &app.routed_model_badge {
-                        format!("Auto-routing media generation to {routed}...")
+                        format!("Generating with {routed}...{elapsed_suffix}")
                     } else {
-                        "Streaming response from NCX...".to_owned()
+                        format!("Streaming response from NCX...{elapsed_suffix}")
                     };
                     ui.horizontal(|ui| {
-                        status_dot(ui, p.accent);
-                        ui.label(RichText::new(status_msg).size(12.5).color(p.text_muted));
+                        ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                        ui.label(RichText::new(status_msg).size(12.5).color(p.text_secondary));
                     });
                 }
 
@@ -1423,12 +1501,26 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                 }
 
                 if let Some(routed) = &app.routed_model_badge {
-                    pill_badge(
-                        ui,
-                        &format!("Auto-routing → {routed}"),
-                        p.accent_card_bg,
-                        p.accent,
-                    );
+                    let secs_str = app
+                        .active_turn_started_at
+                        .map(|ts| format!(" · {:.0}s", ts.elapsed().as_secs_f32()))
+                        .unwrap_or_default();
+                    Frame::NONE
+                        .fill(p.accent_card_bg)
+                        .stroke(Stroke::new(1.0, p.accent_card_border))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.add(egui::Spinner::new().size(11.0).color(p.accent));
+                                ui.label(
+                                    RichText::new(format!("Auto-routing → {routed}{secs_str}"))
+                                        .size(11.0)
+                                        .color(p.accent),
+                                );
+                            });
+                        });
                 }
 
                 // Right-aligned controls: Send/Stop circle + Mode + Think

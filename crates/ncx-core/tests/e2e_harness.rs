@@ -684,6 +684,14 @@ async fn e2e_auto_routes_image_generation_to_flux_and_restores_qwen() {
         captured_req.contains("black-forest-labs/FLUX.2-klein-4B"),
         "expected FLUX.2-klein-4B target model in request"
     );
+    assert!(
+        captured_req.contains("\"steps\":4"),
+        "expected 4-step fast FLUX setting in request: {captured_req}"
+    );
+    assert!(
+        captured_req.contains("\"size\":\"768x768\""),
+        "expected fast default 768x768 size in request: {captured_req}"
+    );
 
     // Temporary model route must set FLUX.2 and then cleanly restore None (back to Qwen 4).
     let route_seq = routes.lock().unwrap().clone();
@@ -705,6 +713,202 @@ async fn e2e_auto_routes_image_generation_to_flux_and_restores_qwen() {
     assert!(saved_path.exists());
     assert_eq!(fs::read(saved_path).unwrap(), tiny_png);
     assert!(outcome.final_content.contains("FLUX.2 Klein 4B"));
+    assert!(outcome.final_content.contains("Qwen 4 35B"));
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn e2e_auto_router_fails_over_from_flux2_504_to_flux1_schnell() {
+    let ws = std::env::temp_dir().join(format!("ncx-e2e-failover-{}", Uuid::new_v4()));
+    fs::create_dir_all(&ws).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let tiny_png: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let png_b64 = ncx_core::tools::encode_base64(&tiny_png);
+
+    let server = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        for attempt in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            captured.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            if attempt == 0 {
+                let err_body = r#"{"error":{"message":"upstream worker timeout"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 504 Gateway Timeout\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            } else {
+                let body =
+                    format!(r#"{{"created":1797370001,"data":[{{"b64_json":"{png_b64}"}}]}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        }
+        captured
+    });
+
+    let profile = ConnectionProfile {
+        id: Uuid::new_v4(),
+        name: "Mock Failover Orchestrator".to_owned(),
+        kind: ProfileKind::OnPrem {
+            base_url: format!("http://{addr}/v1"),
+            custom_ca_pem_path: None,
+            auth_optional: true,
+            tls_pin_sha256: None,
+            allowed_hosts: Vec::new(),
+        },
+    };
+    let client = NcxClient::from_profile(&profile, None).unwrap();
+
+    struct FailoverSink {
+        routes: Arc<Mutex<Vec<Option<String>>>>,
+    }
+    impl AgentEventSink for FailoverSink {
+        fn on_stream_delta(&self, _turn_id: Uuid, _content: String, _reasoning: String) {}
+        fn on_tool_update(&self, _turn_id: Uuid, _record: ToolInvocationRecord) {}
+        fn on_approval_required(&self, _request: ApprovalRequest) {}
+        fn on_temporary_model_route(&self, routed_model_label: Option<Arc<str>>) {
+            self.routes
+                .lock()
+                .unwrap()
+                .push(routed_model_label.map(|s| s.to_string()));
+        }
+    }
+
+    let routes = Arc::new(Mutex::new(Vec::new()));
+    let sink: Arc<dyn AgentEventSink> = Arc::new(FailoverSink {
+        routes: Arc::clone(&routes),
+    });
+
+    let live_models: Arc<[ncx_core::ModelInfo]> = Arc::from(vec![
+        ncx_core::ModelInfo {
+            id: Arc::from("Qwen/Qwen4-35B-A3B"),
+            object: Some("model".to_owned()),
+            created: None,
+            owned_by: Some(Arc::from("ncx-swarm")),
+            name: Some(Arc::from("Qwen 4 35B (A3B MoE)")),
+            available: true,
+            available_workers: Some(7),
+            served_model: None,
+            context_window: Some(1_048_576),
+            max_context_length: Some(1_048_576),
+            vram_required_gb: Some(36.0),
+            cost_per_1m_tokens: Some(0.05),
+            supports_system_role: true,
+            description: None,
+            category: None,
+        },
+        ncx_core::ModelInfo {
+            id: Arc::from("black-forest-labs/FLUX.2-klein-4B"),
+            object: Some("model".to_owned()),
+            created: None,
+            owned_by: Some(Arc::from("ncx-swarm")),
+            name: Some(Arc::from("FLUX.2 Klein 4B")),
+            available: true,
+            available_workers: Some(5),
+            served_model: None,
+            context_window: Some(1024),
+            max_context_length: Some(1024),
+            vram_required_gb: Some(13.0),
+            cost_per_1m_tokens: Some(0.15),
+            supports_system_role: true,
+            description: None,
+            category: None,
+        },
+        ncx_core::ModelInfo {
+            id: Arc::from("black-forest-labs/FLUX.1-schnell"),
+            object: Some("model".to_owned()),
+            created: None,
+            owned_by: Some(Arc::from("ncx-swarm")),
+            name: Some(Arc::from("FLUX.1 Schnell")),
+            available: true,
+            available_workers: Some(6),
+            served_model: None,
+            context_window: Some(1024),
+            max_context_length: Some(1024),
+            vram_required_gb: Some(16.0),
+            cost_per_1m_tokens: Some(0.15),
+            supports_system_role: true,
+            description: None,
+            category: None,
+        },
+    ]);
+
+    let mut conv = Conversation::new();
+    conv.push_user("Generate me an HD image of a quantum computer".to_owned());
+
+    let cfg = AgentTurnConfig {
+        profile_id: profile.id,
+        model_id: Arc::from("Qwen/Qwen4-35B-A3B"),
+        supports_system_role: true,
+        agent_mode: AgentMode::Agent,
+        approval_policy: ApprovalPolicy::AutoReadAskMutate,
+        inference: InferenceDefaults {
+            routing_mode: "auto".to_owned(),
+            ..InferenceDefaults::default()
+        },
+        workspace_path: Some(ws.clone()),
+        loaded_skills: Vec::new(),
+        memory_config: ncx_core::MemoryConfig::default(),
+        memory_store: None,
+        memory_master_key: None,
+        recalled_bundle: ncx_core::RecalledMemoryBundle::default(),
+        available_models: live_models,
+        generated_media_dir: ws.join("generated"),
+        forced_media_kind: None,
+    };
+
+    let outcome = run_agent_turn(
+        &client,
+        &Arc::new(tokio::sync::RwLock::new(McpManager::new(
+            Vec::new(),
+            Arc::new(InMemoryVault::new()),
+        ))),
+        &Arc::new(ApprovalBroker::new()),
+        &Arc::new(Mutex::new(HashSet::new())),
+        &Arc::new(CheckpointStore::new()),
+        &conv,
+        Uuid::new_v4(),
+        &cfg,
+        &CancellationToken::new(),
+        sink,
+    )
+    .await
+    .unwrap();
+
+    let reqs = server.await.unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0].contains("black-forest-labs/FLUX.2-klein-4B"));
+    assert!(reqs[0].contains("\"size\":\"1024x1024\""));
+    assert!(reqs[0].contains("\"steps\":4"));
+    assert!(reqs[1].contains("black-forest-labs/FLUX.1-schnell"));
+    assert!(reqs[1].contains("\"steps\":4"));
+
+    assert_eq!(
+        *routes.lock().unwrap(),
+        vec![
+            Some("FLUX.2 Klein 4B".to_owned()),
+            Some("FLUX.1 Schnell (fallback)".to_owned()),
+            None,
+        ]
+    );
+    assert!(outcome.final_content.contains("FLUX.1 Schnell"));
     assert!(outcome.final_content.contains("Qwen 4 35B"));
 
     let _ = fs::remove_dir_all(&ws);

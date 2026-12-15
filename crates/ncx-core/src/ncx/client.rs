@@ -254,7 +254,12 @@ impl NcxClient {
         max_bytes: usize,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(4096);
+        let initial_cap = resp
+            .content_length()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(|n| n.min(max_bytes).min(32 * 1024 * 1024))
+            .unwrap_or(4096);
+        let mut out = Vec::with_capacity(initial_cap);
         let mut stream = resp.bytes_stream();
         loop {
             let next = tokio::select! {
@@ -632,25 +637,29 @@ impl NcxClient {
     }
 
     /// Calls `POST {base_url}/images/generations` (e.g. FLUX.2 Klein 4B, FLUX.1 Schnell, Janus Pro 7B).
-    /// Enforces bounded response size, zero redirects, TLS pinning, and Privacy Shield headers.
+    /// Runs a single bounded attempt per call (avoiding 3x redundant timeouts on stalled workers so
+    /// the auto-router can fail over quickly to an alternate live image model).
     pub async fn generate_image(
         &self,
         req: &ImageGenerationRequest,
         privacy_shield: PrivacyShieldMode,
         request_id: &str,
+        timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<(ImageGenerationResponse, ResponseMeta)> {
         let url = self.endpoint("images/generations");
         let headers = self.build_headers(true, Some((privacy_shield, request_id)))?;
-        let resp = self
-            .send_with_retry(cancel, || {
-                self.http
-                    .post(&url)
-                    .headers(headers.clone())
-                    .timeout(Duration::from_secs(240))
-                    .json(req)
-            })
-            .await?;
+        let fut = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .timeout(timeout)
+            .json(req)
+            .send();
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+            res = fut => res.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?,
+        };
         let resp = self.check_status(resp, "/images/generations").await?;
         let meta = extract_response_meta(resp.headers(), request_id);
         let bytes = Self::read_bounded_bytes(resp, MAX_IMAGE_RESPONSE_BYTES, cancel).await?;
@@ -661,7 +670,7 @@ impl NcxClient {
     }
 
     /// Calls `POST {base_url}/videos/generations` (e.g. Wan 2.2 T2V A14B).
-    /// Enforces bounded response size, zero redirects, TLS pinning, and Privacy Shield headers.
+    /// Runs a single bounded attempt to avoid tripling multi-minute video timeouts.
     pub async fn generate_video(
         &self,
         req: &VideoGenerationRequest,
@@ -671,15 +680,17 @@ impl NcxClient {
     ) -> Result<(VideoGenerationResponse, ResponseMeta)> {
         let url = self.endpoint("videos/generations");
         let headers = self.build_headers(true, Some((privacy_shield, request_id)))?;
-        let resp = self
-            .send_with_retry(cancel, || {
-                self.http
-                    .post(&url)
-                    .headers(headers.clone())
-                    .timeout(Duration::from_secs(420))
-                    .json(req)
-            })
-            .await?;
+        let fut = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .timeout(Duration::from_secs(360))
+            .json(req)
+            .send();
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+            res = fut => res.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?,
+        };
         let resp = self.check_status(resp, "/videos/generations").await?;
         let meta = extract_response_meta(resp.headers(), request_id);
         let bytes = Self::read_bounded_bytes(resp, MAX_VIDEO_RESPONSE_BYTES, cancel).await?;

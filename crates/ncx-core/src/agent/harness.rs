@@ -27,7 +27,7 @@ use crate::ncx::client::NcxClient;
 use crate::ncx::types::{
     ChatCompletionRequest, ChatMessage, ChatStreamEvent, FunctionCall, ImageGenerationRequest,
     ModelInfo, ResponseMeta, TokenUsage, ToolCall, ToolDefinition, VideoGenerationRequest,
-    select_best_image_model, select_best_video_model,
+    select_best_image_model, select_best_video_model, select_fallback_image_model,
 };
 use crate::security::command_guard::OutputChunkCallback;
 use crate::security::{
@@ -1092,6 +1092,7 @@ async fn run_direct_media_turn(
     };
     sink.on_tool_update(turn_id, record.clone());
 
+    let allow_fallback = is_auto_swap && explicit_model.is_none();
     let res = execute_ncx_media_generation(
         client,
         cfg,
@@ -1099,6 +1100,8 @@ async fn run_direct_media_turn(
         kind,
         prompt,
         Some(&target_model_id),
+        allow_fallback,
+        Some(&mut record),
         None,
         None,
         None,
@@ -1137,16 +1140,17 @@ async fn run_direct_media_turn(
                 .map(|m| m.display_name().to_owned())
                 .unwrap_or_else(|| cfg.model_id.to_string());
 
+            let actual_display = media.model_id.as_ref();
             let kind_word = match kind {
                 GeneratedMediaKind::Image => "image",
                 GeneratedMediaKind::Video => "video",
             };
             let route_note = if is_auto_swap {
                 format!(
-                    "Generated {kind_word} with **{target_display}** (auto-routed and restored **{active_chat_display}**)."
+                    "Generated {kind_word} with **{actual_display}** (auto-routed and restored **{active_chat_display}**)."
                 )
             } else {
-                format!("Generated {kind_word} with **{target_display}**.")
+                format!("Generated {kind_word} with **{actual_display}**.")
             };
             let mut final_content = format!("{route_note}\n\nSaved to `{path_display}`");
             if let Some(rev) = &media.revised_prompt
@@ -1157,7 +1161,7 @@ async fn run_direct_media_turn(
             }
 
             record.output = format!(
-                "Generated {kind_word} via {target_display} ({} bytes) -> {path_display}",
+                "Generated {kind_word} via {actual_display} ({} bytes) -> {path_display}",
                 media.bytes_len
             );
             record.status = ToolStatus::Succeeded;
@@ -1358,6 +1362,7 @@ async fn execute_media_tool_call(
         .and_then(Value::as_u64)
         .map(|v| (v as u32).clamp(8, 30));
 
+    let allow_fallback = preferred_model.is_none();
     let exec = execute_ncx_media_generation(
         client,
         cfg,
@@ -1365,6 +1370,8 @@ async fn execute_media_tool_call(
         kind,
         &prompt,
         Some(&target_model_id),
+        allow_fallback,
+        Some(&mut record),
         size.as_deref(),
         width,
         height,
@@ -1399,7 +1406,7 @@ async fn execute_media_tool_call(
 
             record.output = format!(
                 "Generated {:?} with {} ({} bytes), saved to `{}` and rendered inline in chat.",
-                kind, target_display, media.bytes_len, path_display
+                kind, media.model_id, media.bytes_len, path_display
             );
             record.status = ToolStatus::Succeeded;
             generated_media.push(media);
@@ -1456,6 +1463,66 @@ fn resolve_media_model(
     }
 }
 
+fn infer_image_size_from_prompt(prompt: &str) -> &'static str {
+    let lower = prompt.to_ascii_lowercase();
+    if lower.contains("1280x720")
+        || lower.contains("widescreen")
+        || lower.contains("landscape")
+        || lower.contains("16:9")
+        || lower.contains("banner")
+    {
+        "1280x720"
+    } else if lower.contains("720x1280")
+        || lower.contains("portrait")
+        || lower.contains("vertical")
+        || lower.contains("9:16")
+        || lower.contains("phone wallpaper")
+    {
+        "720x1280"
+    } else if lower.contains("1024x1024")
+        || lower.contains("1024")
+        || lower.contains("high res")
+        || lower.contains("high-res")
+        || lower.contains("4k")
+        || lower.contains("wallpaper")
+        || lower.contains("poster")
+        || lower.contains(" hd ")
+        || lower.ends_with(" hd")
+    {
+        "1024x1024"
+    } else if lower.contains("512x512") || lower.contains("512") || lower.contains("thumbnail") {
+        "512x512"
+    } else {
+        // 768x768 runs ~2.5x faster on diffusion workers and transfers ~2x fewer base64 bytes
+        // while still rendering crisply in the chat timeline.
+        "768x768"
+    }
+}
+
+fn default_flux_steps(model_id: &str) -> Option<u32> {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("flux.2")
+        || lower.contains("flux.1")
+        || lower.contains("flux-1")
+        || lower.contains("schnell")
+    {
+        // Both FLUX.2 Klein 4B and FLUX.1 Schnell are 4-step distilled flow models (per ncx.one/api-docs).
+        Some(4)
+    } else {
+        None
+    }
+}
+
+fn is_failover_worthy_media_error(err: &NcxError) -> bool {
+    match err {
+        NcxError::Network(_) => true,
+        NcxError::ApiHttp { status, .. } => {
+            matches!(*status, 408 | 429 | 500 | 502 | 503 | 504)
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_ncx_media_generation(
     client: &NcxClient,
@@ -1464,6 +1531,8 @@ async fn execute_ncx_media_generation(
     kind: GeneratedMediaKind,
     prompt: &str,
     preferred_model: Option<&str>,
+    allow_fallback: bool,
+    active_record: Option<&mut ToolInvocationRecord>,
     size: Option<&str>,
     width: Option<u32>,
     height: Option<u32>,
@@ -1472,7 +1541,7 @@ async fn execute_ncx_media_generation(
     cancel: &CancellationToken,
     sink: &Arc<dyn AgentEventSink>,
 ) -> Result<(GeneratedMedia, ResponseMeta)> {
-    let (model_id, display_name) = resolve_media_model(cfg, kind, preferred_model);
+    let (model_id, mut display_name) = resolve_media_model(cfg, kind, preferred_model);
     sink.on_temporary_model_route(Some(Arc::from(display_name.as_str())));
     let _reset_guard = RouteResetGuard {
         sink: Arc::clone(sink),
@@ -1495,18 +1564,82 @@ async fn execute_ncx_media_generation(
                         "512x512" | "768x768" | "1024x1024" | "1280x720" | "720x1280"
                     )
                 })
-                .unwrap_or("1024x1024")
+                .unwrap_or_else(|| infer_image_size_from_prompt(prompt))
                 .to_owned();
+            let fallback_model = if allow_fallback {
+                select_fallback_image_model(&cfg.available_models, &model_id)
+            } else {
+                None
+            };
+            let primary_timeout = if fallback_model.is_some() {
+                Duration::from_secs(65)
+            } else {
+                Duration::from_secs(180)
+            };
+
             let req = ImageGenerationRequest {
                 prompt: prompt.to_owned(),
                 model: model_id.clone(),
                 size: Some(safe_size.clone()),
+                steps: default_flux_steps(&model_id),
                 n: Some(1),
                 response_format: Some("b64_json".to_owned()),
             };
-            let (resp, meta) = client
-                .generate_image(&req, cfg.inference.privacy_shield, &req_id, cancel)
-                .await?;
+            let primary_res = client
+                .generate_image(
+                    &req,
+                    cfg.inference.privacy_shield,
+                    &req_id,
+                    primary_timeout,
+                    cancel,
+                )
+                .await;
+
+            let (resp, meta) = match primary_res {
+                Ok(ok) => ok,
+                Err(primary_err)
+                    if !cancel.is_cancelled() && is_failover_worthy_media_error(&primary_err) =>
+                {
+                    if let Some(fb) = fallback_model {
+                        let fb_id = fb.id.to_string();
+                        let fb_display = fb.display_name().to_owned();
+                        let prev_display = display_name.clone();
+                        display_name = fb_display.clone();
+
+                        sink.on_temporary_model_route(Some(Arc::from(format!(
+                            "{fb_display} (fallback)"
+                        ))));
+                        if let Some(rec) = active_record {
+                            rec.source_label = format!(
+                                "NCX Auto-Router → {fb_display} (fallback from {prev_display})"
+                            );
+                            sink.on_tool_update(turn_id, rec.clone());
+                        }
+
+                        let fb_req_id = format!("ncx-media-fb-{}", Uuid::new_v4());
+                        let fb_req = ImageGenerationRequest {
+                            prompt: prompt.to_owned(),
+                            model: fb_id.clone(),
+                            size: Some(safe_size.clone()),
+                            steps: default_flux_steps(&fb_id),
+                            n: Some(1),
+                            response_format: Some("b64_json".to_owned()),
+                        };
+                        client
+                            .generate_image(
+                                &fb_req,
+                                cfg.inference.privacy_shield,
+                                &fb_req_id,
+                                Duration::from_secs(120),
+                                cancel,
+                            )
+                            .await?
+                    } else {
+                        return Err(primary_err);
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             let item = resp.data.into_iter().next().ok_or_else(|| {
                 NcxError::InvalidPayload("NCX /images/generations returned empty data[]".to_owned())
             })?;
