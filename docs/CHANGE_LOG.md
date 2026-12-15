@@ -8,7 +8,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Future enhancements and post-v0.3.0 improvements will be tracked here.
+- Future milestones tracked toward `v1.0.0`.
+
+---
+
+## [0.4.0] - 2026-12-15
+
+Milestone 1 on the road to `v1.0.0`: Power-User Agent Harness, live streaming terminal output, per-turn file checkpoints & one-click revert, queued follow-up messages, zero-CVE syntax highlighting, and global keyboard shortcuts.
+
+### Added
+- **Live Streaming Shell Execution (`run_sandboxed_command_streaming`)**: Streams `stdout`/`stderr` incrementally (`50ms` coalesced deltas) into active `run_command` tool cards with an inline **Stop** button while preserving the `512 KiB` memory cap and cooperative cancellation.
+- **Per-Turn File Checkpoints & One-Click Revert (`crates/ncx-core/src/agent/checkpoint.rs`)**: Automatically snapshots original workspace files prior to `write_file`/`edit_file` (bounded `16 MiB` FIFO store), surfaces an Antigravity-style **`N files changed +A -B [Review] [Revert]`** bar beneath assistant turns, and restores modified/created files strictly within `WorkspacePathGuard`.
+- **Queued Follow-Up Messages**: Submitting a prompt while NCX is streaming queues it cleanly in a docked **Queued Messages** tray above the composer (up to 16 items) with **Send Now** (interrupt & promote) and **Remove** actions, auto-draining as turns complete.
+- **Zero-CVE Syntax Highlighter & Code Copy (`crates/ncx-gui/src/highlight.rs`)**: Pure-Rust, zero-dependency syntax highlighting for Rust, Python, TypeScript/JavaScript, JSON, TOML, YAML, Bash/PowerShell, SQL, and Unified Diff with language headers and one-click **Copy** buttons on every code block and assistant response.
+- **Turn Editing & Conversation Forking**: Inline **Edit & Fork** action on any prior user prompt truncates and re-runs cleanly from that point.
+- **Global Command Palette & Keyboard Shortcuts**: Added `Ctrl+K` Command Palette, `Ctrl+N` New Conversation, `Ctrl+,` Settings, `Ctrl+B` Toggle Sidebar, `Ctrl+L` Focus Composer, and a Keyboard Shortcuts reference panel in Settings → General.
 
 ---
 
@@ -98,7 +112,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/y3tiCrypto/ncx-agent/releases/tag/v0.1.0

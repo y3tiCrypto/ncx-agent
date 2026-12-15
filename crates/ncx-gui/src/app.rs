@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,9 +8,10 @@ use egui_commonmark::CommonMarkCache;
 use ncx_core::{
     AppConfig, ApprovalRequest, ConnectionProbe, ConnectionStatusSnapshot, Conversation,
     ConversationSummary, ConversationTurn, CoreEvent, McpServerSnapshot, ModelInfo, NcxRuntime,
-    PlatformStatusResponse, ReceiptLookup, SkillSummary, StatsMetricsResponse, ThemeMode,
-    ToastLevel, UiCommand, UsageQuery, UsageReport,
+    PlatformStatusResponse, QueuedPrompt, ReceiptLookup, SkillSummary, StatsMetricsResponse,
+    ThemeMode, ToastLevel, UiCommand, UsageQuery, UsageReport,
 };
+use uuid::Uuid;
 
 use crate::theme::{ThemePalette, apply_theme};
 use crate::views;
@@ -152,6 +153,7 @@ pub struct NcxAgentApp {
     pub inspected_skill: Option<(PathBuf, String)>,
     pub mcp_servers: Vec<McpServerSnapshot>,
     pub pending_approvals: Vec<ApprovalRequest>,
+    pub queued_prompts: Vec<QueuedPrompt>,
     pub connection_probe: Option<std::result::Result<ConnectionProbe, String>>,
     pub testing_connection: bool,
 
@@ -161,6 +163,12 @@ pub struct NcxAgentApp {
     pub chat_search: String,
     pub model_search: String,
     pub show_model_picker: bool,
+    pub show_command_palette: bool,
+    pub command_palette_query: String,
+    pub editing_turn: Option<(usize, String)>,
+    pub expanded_review_turns: HashSet<Uuid>,
+    pub copied_tag: Option<(String, Instant)>,
+    pub focus_composer_requested: bool,
     pub auto_scroll_chat: bool,
 
     // Settings & Forms state
@@ -214,6 +222,7 @@ impl NcxAgentApp {
             inspected_skill: None,
             mcp_servers: Vec::new(),
             pending_approvals: Vec::new(),
+            queued_prompts: Vec::new(),
             connection_probe: None,
             testing_connection: false,
             markdown_cache: CommonMarkCache::default(),
@@ -221,6 +230,12 @@ impl NcxAgentApp {
             chat_search: String::new(),
             model_search: String::new(),
             show_model_picker: false,
+            show_command_palette: false,
+            command_palette_query: String::new(),
+            editing_turn: None,
+            expanded_review_turns: HashSet::new(),
+            copied_tag: None,
+            focus_composer_requested: false,
             auto_scroll_chat: false,
             api_key_input: String::new(),
             mcp_vault_name_input: "mcp_ncx_api_key".to_owned(),
@@ -327,6 +342,11 @@ impl NcxAgentApp {
         let now = Instant::now();
         self.toasts
             .retain(|t| now.duration_since(t.created_at) < Duration::from_secs(5));
+        if let Some((_, ts)) = &self.copied_tag
+            && now.duration_since(*ts) >= Duration::from_secs(2)
+        {
+            self.copied_tag = None;
+        }
     }
 
     fn handle_event(&mut self, ctx: &egui::Context, event: CoreEvent) {
@@ -375,6 +395,8 @@ impl NcxAgentApp {
             CoreEvent::ConversationLoaded(conv) => {
                 self.active_conversation = *conv;
                 self.pending_approvals.clear();
+                self.editing_turn = None;
+                self.expanded_review_turns.clear();
                 self.reset_markdown_cache();
                 self.auto_scroll_chat = true;
             }
@@ -382,8 +404,12 @@ impl NcxAgentApp {
                 conversation_id,
                 turn_id,
                 model_id,
+                queued_user_prompt,
             } => {
                 if self.active_conversation.id == conversation_id {
+                    if let Some(prompt_text) = queued_user_prompt {
+                        self.active_conversation.push_user(prompt_text);
+                    }
                     let already_exists =
                         self.active_conversation.turns.iter().any(
                             |t| matches!(t, ConversationTurn::Assistant(a) if a.id == turn_id),
@@ -402,6 +428,7 @@ impl NcxAgentApp {
                                     usage: None,
                                     meta: None,
                                     interrupted: false,
+                                    files_changed: None,
                                 },
                             )));
                     }
@@ -449,6 +476,26 @@ impl NcxAgentApp {
                     self.auto_scroll_chat = true;
                 }
             }
+            CoreEvent::ToolOutputDelta {
+                turn_id,
+                call_id,
+                chunk,
+            } => {
+                if let Some(ConversationTurn::Assistant(a)) = self
+                    .active_conversation
+                    .turns
+                    .iter_mut()
+                    .rev()
+                    .find(|t| matches!(t, ConversationTurn::Assistant(a) if a.id == turn_id))
+                    && let Some(existing) =
+                        a.tool_invocations.iter_mut().find(|r| r.call_id == call_id)
+                {
+                    if existing.output.len() < 64 * 1024 {
+                        existing.output.push_str(&chunk);
+                    }
+                    self.auto_scroll_chat = true;
+                }
+            }
             CoreEvent::ApprovalRequired(req) => {
                 self.pending_approvals.push(req);
                 self.auto_scroll_chat = true;
@@ -460,6 +507,7 @@ impl NcxAgentApp {
                 meta,
                 interrupted,
                 touched_files,
+                files_changed,
             } => {
                 self.pending_approvals.clear();
                 if self.active_conversation.id == conversation_id {
@@ -471,10 +519,25 @@ impl NcxAgentApp {
                         a.usage = usage;
                         a.meta = meta;
                         a.interrupted = interrupted;
+                        a.files_changed = files_changed;
                     }
                     for f in touched_files {
                         self.active_conversation.record_touched_file(&f);
                     }
+                }
+            }
+            CoreEvent::QueuedPromptsUpdated(items) => {
+                self.queued_prompts = items;
+            }
+            CoreEvent::TurnReverted { turn_id, .. } => {
+                if let Some(ConversationTurn::Assistant(a)) = self
+                    .active_conversation
+                    .turns
+                    .iter_mut()
+                    .find(|t| matches!(t, ConversationTurn::Assistant(a) if a.id == turn_id))
+                    && let Some(fc) = a.files_changed.as_mut()
+                {
+                    fc.reverted = true;
                 }
             }
             CoreEvent::SkillsLoaded(skills) => {
@@ -557,8 +620,48 @@ impl NcxAgentApp {
 impl eframe::App for NcxAgentApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
-        if self.show_settings_modal && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.show_settings_modal = false;
+
+        // Global Antigravity-style keyboard shortcuts
+        let (esc, ctrl_k, ctrl_n, ctrl_comma, ctrl_b, ctrl_l) = ctx.input(|i| {
+            let cmd = i.modifiers.ctrl || i.modifiers.command;
+            (
+                i.key_pressed(egui::Key::Escape),
+                cmd && i.key_pressed(egui::Key::K),
+                cmd && i.key_pressed(egui::Key::N),
+                cmd && i.key_pressed(egui::Key::Comma),
+                cmd && i.key_pressed(egui::Key::B),
+                cmd && i.key_pressed(egui::Key::L),
+            )
+        });
+
+        if esc {
+            if self.show_command_palette {
+                self.show_command_palette = false;
+            } else if self.show_settings_modal {
+                self.show_settings_modal = false;
+            } else if self.show_model_picker {
+                self.show_model_picker = false;
+            } else if self.editing_turn.is_some() {
+                self.editing_turn = None;
+            }
+        }
+        if ctrl_k {
+            self.show_command_palette = !self.show_command_palette;
+            self.command_palette_query.clear();
+        }
+        if ctrl_n {
+            self.active_tab = ActiveTab::Chat;
+            self.send(UiCommand::NewConversation);
+        }
+        if ctrl_comma {
+            self.open_settings(SettingsTab::General);
+        }
+        if ctrl_b {
+            self.sidebar_collapsed = !self.sidebar_collapsed;
+        }
+        if ctrl_l {
+            self.active_tab = ActiveTab::Chat;
+            self.focus_composer_requested = true;
         }
     }
 
@@ -639,6 +742,11 @@ impl eframe::App for NcxAgentApp {
         // Antigravity-style Two-Column Floating Settings Modal Overlay
         if self.show_settings_modal {
             views::settings::show_modal(self, &ctx);
+        }
+
+        // Global Ctrl+K Command Palette Overlay
+        if self.show_command_palette {
+            views::chat::render_command_palette_modal(self, &ctx);
         }
 
         self.render_toasts(&ctx);

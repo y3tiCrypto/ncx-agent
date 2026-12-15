@@ -8,6 +8,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::agent::checkpoint::{CheckpointStore, FilesChangedSummary};
 use crate::agent::conversation::{Conversation, ToolInvocationRecord, ToolStatus};
 use crate::config::{AgentMode, ApprovalPolicy, InferenceDefaults};
 use crate::error::{NcxError, Result};
@@ -17,11 +18,14 @@ use crate::ncx::types::{
     ChatCompletionRequest, ChatMessage, ChatStreamEvent, FunctionCall, ResponseMeta, TokenUsage,
     ToolCall, ToolDefinition,
 };
+use crate::security::command_guard::OutputChunkCallback;
 use crate::security::{
     ApprovalDecision, ApprovalRequest, PolicyVerdict, RiskLevel, evaluate_tool_policy,
 };
 use crate::skills::{SkillSummary, format_skills_for_prompt};
-use crate::tools::{builtin_tool_definitions, execute_builtin_tool, prepare_builtin_approval};
+use crate::tools::{
+    builtin_tool_definitions, execute_builtin_tool_with_hooks, prepare_builtin_approval,
+};
 
 /// Coalescing window for streaming token deltas (~60fps frame boundary).
 const DELTA_COALESCE_MS: u64 = 16;
@@ -110,6 +114,7 @@ impl ApprovalBroker {
 pub trait AgentEventSink: Send + Sync {
     fn on_stream_delta(&self, turn_id: Uuid, content: String, reasoning: String);
     fn on_tool_update(&self, turn_id: Uuid, record: ToolInvocationRecord);
+    fn on_tool_output_delta(&self, _turn_id: Uuid, _call_id: &str, _chunk: &str) {}
     fn on_approval_required(&self, request: ApprovalRequest);
 }
 
@@ -133,6 +138,7 @@ pub struct AgentTurnResult {
     pub meta: Option<ResponseMeta>,
     pub interrupted: bool,
     pub touched_files: Vec<String>,
+    pub files_changed: Option<FilesChangedSummary>,
 }
 
 /// Executes one complete multi-turn agentic loop (streaming LLM + gated tools + MCP).
@@ -142,11 +148,12 @@ pub async fn run_agent_turn(
     mcp: &Arc<tokio::sync::RwLock<McpManager>>,
     approvals: &Arc<ApprovalBroker>,
     session_approved_tools: &Arc<Mutex<HashSet<String>>>,
+    checkpoints: &Arc<CheckpointStore>,
     conversation: &Conversation,
     turn_id: Uuid,
     cfg: &AgentTurnConfig,
     cancel: &CancellationToken,
-    sink: &dyn AgentEventSink,
+    sink: Arc<dyn AgentEventSink>,
 ) -> Result<AgentTurnResult> {
     let system_prompt = build_system_prompt(cfg);
     let mut messages = conversation.to_openai_messages(&system_prompt, cfg.supports_system_role);
@@ -158,6 +165,7 @@ pub async fn run_agent_turn(
     let mut total_reasoning = String::with_capacity(1024);
     let mut all_tool_records: Vec<ToolInvocationRecord> = Vec::new();
     let mut touched_files: Vec<String> = Vec::new();
+    let mut files_changed = FilesChangedSummary::default();
     let mut cumulative_usage = TokenUsage::default();
     let mut saw_usage = false;
     let mut last_meta: Option<ResponseMeta> = None;
@@ -314,10 +322,12 @@ pub async fn run_agent_turn(
                 mcp,
                 approvals,
                 session_approved_tools,
+                checkpoints,
                 turn_id,
                 cancel,
-                sink,
+                &sink,
                 &mut touched_files,
+                &mut files_changed,
             )
             .await;
 
@@ -342,6 +352,11 @@ pub async fn run_agent_turn(
         meta: last_meta,
         interrupted,
         touched_files,
+        files_changed: if files_changed.is_empty() {
+            None
+        } else {
+            Some(files_changed)
+        },
     })
 }
 
@@ -352,10 +367,12 @@ async fn execute_single_tool_call(
     mcp: &Arc<tokio::sync::RwLock<McpManager>>,
     approvals: &Arc<ApprovalBroker>,
     session_approved_tools: &Arc<Mutex<HashSet<String>>>,
+    checkpoints: &Arc<CheckpointStore>,
     turn_id: Uuid,
     cancel: &CancellationToken,
-    sink: &dyn AgentEventSink,
+    sink: &Arc<dyn AgentEventSink>,
     touched_files: &mut Vec<String>,
+    files_changed: &mut FilesChangedSummary,
 ) -> (ToolInvocationRecord, ChatMessage) {
     let start = Instant::now();
     let parsed_args: Value = match serde_json::from_str(&call.function.arguments) {
@@ -562,12 +579,23 @@ async fn execute_single_tool_call(
             Err(e) => Err(e),
         }
     } else if let Some(ws) = cfg.workspace_path.as_deref() {
-        execute_builtin_tool(
+        let stream_cb: Option<OutputChunkCallback> = if call.function.name == "run_command" {
+            let sink_c = Arc::clone(sink);
+            let call_id_c = call.id.clone();
+            Some(Arc::new(move |chunk: &str| {
+                sink_c.on_tool_output_delta(turn_id, &call_id_c, chunk);
+            }))
+        } else {
+            None
+        };
+        execute_builtin_tool_with_hooks(
             ws,
             &call.function.name,
             &parsed_args,
             cfg.inference.command_timeout_secs,
             cancel,
+            stream_cb,
+            Some((Arc::clone(checkpoints), turn_id)),
         )
         .await
         .map(|o| (o.output, o.touched_path, o.diff_preview, o.is_error))
@@ -578,10 +606,16 @@ async fn execute_single_tool_call(
     record.duration_ms = start.elapsed().as_millis() as u64;
     match exec_result {
         Ok((output, touched, diff, is_err)) => {
-            if let Some(p) = touched
-                && !touched_files.iter().any(|x| x == &p)
-            {
-                touched_files.push(p);
+            if let Some(p) = touched {
+                if !touched_files.iter().any(|x| x == &p) {
+                    touched_files.push(p.clone());
+                }
+                if !is_err
+                    && matches!(call.function.name.as_str(), "write_file" | "edit_file")
+                    && let Some(ref d) = diff
+                {
+                    files_changed.record_diff(p, d.clone());
+                }
             }
             if diff.is_some() {
                 record.diff_preview = diff;

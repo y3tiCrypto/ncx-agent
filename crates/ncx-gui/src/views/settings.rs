@@ -556,6 +556,41 @@ fn render_general_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut boo
             },
         );
     });
+
+    ui.add_space(18.0);
+    ui.label(
+        RichText::new("Keyboard Shortcuts")
+            .size(13.0)
+            .strong()
+            .color(p.text_primary),
+    );
+    ui.add_space(6.0);
+
+    grouped_settings_box(ui, &p, |ui| {
+        for (idx, (label, keys)) in [
+            ("Command Palette", "Ctrl+K"),
+            ("New Conversation", "Ctrl+N"),
+            ("Open Settings", "Ctrl+,"),
+            ("Toggle Sidebar", "Ctrl+B"),
+            ("Focus Composer", "Ctrl+L"),
+            ("Dismiss Modal / Overlay", "Esc"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if idx > 0 {
+                ui.add_space(5.0);
+                hairline_divider(ui, &p);
+                ui.add_space(5.0);
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).size(12.5).color(p.text_secondary));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    pill_badge(ui, keys, p.bg_elevated, p.text_primary);
+                });
+            });
+        }
+    });
 }
 
 fn render_connection_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool) {

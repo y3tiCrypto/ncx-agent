@@ -1,14 +1,16 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
-use egui_commonmark::CommonMarkViewer;
 use ncx_core::{
     AgentMode, ApprovalDecision, ConversationTurn, ReasoningEffort, RiskLevel, ToolStatus,
     UiCommand,
 };
+use uuid::Uuid;
 
 use crate::app::{ActiveTab, NcxAgentApp, SettingsTab};
-use crate::icons::{Icon, draw_icon_in_rect, paint_icon};
+use crate::highlight::render_rich_markdown;
+use crate::icons::{Icon, draw_icon_in_rect, icon_button, paint_icon};
 use crate::theme::{
     format_ctx_short, format_tokens_short, pill_badge, render_diff_block, status_dot,
 };
@@ -37,6 +39,7 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
                     render_pending_approval_card(app, ui);
+                    render_queued_messages_tray(app, ui, col_w);
                     render_floating_composer(app, ui, col_w);
                 });
             });
@@ -188,19 +191,91 @@ fn render_empty_hero(
 fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Option<String>) {
     let p = app.palette;
     let is_streaming = app.status_snap.is_streaming;
+    let mut copy_action: Option<(String, String)> = None;
+    let mut revert_turn_id: Option<Uuid> = None;
+    let mut toggle_review_id: Option<Uuid> = None;
+    let mut cancel_running_cmd = false;
+    let mut start_edit_turn: Option<(usize, String)> = None;
+    let mut commit_fork: Option<(usize, String)> = None;
+    let mut cancel_edit = false;
+    let copied_active = app.copied_tag.as_ref().map(|(k, _)| k.clone());
 
-    for turn in &app.active_conversation.turns {
+    for (turn_idx, turn) in app.active_conversation.turns.iter().enumerate() {
         match turn {
             ConversationTurn::User { content, .. } => {
-                // Antigravity subtle rounded user prompt card (no bright blue tint)
+                let is_editing_this =
+                    matches!(&app.editing_turn, Some((idx, _)) if *idx == turn_idx);
                 Frame::NONE
                     .fill(p.bg_user_bubble)
-                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .stroke(Stroke::new(
+                        1.0,
+                        if is_editing_this {
+                            p.accent
+                        } else {
+                            p.border_subtle
+                        },
+                    ))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         ui.set_width((ui.available_width() - 28.0).max(120.0));
-                        ui.label(RichText::new(content).size(13.5).color(p.text_primary));
+                        if is_editing_this {
+                            if let Some((_, draft)) = &mut app.editing_turn {
+                                ui.add(
+                                    egui::TextEdit::multiline(draft)
+                                        .desired_rows(2)
+                                        .desired_width(ui.available_width())
+                                        .frame(Frame::NONE),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    let save_btn = egui::Button::new(
+                                        RichText::new("Save & Fork")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(p.accent)
+                                    .corner_radius(CornerRadius::same(7));
+                                    if ui.add(save_btn).clicked() && !draft.trim().is_empty() {
+                                        commit_fork = Some((turn_idx, draft.clone()));
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        cancel_edit = true;
+                                    }
+                                });
+                            }
+                        } else {
+                            ui.horizontal(|ui| {
+                                let text_w = (ui.available_width() - 28.0).max(120.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(text_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(content).size(13.5).color(p.text_primary),
+                                        );
+                                    },
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::TOP),
+                                    |ui| {
+                                        if icon_button(
+                                            ui,
+                                            Icon::Edit,
+                                            12.0,
+                                            p.text_muted,
+                                            p.bg_hover,
+                                            "Edit & fork conversation from this prompt",
+                                        )
+                                        .clicked()
+                                        {
+                                            start_edit_turn = Some((turn_idx, content.clone()));
+                                        }
+                                    },
+                                );
+                            });
+                        }
                     });
                 ui.add_space(16.0);
             }
@@ -231,7 +306,7 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                     ui.add_space(6.0);
                 }
 
-                // Compact hairline tool cards
+                // Compact hairline tool cards (with live streaming shell output + Stop button!)
                 for inv in &a.tool_invocations {
                     let (status_str, status_col) = match inv.status {
                         ToolStatus::PendingApproval => ("Approval Needed", p.warning),
@@ -240,9 +315,18 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                         ToolStatus::Rejected => ("Rejected", p.warning),
                         ToolStatus::Failed => ("Failed", p.danger),
                     };
+                    let is_running_cmd =
+                        inv.status == ToolStatus::Running && inv.tool_name == "run_command";
                     Frame::NONE
                         .fill(p.bg_surface)
-                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .stroke(Stroke::new(
+                            1.0,
+                            if is_running_cmd {
+                                p.accent_card_border
+                            } else {
+                                p.border_subtle
+                            },
+                        ))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
@@ -263,6 +347,19 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
+                                        if is_running_cmd {
+                                            let stop = egui::Button::new(
+                                                RichText::new("Stop")
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(p.danger)
+                                            .corner_radius(CornerRadius::same(6));
+                                            if ui.add(stop).clicked() {
+                                                cancel_running_cmd = true;
+                                            }
+                                        }
                                         if inv.duration_ms > 0 {
                                             ui.label(
                                                 RichText::new(format!("{}ms", inv.duration_ms))
@@ -284,7 +381,34 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                                 render_diff_block(ui, &p, diff);
                             }
 
-                            if !inv.output.is_empty() {
+                            if is_running_cmd {
+                                ui.add_space(6.0);
+                                Frame::NONE
+                                    .fill(p.bg_code)
+                                    .stroke(Stroke::new(1.0, p.border_subtle))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.set_width((ui.available_width() - 16.0).max(120.0));
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(("live_cmd", a.id, &inv.call_id))
+                                            .max_height(180.0)
+                                            .stick_to_bottom(true)
+                                            .show(ui, |ui| {
+                                                let body = if inv.output.is_empty() {
+                                                    "Running command..."
+                                                } else {
+                                                    inv.output.as_str()
+                                                };
+                                                ui.label(
+                                                    RichText::new(body)
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(p.text_secondary),
+                                                );
+                                            });
+                                    });
+                            } else if !inv.output.is_empty() {
                                 egui::CollapsingHeader::new(
                                     RichText::new("Output").size(11.5).color(p.text_muted),
                                 )
@@ -311,11 +435,17 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                     ui.add_space(8.0);
                 }
 
-                // Assistant Markdown directly on canvas
+                // Assistant Markdown with zero-CVE syntax-highlighted copyable code cards
                 if !a.content.is_empty() {
-                    ui.push_id(("md", a.id), |ui| {
-                        CommonMarkViewer::new().show(ui, &mut app.markdown_cache, &a.content);
-                    });
+                    render_rich_markdown(
+                        ui,
+                        &mut app.markdown_cache,
+                        &p,
+                        a.id,
+                        &a.content,
+                        copied_active.as_deref(),
+                        &mut copy_action,
+                    );
                 } else if is_streaming {
                     ui.horizontal(|ui| {
                         status_dot(ui, p.accent);
@@ -327,7 +457,127 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                     });
                 }
 
-                // Quiet Antigravity metadata footer line
+                // Antigravity-style "N files changed +A -B  [Review] [Revert]" checkpoint bar
+                if let Some(fc) = &a.files_changed
+                    && !fc.is_empty()
+                {
+                    ui.add_space(8.0);
+                    let review_open = app.expanded_review_turns.contains(&a.id);
+                    Frame::NONE
+                        .fill(p.bg_surface)
+                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 24.0).max(160.0));
+                            ui.horizontal(|ui| {
+                                let plural = if fc.files.len() == 1 { "file" } else { "files" };
+                                ui.label(
+                                    RichText::new(format!("{} {plural} changed", fc.files.len()))
+                                        .size(12.0)
+                                        .color(p.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(format!("+{}", fc.total_added))
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(p.success),
+                                );
+                                ui.label(
+                                    RichText::new(format!("-{}", fc.total_removed))
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(p.danger),
+                                );
+                                if fc.reverted {
+                                    pill_badge(ui, "Reverted", p.bg_elevated, p.warning);
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let rev_btn = egui::Button::new(
+                                            RichText::new(if review_open {
+                                                "Hide Diffs"
+                                            } else {
+                                                "Review"
+                                            })
+                                            .size(11.5)
+                                            .color(p.text_primary),
+                                        )
+                                        .fill(p.bg_elevated)
+                                        .stroke(Stroke::new(1.0, p.border_subtle))
+                                        .corner_radius(CornerRadius::same(6));
+                                        if ui.add(rev_btn).clicked() {
+                                            toggle_review_id = Some(a.id);
+                                        }
+
+                                        if !fc.reverted {
+                                            let undo_resp = Frame::NONE
+                                                .fill(p.bg_elevated)
+                                                .stroke(Stroke::new(1.0, p.border_subtle))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .inner_margin(Margin::symmetric(8, 3))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        ui.label(
+                                                            RichText::new("Revert")
+                                                                .size(11.5)
+                                                                .color(p.warning),
+                                                        );
+                                                        paint_icon(ui, Icon::Undo, 11.0, p.warning);
+                                                    });
+                                                })
+                                                .response;
+                                            if ui
+                                                .interact(
+                                                    undo_resp.rect,
+                                                    ui.make_persistent_id(("revert_btn", a.id)),
+                                                    egui::Sense::click(),
+                                                )
+                                                .on_hover_text(
+                                                    "Restore all files modified in this turn",
+                                                )
+                                                .clicked()
+                                            {
+                                                revert_turn_id = Some(a.id);
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+
+                            if review_open {
+                                for fstat in &fc.files {
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&fstat.rel_path)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(p.text_secondary),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("+{}", fstat.lines_added))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.success),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("-{}", fstat.lines_removed))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.danger),
+                                        );
+                                    });
+                                    render_diff_block(ui, &p, &fstat.diff);
+                                }
+                            }
+                        });
+                }
+
+                // Quiet Antigravity metadata footer line + one-click Copy message
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     let short_model = a.model_id.rsplit('/').next().unwrap_or(&a.model_id);
@@ -368,6 +618,24 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                     {
                         *receipt_to_lookup = Some(meta.request_id.clone());
                     }
+                    if !a.content.is_empty() {
+                        let msg_key = format!("msg_{}", a.id);
+                        let is_copied = copied_active.as_deref() == Some(msg_key.as_str());
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if is_copied { "· Copied" } else { "· Copy" })
+                                        .size(11.0)
+                                        .color(if is_copied { p.success } else { p.text_muted }),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Copy assistant response")
+                            .clicked()
+                        {
+                            copy_action = Some((msg_key, a.content.clone()));
+                        }
+                    }
                 });
                 ui.add_space(18.0);
             }
@@ -383,6 +651,119 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                 ui.add_space(10.0);
             }
         }
+    }
+
+    if let Some((tag, text)) = copy_action {
+        ui.ctx().copy_text(text);
+        app.copied_tag = Some((tag, Instant::now()));
+    }
+    if cancel_running_cmd {
+        app.send(UiCommand::CancelActiveTurn);
+    }
+    if let Some(tid) = toggle_review_id
+        && !app.expanded_review_turns.remove(&tid)
+    {
+        app.expanded_review_turns.insert(tid);
+    }
+    if let Some(tid) = revert_turn_id {
+        app.send(UiCommand::RevertTurn(tid));
+    }
+    if let Some((idx, content)) = start_edit_turn {
+        app.editing_turn = Some((idx, content));
+    }
+    if cancel_edit {
+        app.editing_turn = None;
+    }
+    if let Some((idx, edited)) = commit_fork {
+        app.editing_turn = None;
+        app.send(UiCommand::ForkFromTurn {
+            turn_index: idx,
+            edited_prompt: edited,
+        });
+    }
+}
+
+fn render_queued_messages_tray(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
+    if app.queued_prompts.is_empty() {
+        return;
+    }
+    let p = app.palette;
+    let mut remove_id: Option<Uuid> = None;
+    let mut send_now_id: Option<Uuid> = None;
+
+    Frame::NONE
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.0, p.border_subtle))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width((col_w - 24.0).max(180.0));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Queued Messages")
+                        .size(12.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                pill_badge(
+                    ui,
+                    &app.queued_prompts.len().to_string(),
+                    p.bg_elevated,
+                    p.accent,
+                );
+                ui.label(
+                    RichText::new("Will send automatically when the active turn finishes")
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+            });
+            ui.add_space(6.0);
+            for item in &app.queued_prompts {
+                ui.horizontal(|ui| {
+                    let preview = item.content.lines().next().unwrap_or(&item.content);
+                    let snippet: String = preview.chars().take(88).collect();
+                    let label_txt = if preview.chars().count() > 88 {
+                        format!("{snippet}...")
+                    } else {
+                        snippet
+                    };
+                    ui.label(RichText::new(label_txt).size(12.0).color(p.text_secondary));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(
+                            ui,
+                            Icon::Trash,
+                            12.0,
+                            p.text_muted,
+                            p.bg_hover,
+                            "Remove queued message",
+                        )
+                        .clicked()
+                        {
+                            remove_id = Some(item.id);
+                        }
+                        if icon_button(
+                            ui,
+                            Icon::ArrowUp,
+                            12.0,
+                            p.accent,
+                            p.bg_hover,
+                            "Interrupt active turn and send now",
+                        )
+                        .clicked()
+                        {
+                            send_now_id = Some(item.id);
+                        }
+                    });
+                });
+            }
+        });
+    ui.add_space(8.0);
+
+    if let Some(id) = remove_id {
+        app.send(UiCommand::RemoveQueuedPrompt(id));
+    }
+    if let Some(id) = send_now_id {
+        app.send(UiCommand::SendQueuedNow(id));
     }
 }
 
@@ -537,10 +918,12 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                 }
             });
 
-            let hint = if app.config.send_with_ctrl_enter {
-                "Ask anything, / for actions (Ctrl+Enter to send)"
+            let hint = if is_streaming {
+                "Type a follow-up to queue while NCX is streaming..."
+            } else if app.config.send_with_ctrl_enter {
+                "Ask anything, / for actions, Ctrl+K for commands (Ctrl+Enter to send)"
             } else {
-                "Ask anything, / for actions"
+                "Ask anything, / for actions, Ctrl+K for commands"
             };
 
             let resp = ui.add(
@@ -550,9 +933,13 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                     .desired_width(ui.available_width())
                     .frame(Frame::NONE),
             );
+            if app.focus_composer_requested {
+                resp.request_focus();
+                app.focus_composer_requested = false;
+            }
 
             let mut trigger_send = false;
-            if resp.has_focus() && send_hotkey && !is_streaming {
+            if resp.has_focus() && send_hotkey {
                 if !app.config.send_with_ctrl_enter {
                     while app.composer_text.ends_with('\n') || app.composer_text.ends_with('\r') {
                         app.composer_text.pop();
@@ -750,11 +1137,15 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                 let prompt = std::mem::take(&mut app.composer_text);
                 let trimmed = prompt.trim().to_owned();
                 if !trimmed.is_empty() {
-                    if !trimmed.starts_with('/') {
-                        app.active_conversation.push_user(trimmed.clone());
-                        app.auto_scroll_chat = true;
+                    if is_streaming && !trimmed.starts_with('/') {
+                        app.send(UiCommand::QueuePrompt(trimmed));
+                    } else {
+                        if !trimmed.starts_with('/') {
+                            app.active_conversation.push_user(trimmed.clone());
+                            app.auto_scroll_chat = true;
+                        }
+                        app.send(UiCommand::SendPrompt(trimmed));
                     }
-                    app.send(UiCommand::SendPrompt(trimmed));
                 }
             }
         });
@@ -917,5 +1308,171 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
         app.config.selected_model_id = Some(model_id);
         app.show_model_picker = false;
         app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
+    }
+}
+
+/// Global Antigravity-style `Ctrl+K` Command Palette overlay.
+pub fn render_command_palette_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
+    let p = app.palette;
+    let screen = ctx.content_rect();
+    let mut close = false;
+
+    egui::Area::new(egui::Id::NULL.with("ncx_cmd_palette_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+            if resp.clicked() {
+                close = true;
+            }
+        });
+
+    let pal_w = 520.0_f32.min(screen.width() - 40.0);
+    let pal_pos = egui::pos2(screen.center().x - pal_w * 0.5, screen.top() + 92.0);
+    let mut chosen_action: Option<&'static str> = None;
+
+    egui::Area::new(egui::Id::NULL.with("ncx_cmd_palette"))
+        .order(egui::Order::Middle)
+        .fixed_pos(pal_pos)
+        .show(ctx, |ui| {
+            Frame::NONE
+                .fill(p.bg_surface)
+                .stroke(Stroke::new(1.0, p.border_strong))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(pal_w - 24.0);
+                    Frame::NONE
+                        .fill(p.bg_code)
+                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                paint_icon(ui, Icon::Search, 13.0, p.text_muted);
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut app.command_palette_query)
+                                        .hint_text("Type a command...")
+                                        .frame(Frame::NONE)
+                                        .desired_width(ui.available_width()),
+                                );
+                                resp.request_focus();
+                            });
+                        });
+
+                    ui.add_space(8.0);
+
+                    let actions: &[(&'static str, &'static str, &'static str)] = &[
+                        ("new_chat", "New Conversation", "Ctrl+N"),
+                        ("switch_model", "Switch Live NCX Model...", ""),
+                        ("open_settings", "Open Settings", "Ctrl+,"),
+                        ("open_connection", "Configure NCX Cloud / On-Prem", ""),
+                        ("toggle_theme", "Toggle Dark / Light Theme", ""),
+                        ("open_usage", "Open Usage, Billing & Fleet Telemetry", ""),
+                        ("open_skills", "Open Skills (SKILL.md)", ""),
+                        ("open_mcp", "Open MCP Servers", ""),
+                        ("toggle_sidebar", "Toggle Sidebar", "Ctrl+B"),
+                        ("toggle_inspector", "Toggle Context Inspector", ""),
+                        ("compact_chat", "Compact Conversation Memory", "/compact"),
+                        ("mode_agent", "Switch to Agent Mode", "/agent"),
+                        ("mode_plan", "Switch to Plan (Read-Only) Mode", "/plan"),
+                        ("mode_chat", "Switch to Direct Chat Mode", "/chat"),
+                    ];
+
+                    let q = app.command_palette_query.trim().to_ascii_lowercase();
+                    let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                    let mut first_id: Option<&'static str> = None;
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("cmd_pal_list")
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for &(id, label, shortcut) in actions {
+                                if !q.is_empty() && !label.to_ascii_lowercase().contains(&q) {
+                                    continue;
+                                }
+                                if first_id.is_none() {
+                                    first_id = Some(id);
+                                }
+                                let row_w = ui.available_width();
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(row_w, 30.0),
+                                    egui::Sense::click(),
+                                );
+                                if resp.hovered() || first_id == Some(id) && !q.is_empty() {
+                                    ui.painter().rect_filled(rect, 7.0, p.bg_active_row);
+                                }
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 10.0, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    label,
+                                    egui::FontId::proportional(13.0),
+                                    p.text_primary,
+                                );
+                                if !shortcut.is_empty() {
+                                    ui.painter().text(
+                                        egui::pos2(rect.right() - 10.0, rect.center().y),
+                                        egui::Align2::RIGHT_CENTER,
+                                        shortcut,
+                                        egui::FontId::monospace(11.0),
+                                        p.text_muted,
+                                    );
+                                }
+                                if resp.clicked() {
+                                    chosen_action = Some(id);
+                                }
+                            }
+                        });
+
+                    if enter_pressed && chosen_action.is_none() {
+                        chosen_action = first_id;
+                    }
+                });
+        });
+
+    if let Some(act) = chosen_action {
+        close = true;
+        match act {
+            "new_chat" => {
+                app.active_tab = ActiveTab::Chat;
+                app.send(UiCommand::NewConversation);
+            }
+            "switch_model" => {
+                app.active_tab = ActiveTab::Chat;
+                app.show_model_picker = true;
+            }
+            "open_settings" => app.open_settings(SettingsTab::General),
+            "open_connection" => app.open_settings(SettingsTab::Connection),
+            "toggle_theme" => app.toggle_theme(ctx),
+            "open_usage" => app.open_usage_and_fetch(),
+            "open_skills" => app.active_tab = ActiveTab::Skills,
+            "open_mcp" => app.active_tab = ActiveTab::Mcp,
+            "toggle_sidebar" => app.sidebar_collapsed = !app.sidebar_collapsed,
+            "toggle_inspector" => {
+                app.config.show_inspector = !app.config.show_inspector;
+                app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
+            }
+            "compact_chat" => app.send(UiCommand::CompactConversation),
+            "mode_agent" => {
+                app.config.agent_mode = AgentMode::Agent;
+                app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
+            }
+            "mode_plan" => {
+                app.config.agent_mode = AgentMode::Plan;
+                app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
+            }
+            "mode_chat" => {
+                app.config.agent_mode = AgentMode::Chat;
+                app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
+            }
+            _ => {}
+        }
+    }
+
+    if close {
+        app.show_command_palette = false;
+        app.command_palette_query.clear();
     }
 }

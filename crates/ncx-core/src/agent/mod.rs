@@ -1,6 +1,10 @@
+pub mod checkpoint;
 pub mod conversation;
 pub mod harness;
 
+pub use checkpoint::{
+    CheckpointStore, FileChangeStat, FilesChangedSummary, compute_diff_line_stats,
+};
 pub use conversation::{
     AssistantTurn, Conversation, ConversationSummary, ConversationTurn, SessionUsageTotals,
     ToolInvocationRecord, ToolStatus,

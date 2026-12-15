@@ -16,9 +16,9 @@ pub mod tools;
 pub mod vault;
 
 pub use agent::{
-    AgentEventSink, AgentTurnConfig, ApprovalBroker, AssistantTurn, Conversation,
-    ConversationSummary, ConversationTurn, SessionUsageTotals, SlashCommand, ToolInvocationRecord,
-    ToolStatus, parse_slash_command, run_agent_turn,
+    AgentEventSink, AgentTurnConfig, ApprovalBroker, AssistantTurn, CheckpointStore, Conversation,
+    ConversationSummary, ConversationTurn, FileChangeStat, FilesChangedSummary, SessionUsageTotals,
+    SlashCommand, ToolInvocationRecord, ToolStatus, parse_slash_command, run_agent_turn,
 };
 pub use config::{
     AgentMode, AppConfig, ApprovalPolicy, ConnectionProfile, InferenceDefaults, McpServerConfig,
@@ -34,7 +34,9 @@ pub use ncx::{
     PlatformStatusResponse, ReceiptLookup, ResponseMeta, StatsMetricsResponse, TokenUsage,
     ToolCall, ToolDefinition, UsageQuery, UsageReport,
 };
-pub use runtime::{ConnectionStatusSnapshot, CoreEvent, NcxRuntime, ToastLevel, UiCommand};
+pub use runtime::{
+    ConnectionStatusSnapshot, CoreEvent, NcxRuntime, QueuedPrompt, ToastLevel, UiCommand,
+};
 pub use security::{
     ApprovalDecision, ApprovalRequest, CommandAssessment, CommandOutput, PolicyVerdict, RiskLevel,
     WorkspacePathGuard, evaluate_tool_policy,

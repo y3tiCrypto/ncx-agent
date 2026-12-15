@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
@@ -9,11 +10,11 @@ use similar::TextDiff;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::agent::checkpoint::CheckpointStore;
 use crate::error::{NcxError, Result};
 use crate::ncx::types::ToolDefinition;
-use crate::security::{
-    ApprovalRequest, RiskLevel, WorkspacePathGuard, classify_command, run_sandboxed_command,
-};
+use crate::security::command_guard::{OutputChunkCallback, run_sandboxed_command_streaming};
+use crate::security::{ApprovalRequest, RiskLevel, WorkspacePathGuard, classify_command};
 
 const MAX_READ_BYTES: usize = 512 * 1024;
 const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
@@ -279,6 +280,29 @@ pub async fn execute_builtin_tool(
     default_cmd_timeout_secs: u64,
     cancel: &CancellationToken,
 ) -> Result<ToolExecutionOutcome> {
+    execute_builtin_tool_with_hooks(
+        workspace_root,
+        tool_name,
+        args,
+        default_cmd_timeout_secs,
+        cancel,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Executes a built-in workspace tool with optional live command streaming and pre-mutation
+/// file checkpoint capture for one-click turn revert.
+pub async fn execute_builtin_tool_with_hooks(
+    workspace_root: &Path,
+    tool_name: &str,
+    args: &Value,
+    default_cmd_timeout_secs: u64,
+    cancel: &CancellationToken,
+    on_command_chunk: Option<OutputChunkCallback>,
+    checkpoint_ctx: Option<(Arc<CheckpointStore>, Uuid)>,
+) -> Result<ToolExecutionOutcome> {
     if tool_name == "run_command" {
         let command = req_str(args, "command")?;
         let timeout = args
@@ -286,7 +310,14 @@ pub async fn execute_builtin_tool(
             .and_then(Value::as_u64)
             .unwrap_or(default_cmd_timeout_secs);
         let guard = WorkspacePathGuard::new(workspace_root)?;
-        let out = run_sandboxed_command(guard.root(), command, timeout, cancel).await?;
+        let out = run_sandboxed_command_streaming(
+            guard.root(),
+            command,
+            timeout,
+            cancel,
+            on_command_chunk,
+        )
+        .await?;
 
         let mut text = String::with_capacity(512);
         text.push_str(&format!(
@@ -321,12 +352,13 @@ pub async fn execute_builtin_tool(
 
     tokio::task::spawn_blocking(move || {
         let guard = WorkspacePathGuard::new(&root)?;
+        let ckpt_ref = checkpoint_ctx.as_ref().map(|(s, tid)| (s.as_ref(), *tid));
         match name.as_str() {
             "read_file" => exec_read_file(&guard, &args_owned),
             "list_dir" => exec_list_dir(&guard, &args_owned),
             "search_files" => exec_search_files(&guard, &args_owned),
-            "write_file" => exec_write_file(&guard, &args_owned),
-            "edit_file" => exec_edit_file(&guard, &args_owned),
+            "write_file" => exec_write_file(&guard, &args_owned, ckpt_ref),
+            "edit_file" => exec_edit_file(&guard, &args_owned, ckpt_ref),
             other => Err(NcxError::Tool(format!("unknown built-in tool '{other}'"))),
         }
     })
@@ -492,7 +524,11 @@ fn exec_search_files(guard: &WorkspacePathGuard, args: &Value) -> Result<ToolExe
     })
 }
 
-fn exec_write_file(guard: &WorkspacePathGuard, args: &Value) -> Result<ToolExecutionOutcome> {
+fn exec_write_file(
+    guard: &WorkspacePathGuard,
+    args: &Value,
+    ckpt: Option<(&CheckpointStore, Uuid)>,
+) -> Result<ToolExecutionOutcome> {
     let path = req_str(args, "path")?;
     let content = req_str(args, "content")?;
     if content.len() > MAX_WRITE_BYTES {
@@ -501,6 +537,9 @@ fn exec_write_file(guard: &WorkspacePathGuard, args: &Value) -> Result<ToolExecu
         )));
     }
     let resolved = guard.resolve_for_write(path)?;
+    if let Some((store, turn_id)) = ckpt {
+        store.capture_before_write(turn_id, path, &resolved);
+    }
     let old = fs::read_to_string(&resolved).unwrap_or_default();
     let diff = unified_diff(path, &old, content);
     write_text_atomic(&resolved, content)?;
@@ -513,7 +552,11 @@ fn exec_write_file(guard: &WorkspacePathGuard, args: &Value) -> Result<ToolExecu
     })
 }
 
-fn exec_edit_file(guard: &WorkspacePathGuard, args: &Value) -> Result<ToolExecutionOutcome> {
+fn exec_edit_file(
+    guard: &WorkspacePathGuard,
+    args: &Value,
+    ckpt: Option<(&CheckpointStore, Uuid)>,
+) -> Result<ToolExecutionOutcome> {
     let path = req_str(args, "path")?;
     let target = req_str(args, "target")?;
     let replacement = req_str(args, "replacement")?;
@@ -526,6 +569,9 @@ fn exec_edit_file(guard: &WorkspacePathGuard, args: &Value) -> Result<ToolExecut
     let old = read_utf8_bounded(&resolved)?;
     let new_text = apply_edit(&old, target, replacement, replace_all)?;
     let diff = unified_diff(path, &old, &new_text);
+    if let Some((store, turn_id)) = ckpt {
+        store.capture_before_write(turn_id, path, &resolved);
+    }
     write_text_atomic(&resolved, &new_text)?;
 
     Ok(ToolExecutionOutcome {

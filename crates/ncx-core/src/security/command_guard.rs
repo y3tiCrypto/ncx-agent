@@ -1,11 +1,17 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
+
+/// Coalescing window for live command stdout/stderr streaming deltas.
+const STREAM_COALESCE_MS: u64 = 50;
+
+pub type OutputChunkCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 use crate::error::{NcxError, Result};
 use crate::security::RiskLevel;
@@ -175,6 +181,18 @@ pub async fn run_sandboxed_command(
     timeout_secs: u64,
     cancel: &CancellationToken,
 ) -> Result<CommandOutput> {
+    run_sandboxed_command_streaming(workspace_root, command, timeout_secs, cancel, None).await
+}
+
+/// Executes an explicitly user-approved shell command while streaming coalesced `stdout`/`stderr`
+/// chunks incrementally to `on_chunk` for live terminal display.
+pub async fn run_sandboxed_command_streaming(
+    workspace_root: &Path,
+    command: &str,
+    timeout_secs: u64,
+    cancel: &CancellationToken,
+    on_chunk: Option<OutputChunkCallback>,
+) -> Result<CommandOutput> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err(NcxError::Tool("command must not be empty".to_owned()));
@@ -216,8 +234,10 @@ pub async fn run_sandboxed_command(
         .ok_or_else(|| NcxError::Tool("failed to capture stderr pipe".to_owned()))?;
 
     let half_cap = MAX_COMMAND_OUTPUT_BYTES / 2;
-    let out_task = tokio::spawn(read_bounded_stream(stdout_pipe, half_cap));
-    let err_task = tokio::spawn(read_bounded_stream(stderr_pipe, half_cap));
+    let out_cb = on_chunk.clone();
+    let err_cb = on_chunk;
+    let out_task = tokio::spawn(read_bounded_stream(stdout_pipe, half_cap, out_cb));
+    let err_task = tokio::spawn(read_bounded_stream(stderr_pipe, half_cap, err_cb));
 
     let status = tokio::select! {
         _ = cancel.cancelled() => {
@@ -261,10 +281,14 @@ pub async fn run_sandboxed_command(
 async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: usize,
+    on_chunk: Option<OutputChunkCallback>,
 ) -> (Vec<u8>, bool) {
     let mut captured = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let mut truncated = false;
+    let mut pending = String::new();
+    let mut last_flush = Instant::now();
+
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) => break,
@@ -273,6 +297,16 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
                     let remaining = max_bytes - captured.len();
                     let take = remaining.min(n);
                     captured.extend_from_slice(&chunk[..take]);
+                    if let Some(cb) = &on_chunk {
+                        pending.push_str(&String::from_utf8_lossy(&chunk[..take]));
+                        if pending.len() >= 1024
+                            || last_flush.elapsed() >= Duration::from_millis(STREAM_COALESCE_MS)
+                        {
+                            cb(&pending);
+                            pending.clear();
+                            last_flush = Instant::now();
+                        }
+                    }
                     if take < n {
                         truncated = true;
                     }
@@ -282,6 +316,11 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
             }
             Err(_) => break,
         }
+    }
+    if !pending.is_empty()
+        && let Some(cb) = &on_chunk
+    {
+        cb(&pending);
     }
     (captured, truncated)
 }
@@ -353,5 +392,30 @@ mod tests {
             .unwrap();
         assert_eq!(out.exit_code, Some(0));
         assert_eq!(out.stdout.trim(), "OK:");
+    }
+
+    #[tokio::test]
+    async fn streams_live_output_chunks() {
+        let dir = std::env::temp_dir();
+        #[cfg(target_os = "windows")]
+        let cmd = "Write-Output 'line-one'; Write-Output 'line-two'";
+        #[cfg(not(target_os = "windows"))]
+        let cmd = "echo line-one; echo line-two";
+
+        let streamed = Arc::new(std::sync::Mutex::new(String::new()));
+        let streamed_clone = Arc::clone(&streamed);
+        let cb: OutputChunkCallback = Arc::new(move |chunk| {
+            if let Ok(mut buf) = streamed_clone.lock() {
+                buf.push_str(chunk);
+            }
+        });
+        let out =
+            run_sandboxed_command_streaming(&dir, cmd, 60, &CancellationToken::new(), Some(cb))
+                .await
+                .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        let combined = streamed.lock().unwrap().clone();
+        assert!(combined.contains("line-one"));
+        assert!(combined.contains("line-two"));
     }
 }

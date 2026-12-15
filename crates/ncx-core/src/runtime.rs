@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,8 +10,9 @@ use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use crate::agent::{
-    AgentEventSink, AgentTurnConfig, ApprovalBroker, Conversation, ConversationSummary,
-    ConversationTurn, SlashCommand, ToolInvocationRecord, parse_slash_command, run_agent_turn,
+    AgentEventSink, AgentTurnConfig, ApprovalBroker, CheckpointStore, Conversation,
+    ConversationSummary, ConversationTurn, FilesChangedSummary, SlashCommand, ToolInvocationRecord,
+    parse_slash_command, run_agent_turn,
 };
 use crate::config::{AppConfig, McpServerConfig};
 use crate::error::{NcxError, Result};
@@ -26,6 +27,12 @@ use crate::skills::{
 };
 use crate::storage::{AppStorage, McpConfigFile};
 use crate::vault::{OsKeyringVault, SecretString, SecretVault};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedPrompt {
+    pub id: Uuid,
+    pub content: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastLevel {
@@ -85,6 +92,14 @@ pub enum UiCommand {
         title: String,
     },
     SendPrompt(String),
+    QueuePrompt(String),
+    RemoveQueuedPrompt(Uuid),
+    SendQueuedNow(Uuid),
+    RevertTurn(Uuid),
+    ForkFromTurn {
+        turn_index: usize,
+        edited_prompt: String,
+    },
     CancelActiveTurn,
     ResolveApproval {
         request_id: Uuid,
@@ -139,6 +154,7 @@ pub enum CoreEvent {
         conversation_id: Uuid,
         turn_id: Uuid,
         model_id: Arc<str>,
+        queued_user_prompt: Option<String>,
     },
     StreamDelta {
         turn_id: Uuid,
@@ -149,6 +165,11 @@ pub enum CoreEvent {
         turn_id: Uuid,
         record: ToolInvocationRecord,
     },
+    ToolOutputDelta {
+        turn_id: Uuid,
+        call_id: String,
+        chunk: String,
+    },
     ApprovalRequired(ApprovalRequest),
     TurnFinished {
         conversation_id: Uuid,
@@ -157,6 +178,12 @@ pub enum CoreEvent {
         meta: Option<ResponseMeta>,
         interrupted: bool,
         touched_files: Vec<String>,
+        files_changed: Option<FilesChangedSummary>,
+    },
+    QueuedPromptsUpdated(Vec<QueuedPrompt>),
+    TurnReverted {
+        turn_id: Uuid,
+        files_restored: usize,
     },
     SkillsLoaded(Vec<SkillSummary>),
     SkillContentLoaded {
@@ -293,6 +320,14 @@ impl AgentEventSink for EventBridge {
         self.emit(CoreEvent::ToolCallUpdated { turn_id, record });
     }
 
+    fn on_tool_output_delta(&self, turn_id: Uuid, call_id: &str, chunk: &str) {
+        self.emit(CoreEvent::ToolOutputDelta {
+            turn_id,
+            call_id: call_id.to_owned(),
+            chunk: chunk.to_owned(),
+        });
+    }
+
     fn on_approval_required(&self, request: ApprovalRequest) {
         self.emit(CoreEvent::ApprovalRequired(request));
     }
@@ -324,6 +359,8 @@ struct BackendActor {
     mcp: Arc<RwLock<McpManager>>,
     approvals: Arc<ApprovalBroker>,
     session_approved_tools: Arc<Mutex<HashSet<String>>>,
+    checkpoints: Arc<CheckpointStore>,
+    queued_prompts: VecDeque<QueuedPrompt>,
     active_turn_cancel: Option<CancellationToken>,
     internal_tx: mpsc::Sender<InternalEvent>,
     internal_rx: mpsc::Receiver<InternalEvent>,
@@ -357,6 +394,8 @@ impl BackendActor {
             mcp,
             approvals: Arc::new(ApprovalBroker::new()),
             session_approved_tools: Arc::new(Mutex::new(HashSet::new())),
+            checkpoints: Arc::new(CheckpointStore::new()),
+            queued_prompts: VecDeque::new(),
             active_turn_cancel: None,
             internal_tx,
             internal_rx,
@@ -453,12 +492,14 @@ impl BackendActor {
                                 a.usage = outcome.usage.clone();
                                 a.meta = outcome.meta.clone();
                                 a.interrupted = outcome.interrupted;
+                                a.files_changed = outcome.files_changed.clone();
                             }
                             for f in &outcome.touched_files {
                                 self.active_conversation.record_touched_file(f);
                             }
                             self.persist_active_conversation().await;
                         }
+                        let was_interrupted = outcome.interrupted;
                         self.bridge
                             .emit_async(CoreEvent::TurnFinished {
                                 conversation_id,
@@ -467,11 +508,21 @@ impl BackendActor {
                                 meta: outcome.meta,
                                 interrupted: outcome.interrupted,
                                 touched_files: outcome.touched_files,
+                                files_changed: outcome.files_changed,
                             })
                             .await;
                         self.bridge
                             .emit_async(CoreEvent::ConversationSummaries(self.summaries.clone()))
                             .await;
+
+                        // Automatically drain the next queued prompt when the active turn finished cleanly.
+                        if !was_interrupted
+                            && self.active_conversation.id == conversation_id
+                            && let Some(next_q) = self.queued_prompts.pop_front()
+                        {
+                            self.emit_queued_prompts().await;
+                            self.dispatch_user_prompt(next_q.content, true).await;
+                        }
                     }
                     Err(err_msg) => {
                         if self.active_conversation.id == conversation_id {
@@ -487,6 +538,7 @@ impl BackendActor {
                                 meta: None,
                                 interrupted: true,
                                 touched_files: Vec::new(),
+                                files_changed: None,
                             })
                             .await;
                         self.bridge
@@ -637,6 +689,9 @@ impl BackendActor {
             UiCommand::TestConnection => self.spawn_test_connection(),
             UiCommand::NewConversation => {
                 self.cancel_active_turn();
+                self.checkpoints.clear();
+                self.queued_prompts.clear();
+                self.emit_queued_prompts().await;
                 self.persist_active_conversation().await;
                 self.active_conversation = Conversation::new();
                 if let Ok(mut set) = self.session_approved_tools.lock() {
@@ -650,6 +705,9 @@ impl BackendActor {
             }
             UiCommand::LoadConversation(id) => {
                 self.cancel_active_turn();
+                self.checkpoints.clear();
+                self.queued_prompts.clear();
+                self.emit_queued_prompts().await;
                 self.persist_active_conversation().await;
                 let storage = self.storage.clone();
                 let loaded = tokio::task::spawn_blocking(move || {
@@ -712,6 +770,29 @@ impl BackendActor {
                     .await;
             }
             UiCommand::SendPrompt(text) => self.handle_send_prompt(text).await,
+            UiCommand::QueuePrompt(text) => self.enqueue_prompt(text).await,
+            UiCommand::RemoveQueuedPrompt(id) => {
+                self.queued_prompts.retain(|q| q.id != id);
+                self.emit_queued_prompts().await;
+            }
+            UiCommand::SendQueuedNow(id) => {
+                if let Some(pos) = self.queued_prompts.iter().position(|q| q.id == id)
+                    && let Some(item) = self.queued_prompts.remove(pos)
+                {
+                    self.emit_queued_prompts().await;
+                    if self.active_turn_cancel.is_some() {
+                        self.cancel_active_turn();
+                    }
+                    self.dispatch_user_prompt(item.content, true).await;
+                }
+            }
+            UiCommand::RevertTurn(turn_id) => self.handle_revert_turn(turn_id).await,
+            UiCommand::ForkFromTurn {
+                turn_index,
+                edited_prompt,
+            } => {
+                self.handle_fork_from_turn(turn_index, edited_prompt).await;
+            }
             UiCommand::CancelActiveTurn => {
                 self.cancel_active_turn();
             }
@@ -1021,6 +1102,106 @@ impl BackendActor {
         });
     }
 
+    async fn emit_queued_prompts(&self) {
+        let items: Vec<QueuedPrompt> = self.queued_prompts.iter().cloned().collect();
+        self.bridge
+            .emit_async(CoreEvent::QueuedPromptsUpdated(items))
+            .await;
+    }
+
+    async fn enqueue_prompt(&mut self, text: String) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.queued_prompts.len() >= 16 {
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message: "Queue limit reached (16 queued messages).".to_owned(),
+                })
+                .await;
+            return;
+        }
+        self.queued_prompts.push_back(QueuedPrompt {
+            id: Uuid::new_v4(),
+            content: trimmed.to_owned(),
+        });
+        self.emit_queued_prompts().await;
+    }
+
+    async fn handle_revert_turn(&mut self, turn_id: Uuid) {
+        let Some(ws) = self.config.workspace_path.clone() else {
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message: "No active workspace selected to revert files.".to_owned(),
+                })
+                .await;
+            return;
+        };
+        let store = Arc::clone(&self.checkpoints);
+        let res = tokio::task::spawn_blocking(move || store.revert_turn(turn_id, &ws)).await;
+        match res {
+            Ok(Ok(count)) => {
+                if let Some(ConversationTurn::Assistant(a)) = self
+                    .active_conversation
+                    .turns
+                    .iter_mut()
+                    .find(|t| matches!(t, ConversationTurn::Assistant(a) if a.id == turn_id))
+                    && let Some(fc) = a.files_changed.as_mut()
+                {
+                    fc.reverted = true;
+                }
+                self.persist_active_conversation().await;
+                self.bridge
+                    .emit_async(CoreEvent::TurnReverted {
+                        turn_id,
+                        files_restored: count,
+                    })
+                    .await;
+                self.bridge
+                    .emit_async(CoreEvent::Toast {
+                        level: ToastLevel::Success,
+                        message: format!("Reverted {count} file(s) from this turn."),
+                    })
+                    .await;
+            }
+            Ok(Err(e)) => {
+                self.bridge
+                    .emit_async(CoreEvent::Toast {
+                        level: ToastLevel::Warning,
+                        message: e.to_string(),
+                    })
+                    .await;
+            }
+            Err(e) => {
+                self.bridge
+                    .emit_async(CoreEvent::Toast {
+                        level: ToastLevel::Error,
+                        message: format!("Revert task failed: {e}"),
+                    })
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_fork_from_turn(&mut self, turn_index: usize, edited_prompt: String) {
+        let trimmed = edited_prompt.trim().to_owned();
+        if trimmed.is_empty() || turn_index >= self.active_conversation.turns.len() {
+            return;
+        }
+        self.cancel_active_turn();
+        self.active_conversation.turns.truncate(turn_index);
+        self.persist_active_conversation().await;
+        self.bridge
+            .emit_async(CoreEvent::ConversationLoaded(Box::new(
+                self.active_conversation.clone(),
+            )))
+            .await;
+        self.dispatch_user_prompt(trimmed, true).await;
+    }
+
     async fn handle_send_prompt(&mut self, text: String) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -1033,15 +1214,14 @@ impl BackendActor {
         }
 
         if self.active_turn_cancel.is_some() {
-            self.bridge
-                .emit_async(CoreEvent::Toast {
-                    level: ToastLevel::Warning,
-                    message: "Wait for the current response or click Stop first.".to_owned(),
-                })
-                .await;
+            self.enqueue_prompt(trimmed.to_owned()).await;
             return;
         }
 
+        self.dispatch_user_prompt(trimmed.to_owned(), false).await;
+    }
+
+    async fn dispatch_user_prompt(&mut self, trimmed: String, from_queue_or_fork: bool) {
         let Some(client) = self.client.clone() else {
             self.bridge
                 .emit_async(CoreEvent::Toast {
@@ -1066,7 +1246,7 @@ impl BackendActor {
             .map(|m| m.supports_system_role)
             .unwrap_or(true);
 
-        self.active_conversation.push_user(trimmed.to_owned());
+        self.active_conversation.push_user(trimmed.clone());
         let turn_id = self
             .active_conversation
             .push_assistant(Arc::clone(&model_id));
@@ -1111,13 +1291,19 @@ impl BackendActor {
                 conversation_id,
                 turn_id,
                 model_id,
+                queued_user_prompt: if from_queue_or_fork {
+                    Some(trimmed)
+                } else {
+                    None
+                },
             })
             .await;
 
         let mcp = Arc::clone(&self.mcp);
         let approvals = Arc::clone(&self.approvals);
         let session_approved = Arc::clone(&self.session_approved_tools);
-        let bridge = Arc::clone(&self.bridge);
+        let checkpoints = Arc::clone(&self.checkpoints);
+        let bridge: Arc<dyn AgentEventSink> = Arc::clone(&self.bridge) as Arc<dyn AgentEventSink>;
         let internal_tx = self.internal_tx.clone();
 
         // Spawn with panic isolation via a supervised JoinHandle wrapper.
@@ -1128,11 +1314,12 @@ impl BackendActor {
                     &mcp,
                     &approvals,
                     &session_approved,
+                    &checkpoints,
                     &conv_snapshot,
                     turn_id,
                     &turn_cfg,
                     &turn_cancel,
-                    bridge.as_ref(),
+                    bridge,
                 )
                 .await
             });

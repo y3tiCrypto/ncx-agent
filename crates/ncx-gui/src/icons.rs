@@ -29,6 +29,10 @@ pub enum Icon {
     Code,
     Sliders,
     Info,
+    Copy,
+    Check,
+    Edit,
+    Undo,
 }
 
 /// Allocates a `size x size` rect and paints the requested geometric icon centered inside.
@@ -357,6 +361,74 @@ pub fn draw_icon_in_rect(painter: &egui::Painter, rect: Rect, icon: Icon, color:
                 [pos2(c.x, c.y - s * 0.04), pos2(c.x, c.y + s * 0.36)],
                 stroke,
             );
+        }
+        Icon::Copy => {
+            let back = Rect::from_center_size(
+                pos2(c.x + s * 0.14, c.y - s * 0.14),
+                Vec2::new(s * 0.92, s * 1.05),
+            );
+            let front = Rect::from_center_size(
+                pos2(c.x - s * 0.14, c.y + s * 0.14),
+                Vec2::new(s * 0.92, s * 1.05),
+            );
+            painter.rect_stroke(back, 2.0, thin, egui::StrokeKind::Middle);
+            painter.rect_stroke(front, 2.0, thin, egui::StrokeKind::Middle);
+        }
+        Icon::Check => {
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.56, c.y + s * 0.02),
+                    pos2(c.x - s * 0.12, c.y + s * 0.48),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.12, c.y + s * 0.48),
+                    pos2(c.x + s * 0.62, c.y - s * 0.44),
+                ],
+                stroke,
+            );
+        }
+        Icon::Edit => {
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.52, c.y + s * 0.52),
+                    pos2(c.x + s * 0.42, c.y - s * 0.42),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x + s * 0.16, c.y - s * 0.58),
+                    pos2(c.x + s * 0.58, c.y - s * 0.16),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.62, c.y + s * 0.62),
+                    pos2(c.x - s * 0.25, c.y + s * 0.52),
+                ],
+                thin,
+            );
+        }
+        Icon::Undo => {
+            let r = s * 0.48;
+            let arc_c = pos2(c.x + s * 0.06, c.y + s * 0.12);
+            let mut prev: Option<Pos2> = None;
+            for step in 0..=8 {
+                let t = -std::f32::consts::FRAC_PI_2 + (step as f32 / 8.0) * std::f32::consts::PI;
+                let pt = pos2(arc_c.x + t.cos() * r, arc_c.y + t.sin() * r);
+                if let Some(p0) = prev {
+                    painter.line_segment([p0, pt], thin);
+                }
+                prev = Some(pt);
+            }
+            let tip = pos2(c.x - s * 0.58, c.y - s * 0.36);
+            painter.line_segment([tip, pos2(arc_c.x, c.y - s * 0.36)], thin);
+            painter.line_segment([tip, pos2(tip.x + s * 0.30, tip.y - s * 0.24)], thin);
+            painter.line_segment([tip, pos2(tip.x + s * 0.30, tip.y + s * 0.24)], thin);
         }
     }
 }

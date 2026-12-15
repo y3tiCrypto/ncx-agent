@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod highlight;
 mod icons;
 mod theme;
 mod views;

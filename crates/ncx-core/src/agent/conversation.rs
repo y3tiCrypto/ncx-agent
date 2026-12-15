@@ -5,6 +5,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::agent::checkpoint::FilesChangedSummary;
 use crate::ncx::types::{ChatMessage, FunctionCall, ResponseMeta, TokenUsage, ToolCall};
 
 const MAX_STORED_TOOL_OUTPUT_CHARS: usize = 32 * 1024;
@@ -62,6 +63,8 @@ pub struct AssistantTurn {
     pub meta: Option<ResponseMeta>,
     #[serde(default)]
     pub interrupted: bool,
+    #[serde(default)]
+    pub files_changed: Option<FilesChangedSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +169,7 @@ impl Conversation {
                 usage: None,
                 meta: None,
                 interrupted: false,
+                files_changed: None,
             })));
         id
     }
