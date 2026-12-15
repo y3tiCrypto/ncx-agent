@@ -212,6 +212,8 @@ pub struct NcxAgentApp {
     pub active_tab: ActiveTab,
     pub sidebar_collapsed: bool,
     pub show_sidebar_search: bool,
+    pub collapsed_projects: HashSet<String>,
+    pub expanded_project_limits: HashSet<String>,
 
     // Antigravity-style floating Settings modal state
     pub show_settings_modal: bool,
@@ -302,6 +304,8 @@ impl NcxAgentApp {
             active_tab: ActiveTab::Chat,
             sidebar_collapsed: false,
             show_sidebar_search: false,
+            collapsed_projects: HashSet::new(),
+            expanded_project_limits: HashSet::new(),
             show_settings_modal: false,
             show_about_popup: false,
             settings_tab: SettingsTab::General,
@@ -373,6 +377,8 @@ impl NcxAgentApp {
             active_tab: ActiveTab::Chat,
             sidebar_collapsed: false,
             show_sidebar_search: false,
+            collapsed_projects: HashSet::new(),
+            expanded_project_limits: HashSet::new(),
             show_settings_modal: false,
             show_about_popup: false,
             settings_tab: SettingsTab::General,
@@ -460,10 +466,14 @@ impl NcxAgentApp {
     }
 
     pub fn select_workspace(&mut self, folder: PathBuf) {
+        let key = ncx_core::normalize_workspace_key(&folder);
+        self.collapsed_projects.remove(&key);
         self.config.workspace_path = Some(folder.clone());
-        self.config.recent_workspaces.retain(|p| p != &folder);
+        self.config
+            .recent_workspaces
+            .retain(|p| ncx_core::normalize_workspace_key(p) != key);
         self.config.recent_workspaces.insert(0, folder);
-        self.config.recent_workspaces.truncate(6);
+        self.config.recent_workspaces.truncate(12);
         self.send(UiCommand::SaveConfig(Box::new(self.config.clone())));
     }
 

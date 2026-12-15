@@ -8,7 +8,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.1.2` enhancements.
+- Post-`1.1.3` enhancements.
+
+---
+
+## [1.1.3] - 2026-12-15
+
+Patch release unifying **Projects** and **Conversations** in the sidebar into Antigravity-style nested Project Containers.
+
+### Changed
+- **Nested Project Containers in Sidebar (`crates/ncx-core/src/agent/conversation.rs`, `runtime.rs`, `ncx-gui/src/views/sidebar.rs`)**:
+  - Linked `Conversation` and `ConversationSummary` to their owning project folder (`workspace_path`, backwards-compatible with existing conversation files).
+  - Replaced the separate `Projects` and `Conversations` sidebar lists with collapsible **Project Containers** where each project's conversations render indented directly beneath its folder header with Antigravity-style active-row pill styling, hover `+` to start a new conversation in that specific project, and per-project **`Show N More` / `Show Less`** pagination beyond 6 conversations.
+  - Clicking a conversation nested under another project automatically switches the active workspace (updating breadcrumb, Git status, skills, workspace tools, and project memory).
+  - Legacy/unassigned conversations without a project folder appear neatly under a collapsible **`General`** container (hidden automatically once all conversations belong to projects).
 
 ---
 
@@ -405,7 +418,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.2...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.3...HEAD
+[1.1.3]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.2...v1.1.3
 [1.1.2]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.10...v1.1.0

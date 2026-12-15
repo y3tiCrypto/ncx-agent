@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jiff::Timestamp;
@@ -134,7 +135,7 @@ pub enum ConversationTurn {
     },
 }
 
-/// Compact sidebar metadata (~200 bytes) kept resident in RAM for every conversation.
+/// Compact sidebar metadata (~220 bytes) kept resident in RAM for every conversation.
 /// Full turn bodies remain on disk in `conversations/<uuid>.json` and are loaded lazily.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationSummary {
@@ -145,6 +146,28 @@ pub struct ConversationSummary {
     pub turn_count: usize,
     pub total_tokens: u64,
     pub total_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<PathBuf>,
+}
+
+/// Normalizes a project workspace path into a consistent grouping key
+/// (trimming trailing slashes and comparing case-insensitively on Windows).
+pub fn normalize_workspace_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    let base = if trimmed.is_empty() {
+        raw.as_ref()
+    } else {
+        trimmed
+    };
+    #[cfg(target_os = "windows")]
+    {
+        base.replace('/', "\\").to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        base.to_owned()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -169,10 +192,16 @@ pub struct Conversation {
     pub turns: Vec<ConversationTurn>,
     #[serde(default)]
     pub touched_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<PathBuf>,
 }
 
 impl Conversation {
     pub fn new() -> Self {
+        Self::new_for_workspace(None)
+    }
+
+    pub fn new_for_workspace(workspace_path: Option<PathBuf>) -> Self {
         let now = now_utc_iso();
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
@@ -182,6 +211,7 @@ impl Conversation {
             updated_utc: now,
             turns: Vec::new(),
             touched_files: Vec::new(),
+            workspace_path,
         }
     }
 
@@ -267,6 +297,7 @@ impl Conversation {
             turn_count: self.turns.len(),
             total_tokens: totals.total_tokens,
             total_cost_usd: totals.total_cost_usd,
+            workspace_path: self.workspace_path.clone(),
         }
     }
 
@@ -643,5 +674,31 @@ mod tests {
             }
             _ => panic!("expected final user message"),
         }
+    }
+
+    #[test]
+    fn conversation_summary_preserves_workspace_and_normalizes_project_keys() {
+        let project = PathBuf::from("/workspace/NCX-Agent");
+        let conv = Conversation::new_for_workspace(Some(project.clone()));
+        let sum = conv.summary();
+        assert_eq!(sum.workspace_path.as_deref(), Some(project.as_path()));
+
+        // Legacy index JSON without `workspace_path` must still deserialize cleanly.
+        let legacy_json = r#"{
+            "id": "00000000-0000-0000-0000-000000000001",
+            "title": "Old Chat",
+            "updated_utc": "2026-12-15T10:00:00Z",
+            "last_model_id": null,
+            "turn_count": 2,
+            "total_tokens": 100,
+            "total_cost_usd": 0.0
+        }"#;
+        let legacy: ConversationSummary = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.workspace_path.is_none());
+
+        assert_eq!(
+            normalize_workspace_key(Path::new("/work/NCX/")),
+            normalize_workspace_key(Path::new("/work/NCX"))
+        );
     }
 }

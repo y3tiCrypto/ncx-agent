@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use crate::agent::{
     AgentEventSink, AgentTurnConfig, ApprovalBroker, CheckpointStore, Conversation,
     ConversationSummary, ConversationTurn, FilesChangedSummary, PromptAttachment, SlashCommand,
-    ToolInvocationRecord, parse_slash_command, run_agent_turn,
+    ToolInvocationRecord, normalize_workspace_key, parse_slash_command, run_agent_turn,
 };
 use crate::config::{AppConfig, CURRENT_SCHEMA_VERSION, McpServerConfig};
 use crate::crypto::{get_or_create_local_master_key, try_get_local_master_key};
@@ -99,6 +99,7 @@ pub enum UiCommand {
     RefreshModels,
     TestConnection,
     NewConversation,
+    NewConversationInWorkspace(PathBuf),
     LoadConversation(Uuid),
     DeleteConversation(Uuid),
     RenameConversation {
@@ -714,6 +715,10 @@ impl BackendActor {
                 self.save_config_async().await;
                 self.rebuild_client().await;
                 if workspace_changed {
+                    if self.active_conversation.turns.is_empty() {
+                        self.active_conversation.workspace_path =
+                            self.config.workspace_path.clone();
+                    }
                     self.refresh_skills().await;
                     self.refresh_memories().await;
                     self.spawn_refresh_workspace_context();
@@ -848,7 +853,25 @@ impl BackendActor {
                 self.queued_prompts.clear();
                 self.emit_queued_prompts().await;
                 self.persist_active_conversation().await;
-                self.active_conversation = Conversation::new();
+                self.active_conversation =
+                    Conversation::new_for_workspace(self.config.workspace_path.clone());
+                if let Ok(mut set) = self.session_approved_tools.lock() {
+                    set.clear();
+                }
+                self.bridge
+                    .emit_async(CoreEvent::ConversationLoaded(Box::new(
+                        self.active_conversation.clone(),
+                    )))
+                    .await;
+            }
+            UiCommand::NewConversationInWorkspace(folder) => {
+                self.cancel_active_turn();
+                self.checkpoints.clear();
+                self.queued_prompts.clear();
+                self.emit_queued_prompts().await;
+                self.persist_active_conversation().await;
+                self.switch_active_workspace(folder.clone()).await;
+                self.active_conversation = Conversation::new_for_workspace(Some(folder));
                 if let Ok(mut set) = self.session_approved_tools.lock() {
                     set.clear();
                 }
@@ -873,7 +896,11 @@ impl BackendActor {
                 .await;
                 match loaded {
                     Ok(Ok(conv)) => {
+                        let target_ws = conv.workspace_path.clone();
                         self.active_conversation = conv;
+                        if let Some(ws) = target_ws {
+                            self.switch_active_workspace(ws).await;
+                        }
                         self.bridge
                             .emit_async(CoreEvent::ConversationLoaded(Box::new(
                                 self.active_conversation.clone(),
@@ -897,7 +924,8 @@ impl BackendActor {
                 self.summaries.retain(|s| s.id != id);
                 self.save_summaries_async().await;
                 if self.active_conversation.id == id {
-                    self.active_conversation = Conversation::new();
+                    self.active_conversation =
+                        Conversation::new_for_workspace(self.config.workspace_path.clone());
                     self.bridge
                         .emit_async(CoreEvent::ConversationLoaded(Box::new(
                             self.active_conversation.clone(),
@@ -1491,7 +1519,8 @@ impl BackendActor {
                 self.checkpoints.clear();
                 self.queued_prompts.clear();
                 self.summaries.clear();
-                self.active_conversation = Conversation::new();
+                self.active_conversation =
+                    Conversation::new_for_workspace(self.config.workspace_path.clone());
                 self.config.pinned_conversations.clear();
                 self.save_config_async().await;
                 let storage = self.storage.clone();
@@ -1567,6 +1596,9 @@ impl BackendActor {
         if let Ok((cfg, mcp_file, summaries, quarantined)) = loaded {
             self.config = cfg;
             self.summaries = summaries;
+            if self.active_conversation.turns.is_empty() {
+                self.active_conversation.workspace_path = self.config.workspace_path.clone();
+            }
             quarantined_files = quarantined;
             let mut guard = self.mcp.write().await;
             *guard = McpManager::new(mcp_file.servers, Arc::clone(&self.vault));
@@ -1836,12 +1868,30 @@ impl BackendActor {
         let supports_system_role = active_model.map(|m| m.supports_system_role).unwrap_or(true);
         let active_model_max_ctx = active_model.and_then(|m| m.effective_context_window());
 
+        if self.active_conversation.workspace_path.is_none() && self.config.workspace_path.is_some()
+        {
+            self.active_conversation.workspace_path = self.config.workspace_path.clone();
+        }
+
         self.active_conversation
             .push_user_with_attachments(trimmed.clone(), attachments);
         let turn_id = self
             .active_conversation
             .push_assistant(Arc::clone(&model_id));
         let conversation_id = self.active_conversation.id;
+
+        // Immediately reflect the active conversation inside its Project container in the sidebar.
+        let live_summary = self.active_conversation.summary();
+        if let Some(existing) = self.summaries.iter_mut().find(|s| s.id == live_summary.id) {
+            *existing = live_summary;
+        } else {
+            self.summaries.insert(0, live_summary);
+        }
+        self.summaries
+            .sort_by(|a, b| b.updated_utc.cmp(&a.updated_utc));
+        self.bridge
+            .emit_async(CoreEvent::ConversationSummaries(self.summaries.clone()))
+            .await;
 
         // Snapshot conversation for the async turn (excluding the empty placeholder assistant turn).
         let mut conv_snapshot = self.active_conversation.clone();
@@ -2026,7 +2076,8 @@ impl BackendActor {
             }
             SlashCommand::Clear => {
                 self.cancel_active_turn();
-                self.active_conversation = Conversation::new();
+                self.active_conversation =
+                    Conversation::new_for_workspace(self.config.workspace_path.clone());
                 self.bridge
                     .emit_async(CoreEvent::ConversationLoaded(Box::new(
                         self.active_conversation.clone(),
@@ -2629,6 +2680,34 @@ impl BackendActor {
     async fn emit_mcp_snapshots(&self) {
         let snaps = self.mcp.read().await.snapshots();
         self.bridge.emit_async(CoreEvent::McpSnapshots(snaps)).await;
+    }
+
+    async fn switch_active_workspace(&mut self, folder: PathBuf) {
+        let target_key = normalize_workspace_key(&folder);
+        let already_active = self
+            .config
+            .workspace_path
+            .as_ref()
+            .is_some_and(|cur| normalize_workspace_key(cur) == target_key);
+        if already_active {
+            return;
+        }
+        self.config.workspace_path = Some(folder.clone());
+        self.config
+            .recent_workspaces
+            .retain(|p| normalize_workspace_key(p) != target_key);
+        self.config.recent_workspaces.insert(0, folder);
+        self.config.recent_workspaces.truncate(12);
+        self.save_config_async().await;
+        self.refresh_skills().await;
+        self.refresh_memories().await;
+        self.spawn_refresh_workspace_context();
+        self.bridge
+            .emit_async(CoreEvent::ConfigUpdated {
+                config: Box::new(self.config.clone()),
+                has_api_key: self.has_api_key,
+            })
+            .await;
     }
 
     async fn save_config_async(&self) {

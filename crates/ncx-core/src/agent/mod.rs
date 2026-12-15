@@ -12,7 +12,7 @@ pub use checkpoint::{
 };
 pub use conversation::{
     AssistantTurn, Conversation, ConversationSummary, ConversationTurn, PromptAttachment,
-    SessionUsageTotals, ToolInvocationRecord, ToolStatus,
+    SessionUsageTotals, ToolInvocationRecord, ToolStatus, normalize_workspace_key,
 };
 pub use harness::{
     AgentEventSink, AgentTurnConfig, ApprovalBroker, SlashCommand, parse_slash_command,

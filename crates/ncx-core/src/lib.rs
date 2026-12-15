@@ -24,7 +24,8 @@ pub use agent::{
     Conversation, ConversationSummary, ConversationTurn, FileChangeStat, FilesChangedSummary,
     MAX_SUPPORTED_CONTEXT_WINDOW, PromptAttachment, SessionUsageTotals, SlashCommand,
     ToolInvocationRecord, ToolStatus, estimate_conversation_budget,
-    estimate_conversation_budget_with_memory, parse_slash_command, run_agent_turn,
+    estimate_conversation_budget_with_memory, normalize_workspace_key, parse_slash_command,
+    run_agent_turn,
 };
 pub use config::{
     AgentMode, AppConfig, ApprovalPolicy, CURRENT_SCHEMA_VERSION, ConnectionProfile,
