@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing Git tag to build and attach artifacts to (e.g. v0.2.0)"
+        description: "Existing Git tag to build and attach artifacts to (e.g. v1.4.1)"
         required: true
-        default: "v0.2.0"
+        default: "v1.4.1"
 
 permissions:
   contents: read
@@ -20,14 +20,16 @@ env:
 jobs:
   verify:
     name: Verify Format, Clippy & CVE Audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
       - name: Install Linux build headers
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libx11-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev \
@@ -54,7 +56,7 @@ jobs:
             artifact_name: ncx-agent-windows-x86_64
             binary_name: ncx-agent.exe
           - label: Linux x86_64
-            os: ubuntu-latest
+            os: ubuntu-24.04
             artifact_name: ncx-agent-linux-x86_64
             binary_name: ncx-agent
           - label: macOS ARM64
@@ -65,12 +67,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
 
       - name: Install Linux build headers
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libx11-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev \
@@ -161,7 +165,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       id-token: write
@@ -169,7 +173,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
 
       - uses: actions/download-artifact@v8
         with:
@@ -233,7 +240,7 @@ jobs:
             - **macOS**: `ncx-agent-macos-aarch64.dmg` (`NCX-Agent.app` drag-to-Applications) & portable `.tar.gz`
             - **Linux**: `ncx-agent-linux-x86_64.deb` (`.desktop` + `hicolor` icons) & portable `.tar.gz`
 
-            > **Verification & First-Run**: Verify `SHA256SUMS.txt` or `gh attestation verify` before running. See [`docs/GETTING_STARTED.md`](https://github.com/y3tiCrypto/ncx-agent/blob/main/docs/GETTING_STARTED.md) for Windows SmartScreen / macOS Gatekeeper steps, [`docs/CHANGE_LOG.md`](https://github.com/y3tiCrypto/ncx-agent/blob/main/docs/CHANGE_LOG.md) for full release notes, and [`docs/SECURITY_AUDIT_v1.0.md`](https://github.com/y3tiCrypto/ncx-agent/blob/main/docs/SECURITY_AUDIT_v1.0.md) for the v1.0.0 Security, Post-Quantum & RCE Audit.
+            > **Verification & First-Run**: Verify `SHA256SUMS.txt` or `gh attestation verify` before running. See [`docs/GETTING_STARTED.md`](https://github.com/y3tiCrypto/ncx-agent/blob/main/docs/GETTING_STARTED.md) for Windows SmartScreen / macOS Gatekeeper steps, [`docs/CHANGE_LOG.md`](https://github.com/y3tiCrypto/ncx-agent/blob/main/docs/CHANGE_LOG.md) for full release notes, and [`docs/SECURITY_AUDIT.md`](https://github.com/y3tiCrypto/ncx-agent/blob/main/docs/SECURITY_AUDIT.md) for the latest Security, Post-Quantum & RCE Audit.
           files: |
             artifacts/*.exe
             artifacts/*.dmg
