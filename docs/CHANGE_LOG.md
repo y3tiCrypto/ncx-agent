@@ -12,6 +12,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.7.0] - 2026-12-15
+
+Milestone 4 on the road to `v1.0.0`: Isolated `ncx-sandbox` OS Confinement, Hybrid Post-Quantum TLS (`X25519MLKEM768`), Enterprise On-Prem Policies, NTFS ACLs & Crypto-Agile Local At-Rest Encryption.
+
+### Added
+- **Isolated OS Confinement Leaf Crate (`crates/ncx-sandbox/`)**:
+  - Kept `ncx-core` and `ncx-gui` strictly `#![forbid(unsafe_code)]` while isolating minimal platform FFI inside a tiny leaf crate with documented `// SAFETY:` proofs.
+  - **Windows**: Win32 Job Object confinement (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) ensuring child shells and all descendant subprocess trees terminate atomically on timeout, cancel, or drop, plus best-effort user-only NTFS ACL hardening (`icacls.exe`) for `%APPDATA%\ncx-agent`.
+  - **Linux**: Kernel Landlock LSM filesystem confinement (`landlock 0.4.8`, best-effort fallback on older kernels) restricting child writes to the active workspace + `/tmp`, plus `0o700` storage permissions.
+  - **macOS**: Seatbelt (`sandbox-exec`) confinement restricting writes to workspace + `/tmp` and explicitly blocking `~/.ssh`, `~/.aws`, `~/.gnupg`, and `~/Library/Keychains`.
+- **Hybrid Post-Quantum TLS 1.3 (`X25519MLKEM768`) (`crates/ncx-core/src/ncx/client.rs`)**:
+  - Explicitly installs and verifies `rustls` + `aws-lc-rs` with NIST FIPS 203 hybrid `X25519MLKEM768` preferred first for in-transit harvest-now/decrypt-later protection, reported live in `ConnectionProbe` and Settings → Security & Privacy.
+- **Crypto-Agile Local At-Rest Encryption (`crates/ncx-core/src/crypto.rs`, `storage.rs`)**:
+  - Opt-in local conversation encryption using versioned `EncryptedEnvelope` (`v1`: CNSA 2.0 `HKDF-SHA-512` per-file key derivation + 256-bit `ChaCha20-Poly1305` AEAD with AAD context binding) keyed from a CSPRNG 256-bit master key stored solely in the OS Credential Manager (`zeroize`).
+- **Enterprise On-Prem Policies & Local Data Governance**:
+  - Added optional `allowed_hosts` hostname/IP allowlist and leaf certificate `tls_pin_sha256` pinning on On-Prem profiles.
+  - Added one-click **Export Conversations (JSON / Markdown)** and two-step confirmed **Wipe All Local Data** controls in Settings → Security & Privacy.
+
+---
+
 ## [0.6.0] - 2026-12-15
 
 Milestone 3 on the road to `v1.0.0`: Production Resilience, 1M Context Window Budgeting, Corrupt-Config Quarantine & Redacted Diagnostics.

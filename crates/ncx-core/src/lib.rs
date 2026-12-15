@@ -5,6 +5,7 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod agent;
 pub mod config;
+pub mod crypto;
 pub mod diagnostics;
 pub mod error;
 pub mod mcp;
@@ -28,6 +29,11 @@ pub use config::{
     InferenceDefaults, MAX_NUM_CTX, McpServerConfig, McpTransportConfig, PrivacyShieldMode,
     ProfileKind, ReasoningEffort, ThemeMode,
 };
+pub use crypto::{
+    ENVELOPE_ALG_V1, ENVELOPE_VERSION_V1, EncryptedEnvelope, LOCAL_MASTER_KEY_VAULT_ACCOUNT,
+    decrypt_envelope, encrypt_envelope, get_or_create_local_master_key, normalize_sha256_pin,
+    sha256_hex, try_get_local_master_key,
+};
 pub use diagnostics::{
     append_rotating_log, build_redacted_diagnostics_bundle, install_crash_hook, redact_secrets,
 };
@@ -39,9 +45,10 @@ pub use mcp::{
 pub use ncx::{
     ChatCompletionRequest, ChatMessage, ChatMessageContent, ChatStreamEvent, ConnectionProbe,
     ContentPart, ImageUrlPart, ModelInfo, NcxClient, PlatformStatusResponse, ReceiptLookup,
-    ResponseMeta, StatsMetricsResponse, TokenUsage, ToolCall, ToolDefinition, UsageQuery,
-    UsageReport,
+    ResponseMeta, StatsMetricsResponse, TlsPqStatus, TokenUsage, ToolCall, ToolDefinition,
+    UsageQuery, UsageReport, ensure_pq_tls_provider,
 };
+pub use ncx_sandbox::{SandboxKind, SandboxStatus, active_sandbox_status};
 pub use runtime::{
     ConnectionStatusSnapshot, CoreEvent, NcxRuntime, QueuedPrompt, ToastLevel, UiCommand,
 };

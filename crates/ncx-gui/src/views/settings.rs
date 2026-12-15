@@ -706,10 +706,11 @@ fn render_connection_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut 
                             status_dot(ui, p.success);
                             ui.label(
                                 RichText::new(format!(
-                                    "Connected to {} — {} models loaded in {}ms{}",
+                                    "Connected to {} — {} models in {}ms • {}{}",
                                     ok.endpoint_url,
                                     ok.model_count,
                                     ok.latency_ms,
+                                    ok.tls_kx_label,
                                     ok.status_message
                                         .as_deref()
                                         .map(|s| format!(" ({s})"))
@@ -788,6 +789,8 @@ fn render_connection_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut 
                             custom_ca_pem_path: None,
                             allow_insecure_tls: false,
                             auth_optional: true,
+                            tls_pin_sha256: None,
+                            allowed_hosts: Vec::new(),
                         }
                     } else {
                         ProfileKind::Cloud {
@@ -916,6 +919,8 @@ fn render_connection_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut 
                     custom_ca_pem_path,
                     allow_insecure_tls,
                     auth_optional,
+                    tls_pin_sha256,
+                    allowed_hosts,
                 } => {
                     setting_row(
                         ui,
@@ -985,6 +990,59 @@ fn render_connection_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut 
                             .color(p.warning),
                         );
                     }
+                    ui.add_space(8.0);
+                    hairline_divider(ui, &p);
+                    ui.add_space(8.0);
+                    let mut hosts_csv = allowed_hosts.join(", ");
+                    setting_row(
+                        ui,
+                        &p,
+                        "Allowed Hosts Policy (Optional)",
+                        "Comma-separated hostnames/IPs allowed for this On-Prem profile (empty = unrestricted).",
+                        |ui| {
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut hosts_csv)
+                                        .hint_text("e.g. 127.0.0.1, ncx.corp.local")
+                                        .desired_width(240.0),
+                                )
+                                .changed()
+                            {
+                                *allowed_hosts = hosts_csv
+                                    .split(',')
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                                *config_dirty = true;
+                            }
+                        },
+                    );
+                    ui.add_space(8.0);
+                    let mut pin_str = tls_pin_sha256.clone().unwrap_or_default();
+                    setting_row(
+                        ui,
+                        &p,
+                        "Leaf TLS Cert SHA-256 Pin (Optional)",
+                        "64-char hex SHA-256 leaf fingerprint for enterprise certificate pinning.",
+                        |ui| {
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut pin_str)
+                                        .hint_text("sha256:...")
+                                        .desired_width(240.0),
+                                )
+                                .changed()
+                            {
+                                let t = pin_str.trim();
+                                *tls_pin_sha256 = if t.is_empty() {
+                                    None
+                                } else {
+                                    Some(t.to_owned())
+                                };
+                                *config_dirty = true;
+                            }
+                        },
+                    );
                 }
             }
         }
@@ -1336,6 +1394,172 @@ fn render_security_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bo
                 }
             },
         );
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Encrypt Local Conversations (At Rest)",
+            "HKDF-SHA-512 + ChaCha20-Poly1305 (256-bit AEAD) keyed from the OS Credential Manager.",
+            |ui| {
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.encrypt_local_conversations,
+                    &[(false, "Off"), (true, "Encrypt")],
+                ) {
+                    *config_dirty = true;
+                }
+            },
+        );
+    });
+
+    ui.add_space(14.0);
+
+    // Live OS Sandbox & Post-Quantum Cryptography Posture Card
+    let sandbox = ncx_core::active_sandbox_status();
+    let pq_tls = ncx_core::ensure_pq_tls_provider();
+    grouped_settings_box(ui, &p, |ui| {
+        ui.label(
+            RichText::new("Runtime Confinement & Post-Quantum Cryptography")
+                .size(12.5)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("OS Process Sandbox")
+                    .size(12.0)
+                    .color(p.text_secondary),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                pill_badge(
+                    ui,
+                    &sandbox.label,
+                    p.bg_elevated,
+                    if sandbox.active { p.success } else { p.warning },
+                );
+            });
+        });
+        ui.label(
+            RichText::new(&sandbox.details)
+                .size(11.5)
+                .color(p.text_muted),
+        );
+        ui.add_space(6.0);
+        hairline_divider(ui, &p);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("In-Transit TLS Key Exchange")
+                    .size(12.0)
+                    .color(p.text_secondary),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let kx_badge = if pq_tls.pq_enabled {
+                    format!("TLS 1.3 · {} (FIPS 203 Hybrid PQ)", pq_tls.preferred_kx)
+                } else {
+                    format!("TLS 1.3 · {}", pq_tls.preferred_kx)
+                };
+                pill_badge(
+                    ui,
+                    &kx_badge,
+                    p.bg_elevated,
+                    if pq_tls.pq_enabled {
+                        p.success
+                    } else {
+                        p.accent
+                    },
+                );
+            });
+        });
+        ui.label(
+            RichText::new(
+                "Protects Cloud & HTTPS On-Prem API keys and prompts against harvest-now, decrypt-later quantum attacks via aws-lc-rs.",
+            )
+            .size(11.5)
+            .color(p.text_muted),
+        );
+    });
+
+    ui.add_space(14.0);
+
+    // Local Data Governance: Export & Wipe
+    grouped_settings_box(ui, &p, |ui| {
+        setting_row(
+            ui,
+            &p,
+            "Export Local Conversations",
+            "Save all local conversations to portable JSON or readable Markdown.",
+            |ui| {
+                if ui.button("Export Markdown...").clicked()
+                    && let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name("ncx-conversations.md")
+                        .add_filter("Markdown", &["md"])
+                        .save_file()
+                {
+                    app.send(UiCommand::ExportConversations {
+                        path: dest,
+                        markdown: true,
+                    });
+                }
+                if ui.button("Export JSON...").clicked()
+                    && let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name("ncx-conversations.json")
+                        .add_filter("JSON", &["json"])
+                        .save_file()
+                {
+                    app.send(UiCommand::ExportConversations {
+                        path: dest,
+                        markdown: false,
+                    });
+                }
+            },
+        );
+        ui.add_space(8.0);
+        hairline_divider(ui, &p);
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            &p,
+            "Wipe All Local Data",
+            "Permanently deletes all local conversation history and diagnostic logs (OS vault keys remain intact).",
+            |ui| {
+                if app.confirm_wipe_local_data {
+                    if ui.button("Cancel").clicked() {
+                        app.confirm_wipe_local_data = false;
+                    }
+                    let confirm = egui::Button::new(
+                        RichText::new("Confirm Wipe")
+                            .size(12.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.danger)
+                    .corner_radius(CornerRadius::same(7));
+                    if ui.add(confirm).clicked() {
+                        app.confirm_wipe_local_data = false;
+                        app.send(UiCommand::WipeLocalData);
+                    }
+                } else {
+                    let wipe_btn = egui::Button::new(
+                        RichText::new("Wipe History & Logs")
+                            .size(12.0)
+                            .color(p.danger),
+                    )
+                    .fill(p.bg_elevated)
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(CornerRadius::same(7));
+                    if ui.add(wipe_btn).clicked() {
+                        app.confirm_wipe_local_data = true;
+                    }
+                }
+            },
+        );
     });
 
     ui.add_space(14.0);
@@ -1348,10 +1572,11 @@ fn render_security_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bo
         );
         ui.add_space(6.0);
         for bullet in [
-            "API keys and MCP secrets are stored strictly in the OS Credential Manager and zeroized on drop.",
+            "ncx-core and ncx-gui enforce #![forbid(unsafe_code)]; OS sandbox FFI is isolated inside crates/ncx-sandbox.",
+            "API keys and local encryption keys live strictly in the OS Credential Manager (Windows Credential Manager, macOS Keychain, Linux Keyutils) and zeroize on drop.",
+            "Local storage directories are restricted to the active user (Unix 0o700 / Windows NTFS user-only ACL).",
             "Workspace file tools canonicalize every path to block symlink escapes and traversal outside the opened folder.",
-            "Workspace SKILL.md files and MCP servers require explicit Trust before execution or prompt injection.",
-            "HTTP clients disable automatic redirects to prevent Bearer token leakage.",
+            "HTTP clients disable automatic redirects and prefer NIST FIPS 203 X25519MLKEM768 hybrid PQ-TLS 1.3.",
         ] {
             ui.label(
                 RichText::new(format!("•  {bullet}"))

@@ -183,6 +183,7 @@ pub struct NcxAgentApp {
     pub new_profile_url: String,
     pub new_profile_is_on_prem: bool,
     pub show_add_profile_form: bool,
+    pub confirm_wipe_local_data: bool,
     pub new_skill: NewSkillDraft,
     pub new_mcp: NewMcpDraft,
     pub usage_ui: UsageUiState,
@@ -253,6 +254,7 @@ impl NcxAgentApp {
             new_profile_url: "http://192.168.1.50:8080/v1".to_owned(),
             new_profile_is_on_prem: true,
             show_add_profile_form: false,
+            confirm_wipe_local_data: false,
             new_skill: NewSkillDraft::default(),
             new_mcp: NewMcpDraft::default(),
             usage_ui: UsageUiState::default(),
@@ -620,6 +622,14 @@ impl NcxAgentApp {
             CoreEvent::PlatformStatusLoaded(res) => {
                 self.usage_ui.loading_status = false;
                 self.usage_ui.status = Some(res);
+            }
+            CoreEvent::LocalDataWiped => {
+                self.summaries.clear();
+                self.active_conversation = Conversation::new();
+                self.markdown_cache = CommonMarkCache::default();
+                self.queued_prompts.clear();
+                self.pending_attachments.clear();
+                self.confirm_wipe_local_data = false;
             }
             CoreEvent::NavigateToTab(tab) => match tab {
                 "skills" => self.active_tab = ActiveTab::Skills,

@@ -15,6 +15,7 @@ use crate::agent::{
     ToolInvocationRecord, parse_slash_command, run_agent_turn,
 };
 use crate::config::{AppConfig, CURRENT_SCHEMA_VERSION, McpServerConfig};
+use crate::crypto::{get_or_create_local_master_key, try_get_local_master_key};
 use crate::diagnostics::append_rotating_log;
 use crate::error::{NcxError, Result};
 use crate::mcp::{McpManager, McpServerSnapshot};
@@ -151,6 +152,11 @@ pub enum UiCommand {
     LookupReceipt(String),
     FetchStatsMetrics(String),
     FetchPlatformStatus,
+    ExportConversations {
+        path: PathBuf,
+        markdown: bool,
+    },
+    WipeLocalData,
     Shutdown,
 }
 
@@ -228,6 +234,7 @@ pub enum CoreEvent {
     ReceiptLoaded(std::result::Result<ReceiptLookup, String>),
     StatsMetricsLoaded(std::result::Result<StatsMetricsResponse, String>),
     PlatformStatusLoaded(std::result::Result<PlatformStatusResponse, String>),
+    LocalDataWiped,
     NavigateToTab(&'static str),
     Toast {
         level: ToastLevel,
@@ -756,9 +763,10 @@ impl BackendActor {
                 self.emit_queued_prompts().await;
                 self.persist_active_conversation().await;
                 let storage = self.storage.clone();
+                let vault = Arc::clone(&self.vault);
                 let loaded = tokio::task::spawn_blocking(move || {
-                    let path = storage.conversation_file_path(id);
-                    storage.read_json::<Conversation>(&path)
+                    let key = try_get_local_master_key(vault.as_ref()).ok().flatten();
+                    storage.load_conversation(id, key.as_deref())
                 })
                 .await;
                 match loaded {
@@ -1059,6 +1067,80 @@ impl BackendActor {
             UiCommand::LookupReceipt(req_id) => self.spawn_lookup_receipt(req_id),
             UiCommand::FetchStatsMetrics(timespan) => self.spawn_fetch_stats(timespan),
             UiCommand::FetchPlatformStatus => self.spawn_fetch_status(),
+            UiCommand::ExportConversations { path, markdown } => {
+                self.persist_active_conversation().await;
+                let storage = self.storage.clone();
+                let vault = Arc::clone(&self.vault);
+                let res = tokio::task::spawn_blocking(move || {
+                    let key = try_get_local_master_key(vault.as_ref()).ok().flatten();
+                    storage.export_conversations_to_path(&path, markdown, key.as_deref())
+                })
+                .await;
+                match res {
+                    Ok(Ok(count)) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Success,
+                                message: format!("Exported {count} conversation(s)."),
+                            })
+                            .await;
+                    }
+                    Ok(Err(e)) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: format!("Export failed: {e}"),
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: format!("Export task failed: {e}"),
+                            })
+                            .await;
+                    }
+                }
+            }
+            UiCommand::WipeLocalData => {
+                self.cancel_active_turn();
+                self.checkpoints.clear();
+                self.queued_prompts.clear();
+                self.summaries.clear();
+                self.active_conversation = Conversation::new();
+                self.config.pinned_conversations.clear();
+                self.save_config_async().await;
+                let storage = self.storage.clone();
+                let res = tokio::task::spawn_blocking(move || storage.wipe_all_local_data()).await;
+                match res {
+                    Ok(Ok(())) => {
+                        self.bridge.emit_async(CoreEvent::LocalDataWiped).await;
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Success,
+                                message: "Wiped all local conversations and logs.".to_owned(),
+                            })
+                            .await;
+                    }
+                    Ok(Err(e)) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: format!("Failed wiping local data: {e}"),
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: format!("Wipe task failed: {e}"),
+                            })
+                            .await;
+                    }
+                }
+            }
             UiCommand::Shutdown => {}
         }
     }
@@ -1877,11 +1959,17 @@ impl BackendActor {
             .sort_by(|a, b| b.updated_utc.cmp(&a.updated_utc));
 
         let storage = self.storage.clone();
+        let vault = Arc::clone(&self.vault);
+        let encrypt = self.config.encrypt_local_conversations;
         let conv = self.active_conversation.clone();
         let summaries = self.summaries.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let conv_path = storage.conversation_file_path(conv.id);
-            let _ = storage.write_json(&conv_path, &conv);
+            let key = if encrypt {
+                get_or_create_local_master_key(vault.as_ref()).ok()
+            } else {
+                None
+            };
+            let _ = storage.save_conversation(&conv, key.as_deref());
             let idx_path = storage.conversation_index_path();
             let _ = storage.write_json(&idx_path, &summaries);
         })

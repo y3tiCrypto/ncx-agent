@@ -6,7 +6,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::agent::{Conversation, ConversationTurn};
 use crate::config::{AppConfig, CURRENT_SCHEMA_VERSION, McpServerConfig};
+use crate::crypto::{EncryptedEnvelope, decrypt_envelope, encrypt_envelope};
 use crate::error::{NcxError, Result};
 
 fn default_mcp_schema_version() -> u32 {
@@ -57,15 +59,10 @@ impl AppStorage {
         fs::create_dir_all(base_dir.join("conversations"))?;
         fs::create_dir_all(base_dir.join("skills"))?;
         fs::create_dir_all(base_dir.join("logs"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&base_dir, fs::Permissions::from_mode(0o700));
-            let _ = fs::set_permissions(
-                base_dir.join("conversations"),
-                fs::Permissions::from_mode(0o700),
-            );
-        }
+        // Harden local storage ACLs across all platforms (Unix 0o700 + Windows user-only NTFS ACL).
+        ncx_sandbox::harden_storage_dir_permissions(&base_dir);
+        ncx_sandbox::harden_storage_dir_permissions(&base_dir.join("conversations"));
+        ncx_sandbox::harden_storage_dir_permissions(&base_dir.join("logs"));
         Ok(Self { base_dir })
     }
 
@@ -162,6 +159,134 @@ impl AppStorage {
         let path = self.conversation_file_path(id);
         if path.exists() {
             fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// Saves a conversation atomically — encrypted with HKDF-SHA-512 + ChaCha20-Poly1305
+    /// when `master_key` is provided, or plaintext JSON otherwise.
+    pub fn save_conversation(
+        &self,
+        conv: &Conversation,
+        master_key: Option<&[u8; 32]>,
+    ) -> Result<()> {
+        let path = self.conversation_file_path(conv.id);
+        if let Some(key) = master_key {
+            let raw = serde_json::to_vec(conv)
+                .map_err(|e| NcxError::Storage(format!("failed serializing conversation: {e}")))?;
+            let ctx = format!("conversation:{}", conv.id);
+            let env = encrypt_envelope(key, &ctx, &raw)?;
+            write_json_atomic(&path, &env)
+        } else {
+            write_json_atomic(&path, conv)
+        }
+    }
+
+    /// Loads a conversation file, transparently decrypting `EncryptedEnvelope` payloads
+    /// while remaining backwards-compatible with existing plaintext conversations.
+    pub fn load_conversation(
+        &self,
+        id: Uuid,
+        master_key: Option<&[u8; 32]>,
+    ) -> Result<Conversation> {
+        let path = self.conversation_file_path(id);
+        let meta = fs::metadata(&path)?;
+        if meta.len() > MAX_STORAGE_FILE_BYTES {
+            return Err(NcxError::Storage(format!(
+                "conversation file exceeds safety limit of {MAX_STORAGE_FILE_BYTES} bytes"
+            )));
+        }
+        let bytes = fs::read(&path)?;
+        if let Ok(env) = serde_json::from_slice::<EncryptedEnvelope>(&bytes)
+            && env.ncx_encrypted
+        {
+            let key = master_key.ok_or_else(|| {
+                NcxError::Security(
+                    "conversation is encrypted but local master key was not found in OS Credential Vault"
+                        .to_owned(),
+                )
+            })?;
+            let ctx = format!("conversation:{id}");
+            let decrypted = decrypt_envelope(key, &ctx, &env)?;
+            return serde_json::from_slice(&decrypted).map_err(|e| {
+                NcxError::Storage(format!("corrupt decrypted conversation JSON: {e}"))
+            });
+        }
+        serde_json::from_slice(&bytes).map_err(|e| {
+            NcxError::Storage(format!(
+                "corrupt conversation JSON at '{}': {e}",
+                path.display()
+            ))
+        })
+    }
+
+    /// Exports all saved conversations into a single JSON or Markdown archive at `dest_path`.
+    pub fn export_conversations_to_path(
+        &self,
+        dest_path: &Path,
+        markdown: bool,
+        master_key: Option<&[u8; 32]>,
+    ) -> Result<usize> {
+        let mut conversations = Vec::new();
+        if let Ok(entries) = fs::read_dir(self.conversations_dir()) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                    && let Ok(id) = Uuid::parse_str(stem)
+                    && let Ok(conv) = self.load_conversation(id, master_key)
+                {
+                    conversations.push(conv);
+                }
+            }
+        }
+        conversations.sort_by(|a, b| b.updated_utc.cmp(&a.updated_utc));
+        let count = conversations.len();
+
+        if markdown {
+            let mut out = format!("# NCX-Agent Conversation Export ({count} conversations)\n\n");
+            for conv in &conversations {
+                out.push_str(&format!("## {} (`{}`)\n\n", conv.title, conv.id));
+                for turn in &conv.turns {
+                    match turn {
+                        ConversationTurn::User { content, .. } => {
+                            out.push_str("### User\n\n");
+                            out.push_str(content);
+                            out.push_str("\n\n");
+                        }
+                        ConversationTurn::Assistant(a) => {
+                            out.push_str(&format!("### Assistant ({})\n\n", a.model_id));
+                            out.push_str(&a.content);
+                            out.push_str("\n\n");
+                        }
+                        ConversationTurn::SystemNotice { content, .. } => {
+                            out.push_str(&format!("> *Notice*: {content}\n\n"));
+                        }
+                    }
+                }
+                out.push_str("---\n\n");
+            }
+            fs::write(dest_path, out)?;
+        } else {
+            write_json_atomic(dest_path, &conversations)?;
+        }
+        Ok(count)
+    }
+
+    /// Deletes all saved conversations, index files, and rotating diagnostic logs locally.
+    pub fn wipe_all_local_data(&self) -> Result<()> {
+        for dir in [self.conversations_dir(), self.logs_dir()] {
+            if dir.exists() {
+                let _ = fs::remove_dir_all(&dir);
+                let _ = fs::create_dir_all(&dir);
+                ncx_sandbox::harden_storage_dir_permissions(&dir);
+            }
+        }
+        let idx = self.conversation_index_path();
+        if idx.exists() {
+            let _ = fs::remove_file(idx);
         }
         Ok(())
     }
@@ -285,6 +410,45 @@ mod tests {
         let backup_path = backup.expect("corrupt file should be quarantined");
         assert!(backup_path.exists());
         assert!(!storage.config_path().exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn encrypted_conversation_roundtrip_export_and_wipe() {
+        let dir = std::env::temp_dir().join(format!("ncx-agent-enc-{}", Uuid::new_v4()));
+        let storage = AppStorage::at_dir(dir.clone()).unwrap();
+        let master = [0x42u8; 32];
+
+        let mut conv = Conversation::new();
+        conv.push_user("Top secret on-prem prompt".to_owned());
+        storage.save_conversation(&conv, Some(&master)).unwrap();
+
+        // Confirm plaintext is NOT stored on disk when encrypted.
+        let disk_text = fs::read_to_string(storage.conversation_file_path(conv.id)).unwrap();
+        assert!(!disk_text.contains("Top secret on-prem prompt"));
+        assert!(disk_text.contains("hkdf-sha512+chacha20poly1305"));
+
+        // Confirm decryption fails without master key and succeeds with master key.
+        assert!(storage.load_conversation(conv.id, None).is_err());
+        let loaded = storage.load_conversation(conv.id, Some(&master)).unwrap();
+        assert_eq!(loaded.turns.len(), 1);
+
+        // Export to Markdown and verify content.
+        let md_path = dir.join("export.md");
+        let count = storage
+            .export_conversations_to_path(&md_path, true, Some(&master))
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(
+            fs::read_to_string(&md_path)
+                .unwrap()
+                .contains("Top secret on-prem prompt")
+        );
+
+        // Wipe removes all conversation files.
+        storage.wipe_all_local_data().unwrap();
+        assert!(!storage.conversation_file_path(conv.id).exists());
 
         let _ = fs::remove_dir_all(dir);
     }

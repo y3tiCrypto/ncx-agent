@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::config::{ConnectionProfile, PrivacyShieldMode, ProfileKind};
+use crate::crypto::{normalize_sha256_pin, sha256_hex};
 use crate::error::{NcxError, Result};
 use crate::ncx::types::{
     ChatCompletionRequest, ChatStreamEvent, FunctionCall, ModelInfo, ModelsListResponse,
@@ -26,15 +27,53 @@ const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum custom PEM CA certificate size (1 MiB).
 const MAX_CA_PEM_BYTES: u64 = 1024 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsPqStatus {
+    pub pq_enabled: bool,
+    pub preferred_kx: String,
+    pub supported_groups: Vec<String>,
+}
+
+static PQ_TLS_STATUS: OnceLock<TlsPqStatus> = OnceLock::new();
+
+/// Ensures the `rustls` `aws-lc-rs` crypto provider (preferring NIST FIPS 203 hybrid
+/// `X25519MLKEM768` PQ-TLS 1.3 key exchange) is installed process-wide and returns its status.
+pub fn ensure_pq_tls_provider() -> TlsPqStatus {
+    PQ_TLS_STATUS
+        .get_or_init(|| {
+            let provider = rustls::crypto::aws_lc_rs::default_provider();
+            let supported_groups: Vec<String> = provider
+                .kx_groups
+                .iter()
+                .map(|g| format!("{:?}", g.name()))
+                .collect();
+            let preferred_kx = supported_groups
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Unknown".to_owned());
+            let pq_enabled = supported_groups
+                .iter()
+                .any(|g| g.to_ascii_uppercase().contains("MLKEM"));
+            let _ = provider.install_default();
+            TlsPqStatus {
+                pq_enabled,
+                preferred_kx,
+                supported_groups,
+            }
+        })
+        .clone()
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectionProbe {
     pub latency_ms: u64,
     pub model_count: usize,
     pub status_message: Option<String>,
     pub endpoint_url: String,
+    pub tls_kx_label: String,
 }
 
-/// Pooled, pure-Rust (`rustls`) NCX API v4.2.5 HTTP/SSE client.
+/// Pooled, pure-Rust (`rustls` + `aws-lc-rs` hybrid PQ `X25519MLKEM768`) NCX API v4.2.5 HTTP/SSE client.
 ///
 /// Reuses one `reqwest::Client` (HTTP/2 pool + TLS session cache) per active profile
 /// to keep RAM and handshake latency minimal.
@@ -45,6 +84,7 @@ pub struct NcxClient {
     origin_url: Url,
     is_cloud: bool,
     auth_optional: bool,
+    tls_pin_sha256: Option<String>,
     api_key: Option<SecretString>,
 }
 
@@ -64,6 +104,7 @@ impl NcxClient {
         profile: &ConnectionProfile,
         api_key: Option<SecretString>,
     ) -> Result<Self> {
+        let _ = ensure_pq_tls_provider();
         let base_url = profile.validated_base_url()?;
         let mut origin_url = base_url.clone();
         origin_url.set_path("");
@@ -77,16 +118,18 @@ impl NcxClient {
             .read_timeout(Duration::from_secs(600))
             .pool_max_idle_per_host(4)
             .pool_idle_timeout(Duration::from_secs(30))
+            .tls_info(true)
             // Never auto-follow HTTP redirects on API endpoints so Authorization Bearer
             // credentials can never be forwarded to a third-party redirect target.
             .redirect(redirect::Policy::none());
 
-        let (is_cloud, auth_optional) = match &profile.kind {
-            ProfileKind::Cloud { .. } => (true, false),
+        let (is_cloud, auth_optional, tls_pin_sha256) = match &profile.kind {
+            ProfileKind::Cloud { .. } => (true, false, None),
             ProfileKind::OnPrem {
                 custom_ca_pem_path,
                 allow_insecure_tls,
                 auth_optional,
+                tls_pin_sha256,
                 ..
             } => {
                 if let Some(ca_path) = custom_ca_pem_path {
@@ -115,7 +158,11 @@ impl NcxClient {
                 if *allow_insecure_tls {
                     builder = builder.danger_accept_invalid_certs(true);
                 }
-                (false, *auth_optional)
+                let normalized_pin = match tls_pin_sha256.as_deref().map(str::trim) {
+                    Some(raw) if !raw.is_empty() => Some(normalize_sha256_pin(raw)?),
+                    _ => None,
+                };
+                (false, *auth_optional, normalized_pin)
             }
         };
 
@@ -131,6 +178,7 @@ impl NcxClient {
             origin_url,
             is_cloud,
             auth_optional,
+            tls_pin_sha256,
             api_key: sanitized_key,
         })
     }
@@ -219,10 +267,34 @@ impl NcxClient {
         Ok(out)
     }
 
+    fn verify_tls_pin(&self, resp: &reqwest::Response) -> Result<()> {
+        let Some(expected) = &self.tls_pin_sha256 else {
+            return Ok(());
+        };
+        let peer_der = resp
+            .extensions()
+            .get::<reqwest::tls::TlsInfo>()
+            .and_then(|ti| ti.peer_certificate())
+            .ok_or_else(|| {
+                NcxError::Security(
+                    "TLS SHA-256 certificate pin is configured but connection did not present a TLS peer certificate".to_owned(),
+                )
+            })?;
+        let actual = sha256_hex(peer_der);
+        if &actual != expected {
+            return Err(NcxError::Security(format!(
+                "On-Prem TLS certificate SHA-256 pin mismatch (expected {expected}, got {actual})"
+            )));
+        }
+        Ok(())
+    }
+
     async fn check_status(
+        &self,
         resp: reqwest::Response,
         endpoint_name: &str,
     ) -> Result<reqwest::Response> {
+        self.verify_tls_pin(&resp)?;
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
@@ -313,7 +385,7 @@ impl NcxClient {
         let resp = self
             .send_with_retry(cancel, || self.http.get(&url).headers(headers.clone()))
             .await?;
-        let resp = Self::check_status(resp, "/models").await?;
+        let resp = self.check_status(resp, "/models").await?;
         let bytes = Self::read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES, cancel).await?;
         let parsed: ModelsListResponse = serde_json::from_slice(&bytes)
             .map_err(|e| NcxError::InvalidPayload(format!("invalid /models response: {e}")))?;
@@ -337,11 +409,22 @@ impl NcxClient {
             Ok(s) if !s.overall.message.is_empty() => Some(s.overall.message),
             _ => None,
         };
+        let tls_kx_label = if self.base_url.scheme() == "https" {
+            let pq = ensure_pq_tls_provider();
+            if pq.pq_enabled {
+                format!("TLS 1.3 · {} (Hybrid PQ)", pq.preferred_kx)
+            } else {
+                format!("TLS 1.3 · {}", pq.preferred_kx)
+            }
+        } else {
+            "Plaintext LAN HTTP".to_owned()
+        };
         Ok(ConnectionProbe {
             latency_ms,
             model_count: models.len(),
             status_message,
             endpoint_url: self.base_url.as_str().to_owned(),
+            tls_kx_label,
         })
     }
 
@@ -368,7 +451,7 @@ impl NcxClient {
             })
             .await?;
 
-        let resp = Self::check_status(resp, "/chat/completions").await?;
+        let resp = self.check_status(resp, "/chat/completions").await?;
         let meta = extract_response_meta(resp.headers(), request_id);
         on_event(ChatStreamEvent::Meta(meta.clone()));
 
@@ -473,7 +556,7 @@ impl NcxClient {
                 res.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?
             }
         };
-        let resp = Self::check_status(resp, "/usage").await?;
+        let resp = self.check_status(resp, "/usage").await?;
         let bytes = Self::read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES, cancel).await?;
         let raw: Value = serde_json::from_slice(&bytes)
             .map_err(|e| NcxError::InvalidPayload(format!("invalid /usage response: {e}")))?;
@@ -505,6 +588,7 @@ impl NcxClient {
         };
 
         let status = resp.status();
+        self.verify_tls_pin(&resp)?;
         // Per NCX docs: HTTP 404 on `?request_id=` indicates `billed: false` (unbilled/not found).
         if status == StatusCode::NOT_FOUND {
             let bytes = Self::read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES, cancel).await?;
@@ -513,7 +597,7 @@ impl NcxClient {
             return Ok(ReceiptLookup::from_raw(trimmed.to_owned(), false, raw));
         }
 
-        let resp = Self::check_status(resp, "/usage?request_id").await?;
+        let resp = self.check_status(resp, "/usage?request_id").await?;
         let bytes = Self::read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES, cancel).await?;
         let raw: Value = serde_json::from_slice(&bytes)
             .map_err(|e| NcxError::InvalidPayload(format!("invalid receipt response: {e}")))?;
@@ -543,7 +627,7 @@ impl NcxClient {
                 res.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?
             }
         };
-        let resp = Self::check_status(resp, "/stats/metrics").await?;
+        let resp = self.check_status(resp, "/stats/metrics").await?;
         let bytes = Self::read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES, cancel).await?;
         serde_json::from_slice(&bytes)
             .map_err(|e| NcxError::InvalidPayload(format!("invalid /stats/metrics response: {e}")))
@@ -564,7 +648,7 @@ impl NcxClient {
                 res.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?
             }
         };
-        let resp = Self::check_status(resp, "/api/v1/status").await?;
+        let resp = self.check_status(resp, "/api/v1/status").await?;
         let bytes = Self::read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES, cancel).await?;
         serde_json::from_slice(&bytes)
             .map_err(|e| NcxError::InvalidPayload(format!("invalid /api/v1/status response: {e}")))
@@ -893,6 +977,8 @@ mod tests {
                 custom_ca_pem_path: None,
                 allow_insecure_tls: false,
                 auth_optional: true,
+                tls_pin_sha256: None,
+                allowed_hosts: Vec::new(),
             },
         }
     }
@@ -1088,6 +1174,17 @@ mod tests {
             .unwrap();
         server.await.unwrap();
         assert_eq!(content, "Recovered");
+    }
+
+    #[test]
+    fn pq_tls_provider_prefers_x25519mlkem768() {
+        let status = ensure_pq_tls_provider();
+        assert!(status.pq_enabled, "expected ML-KEM hybrid PQ-TLS group");
+        assert!(
+            status.preferred_kx.to_ascii_uppercase().contains("MLKEM"),
+            "expected preferred KX group to be hybrid PQ ML-KEM, got {}",
+            status.preferred_kx
+        );
     }
 
     #[tokio::test]

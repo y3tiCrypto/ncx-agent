@@ -211,7 +211,11 @@ pub async fn run_sandboxed_command_streaming(
     let timeout = Duration::from_secs(timeout_secs.clamp(5, 300));
     let start = Instant::now();
 
-    let mut cmd = build_os_shell_command(trimmed);
+    let mut confinement = ncx_sandbox::ProcessConfinement::new(workspace_root);
+    let mut cmd = Command::from(ncx_sandbox::build_confined_shell_command(
+        workspace_root,
+        trimmed,
+    ));
     cmd.current_dir(workspace_root)
         .env_clear()
         .envs(sanitized_child_env())
@@ -223,6 +227,9 @@ pub async fn run_sandboxed_command_streaming(
     let mut child = cmd
         .spawn()
         .map_err(|e| NcxError::Tool(format!("failed to spawn command shell: {e}")))?;
+    if let Some(pid) = child.id() {
+        let _ = confinement.attach_child_pid(pid);
+    }
 
     let stdout_pipe = child
         .stdout
@@ -241,6 +248,7 @@ pub async fn run_sandboxed_command_streaming(
 
     let status = tokio::select! {
         _ = cancel.cancelled() => {
+            confinement.terminate_all();
             let _ = child.kill().await;
             let _ = child.wait().await;
             out_task.abort();
@@ -251,11 +259,13 @@ pub async fn run_sandboxed_command_streaming(
             match res {
                 Ok(Ok(status)) => status,
                 Ok(Err(e)) => {
+                    confinement.terminate_all();
                     out_task.abort();
                     err_task.abort();
                     return Err(NcxError::Tool(format!("failed waiting for command: {e}")));
                 }
                 Err(_) => {
+                    confinement.terminate_all();
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     out_task.abort();
@@ -265,6 +275,7 @@ pub async fn run_sandboxed_command_streaming(
             }
         }
     };
+    drop(confinement);
 
     let (stdout_bytes, out_trunc) = out_task.await.unwrap_or_default();
     let (stderr_bytes, err_trunc) = err_task.await.unwrap_or_default();
@@ -323,30 +334,6 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
         cb(&pending);
     }
     (captured, truncated)
-}
-
-#[cfg(target_os = "windows")]
-fn build_os_shell_command(command: &str) -> Command {
-    // Resolve absolute system PowerShell binary path (AUDIT-02) to eliminate CWD/PATH
-    // executable hijacking, and do NOT pass `-ExecutionPolicy Bypass`.
-    let system_root = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
-    let ps_path = system_root
-        .join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-    let mut cmd = Command::new(ps_path);
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-    cmd
-}
-
-#[cfg(not(target_os = "windows"))]
-fn build_os_shell_command(command: &str) -> Command {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", command]);
-    cmd
 }
 
 #[cfg(test)]

@@ -163,6 +163,12 @@ pub enum ProfileKind {
         allow_insecure_tls: bool,
         /// Whether unauthenticated calls are permitted if no API key is configured.
         auth_optional: bool,
+        /// Optional SHA-256 hex digest pinning the leaf TLS certificate for enterprise On-Prem.
+        #[serde(default)]
+        tls_pin_sha256: Option<String>,
+        /// Optional strict hostname/IP allowlist restricting which hosts this On-Prem profile may reach.
+        #[serde(default)]
+        allowed_hosts: Vec<String>,
     },
 }
 
@@ -193,6 +199,8 @@ impl ConnectionProfile {
                 custom_ca_pem_path: None,
                 allow_insecure_tls: false,
                 auth_optional: true,
+                tls_pin_sha256: None,
+                allowed_hosts: Vec::new(),
             },
         }
     }
@@ -247,17 +255,35 @@ impl ConnectionProfile {
                     )));
                 }
             }
-            ProfileKind::OnPrem { .. } => {
+            ProfileKind::OnPrem {
+                tls_pin_sha256,
+                allowed_hosts,
+                ..
+            } => {
                 if parsed.scheme() != "http" && parsed.scheme() != "https" {
                     return Err(NcxError::Security(format!(
                         "On-Prem profile scheme '{}' is unsupported (only http/https allowed)",
                         parsed.scheme()
                     )));
                 }
-                if parsed.host_str().is_none() {
-                    return Err(NcxError::Config(
-                        "On-Prem URL must specify a hostname or IP address".to_owned(),
-                    ));
+                let host = parsed.host_str().ok_or_else(|| {
+                    NcxError::Config("On-Prem URL must specify a hostname or IP address".to_owned())
+                })?;
+                if !allowed_hosts.is_empty() {
+                    let host_lower = host.to_ascii_lowercase();
+                    let allowed = allowed_hosts
+                        .iter()
+                        .map(|h| h.trim().to_ascii_lowercase())
+                        .filter(|h| !h.is_empty())
+                        .any(|h| h == host_lower);
+                    if !allowed {
+                        return Err(NcxError::Security(format!(
+                            "On-Prem host '{host}' is blocked by this profile's allowed_hosts policy"
+                        )));
+                    }
+                }
+                if let Some(pin) = tls_pin_sha256.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let _ = crate::crypto::normalize_sha256_pin(pin)?;
                 }
             }
         }
@@ -369,6 +395,10 @@ pub struct AppConfig {
     /// Recent workspace folders shown under Projects in the sidebar.
     #[serde(default)]
     pub recent_workspaces: Vec<PathBuf>,
+    /// Encrypt saved local conversation JSON files using HKDF-SHA-512 + ChaCha20-Poly1305
+    /// keyed from the OS Credential Manager (opt-in at-rest encryption).
+    #[serde(default)]
+    pub encrypt_local_conversations: bool,
 }
 
 impl Default for AppConfig {
@@ -392,6 +422,7 @@ impl Default for AppConfig {
             send_with_ctrl_enter: false,
             pinned_conversations: Vec::new(),
             recent_workspaces: Vec::new(),
+            encrypt_local_conversations: false,
         }
     }
 }
@@ -471,6 +502,8 @@ mod tests {
                 custom_ca_pem_path: None,
                 allow_insecure_tls: false,
                 auth_optional: true,
+                tls_pin_sha256: None,
+                allowed_hosts: Vec::new(),
             },
         };
         assert!(embedded.validated_base_url().is_err());
@@ -489,8 +522,41 @@ mod tests {
                 custom_ca_pem_path: None,
                 allow_insecure_tls: false,
                 auth_optional: true,
+                tls_pin_sha256: None,
+                allowed_hosts: Vec::new(),
             },
         };
         assert!(file_scheme.validated_base_url().is_err());
+    }
+
+    #[test]
+    fn on_prem_allowed_hosts_and_tls_pin_policies_enforce_strictly() {
+        let blocked = ConnectionProfile {
+            id: Uuid::new_v4(),
+            name: "Enterprise".to_owned(),
+            kind: ProfileKind::OnPrem {
+                base_url: "https://rogue.lan:8443/v1".to_owned(),
+                custom_ca_pem_path: None,
+                allow_insecure_tls: false,
+                auth_optional: false,
+                tls_pin_sha256: None,
+                allowed_hosts: vec!["ncx-gpu.corp.local".to_owned()],
+            },
+        };
+        assert!(blocked.validated_base_url().is_err());
+
+        let bad_pin = ConnectionProfile {
+            id: Uuid::new_v4(),
+            name: "BadPin".to_owned(),
+            kind: ProfileKind::OnPrem {
+                base_url: "https://ncx-gpu.corp.local:8443/v1".to_owned(),
+                custom_ca_pem_path: None,
+                allow_insecure_tls: false,
+                auth_optional: false,
+                tls_pin_sha256: Some("not-hex".to_owned()),
+                allowed_hosts: vec!["ncx-gpu.corp.local".to_owned()],
+            },
+        };
+        assert!(bad_pin.validated_base_url().is_err());
     }
 }
