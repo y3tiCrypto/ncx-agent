@@ -1,6 +1,7 @@
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use egui_plot::{Legend, Line, Plot, PlotPoints};
-use ncx_core::{UiCommand, UsageQuery};
+use ncx_core::ncx::types::{InfraGroup, InfraNode};
+use ncx_core::{StatsMetricsResponse, UiCommand, UsageQuery};
 
 use crate::app::{NcxAgentApp, SettingsTab, UsagePeriodTab};
 use crate::icons::{Icon, icon_button, paint_icon};
@@ -497,7 +498,12 @@ fn render_fleet_telemetry_card(app: &mut NcxAgentApp, ui: &mut Ui, p: &ThemePale
             match res {
                 Ok(metrics) => {
                     let s = &metrics.summary;
-                    let nodes_str = format!("{}/{}", s.online_nodes, s.total_compute_nodes);
+                    let banned_count = hidden_banned_unit_count(metrics);
+                    let visible_total_nodes = s
+                        .total_compute_nodes
+                        .saturating_sub(banned_count)
+                        .max(s.online_nodes);
+                    let nodes_str = format!("{}/{}", s.online_nodes, visible_total_nodes);
                     let units_str = s.total_active_units.to_string();
                     let tflops_str = format!("{:.1}", s.total_tflops_capacity);
                     let inf_str = s.total_inferences_24h.to_string();
@@ -520,16 +526,14 @@ fn render_fleet_telemetry_card(app: &mut NcxAgentApp, ui: &mut Ui, p: &ThemePale
                     // Render live horizontal bar charts for distribution series (e.g. gpu_brand_distribution)
                     for chart in metrics.charts.values() {
                         if !chart.series.is_empty() && !chart.labels.is_empty() {
+                            let visible = filter_visible_distribution(&chart.labels, &chart.series);
+                            if visible.is_empty() {
+                                continue;
+                            }
                             ui.add_space(14.0);
                             hairline_divider(ui, p);
                             ui.add_space(10.0);
-                            render_distribution_bars(
-                                ui,
-                                p,
-                                &chart.title,
-                                &chart.labels,
-                                &chart.series,
-                            );
+                            render_distribution_bars(ui, p, &chart.title, &visible);
                         }
                     }
 
@@ -541,11 +545,15 @@ fn render_fleet_telemetry_card(app: &mut NcxAgentApp, ui: &mut Ui, p: &ThemePale
                         Color32::from_rgb(56, 189, 248),
                     ];
                     for (key, chart) in &metrics.charts {
-                        if chart.datasets.is_empty() {
+                        let visible_datasets: Vec<_> = chart
+                            .datasets
+                            .iter()
+                            .filter(|ds| !is_hidden_metric_label(&ds.name))
+                            .collect();
+                        if visible_datasets.is_empty() {
                             continue;
                         }
-                        let has_signal = chart
-                            .datasets
+                        let has_signal = visible_datasets
                             .iter()
                             .any(|ds| ds.data.iter().any(|&v| v.abs() > f64::EPSILON));
 
@@ -583,7 +591,7 @@ fn render_fleet_telemetry_card(app: &mut NcxAgentApp, ui: &mut Ui, p: &ThemePale
                                         .show_background(false)
                                         .legend(Legend::default())
                                         .show(ui, |plot_ui| {
-                                            for (idx, ds) in chart.datasets.iter().enumerate() {
+                                            for (idx, ds) in visible_datasets.iter().enumerate() {
                                                 let pts: PlotPoints<'_> = ds
                                                     .data
                                                     .iter()
@@ -609,16 +617,135 @@ fn render_fleet_telemetry_card(app: &mut NcxAgentApp, ui: &mut Ui, p: &ThemePale
     });
 }
 
+/// Returns true for internal/moderation telemetry categories (such as "Banned" units)
+/// that must not be displayed to end users in the Usage & Stats dashboard.
+fn is_hidden_metric_label(label: &str) -> bool {
+    label.to_ascii_lowercase().contains("banned")
+}
+
+/// Filters distribution chart `(label, value)` pairs to omit hidden categories before
+/// computing totals, maxima, and percentages.
+fn filter_visible_distribution<'a>(labels: &'a [String], values: &'a [f64]) -> Vec<(&'a str, f64)> {
+    labels
+        .iter()
+        .zip(values.iter())
+        .filter(|(label, _)| !is_hidden_metric_label(label))
+        .map(|(label, &val)| (label.as_str(), val))
+        .collect()
+}
+
+/// Extracts the hidden "Banned" unit count from fleet breakdown metrics (if present)
+/// so the top summary total remains consistent with the visible breakdown without
+/// exposing banned counts.
+fn hidden_banned_unit_count(metrics: &StatsMetricsResponse) -> u64 {
+    let chart = metrics.charts.get("fleet_status_breakdown").or_else(|| {
+        metrics
+            .charts
+            .values()
+            .find(|c| !c.series.is_empty() && c.labels.iter().any(|l| is_hidden_metric_label(l)))
+    });
+    let Some(chart) = chart else {
+        return 0;
+    };
+    let sum: f64 = chart
+        .labels
+        .iter()
+        .zip(chart.series.iter())
+        .filter(|(label, _)| is_hidden_metric_label(label))
+        .map(|(_, &val)| {
+            if val.is_finite() && val > 0.0 {
+                val
+            } else {
+                0.0
+            }
+        })
+        .sum();
+    sum.round() as u64
+}
+
+fn contains_hidden_backup_marker(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("offsite") || lower.contains("backup")
+}
+
+/// Returns true for internal encrypted offsite backup nodes that should not be advertised
+/// to end users in the Platform Operational Status card.
+fn is_hidden_infra_node(node: &InfraNode) -> bool {
+    contains_hidden_backup_marker(&node.role)
+        || contains_hidden_backup_marker(&node.name)
+        || contains_hidden_backup_marker(&node.id)
+}
+
+/// Strips backup-vault suffixes (e.g. `" & Backup Vaults"`) from infrastructure group titles
+/// so hidden offsite backups are not advertised in group headers.
+fn sanitize_infra_group_title(title: &str) -> String {
+    let mut current = title.trim().to_owned();
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let mut stripped = false;
+        for sep in [" & ", " / ", " and ", ", "] {
+            if let Some(pos) = lower.rfind(sep) {
+                let tail = &lower[pos + sep.len()..];
+                if tail.contains("offsite") || tail.contains("backup") {
+                    current.truncate(pos);
+                    current = current.trim_end().to_owned();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    current
+}
+
+struct VisibleInfraGroup<'a> {
+    id: &'a str,
+    title: String,
+    nodes: Vec<&'a InfraNode>,
+}
+
+/// Filters infrastructure status groups to hide encrypted offsite backup nodes, drops any
+/// group left empty, sanitizes group titles, and recomputes visible online/total node counts.
+fn filter_visible_infra_groups(groups: &[InfraGroup]) -> (Vec<VisibleInfraGroup<'_>>, u64, u64) {
+    let mut visible = Vec::with_capacity(groups.len());
+    let mut online_nodes: u64 = 0;
+    let mut total_nodes: u64 = 0;
+
+    for group in groups {
+        let nodes: Vec<&InfraNode> = group
+            .nodes
+            .iter()
+            .filter(|n| !is_hidden_infra_node(n))
+            .collect();
+        if nodes.is_empty() {
+            continue;
+        }
+        total_nodes += nodes.len() as u64;
+        online_nodes += nodes
+            .iter()
+            .filter(|n| n.status.eq_ignore_ascii_case("operational"))
+            .count() as u64;
+        visible.push(VisibleInfraGroup {
+            id: &group.id,
+            title: sanitize_infra_group_title(&group.title),
+            nodes,
+        });
+    }
+
+    (visible, online_nodes, total_nodes)
+}
+
 /// Custom painted sleek horizontal distribution bar chart (renders live NCX GPU fleet breakdown).
-fn render_distribution_bars(
-    ui: &mut Ui,
-    p: &ThemePalette,
-    title: &str,
-    labels: &[String],
-    values: &[f64],
-) {
-    let total: f64 = values.iter().copied().sum::<f64>().max(1.0);
-    let max_val: f64 = values.iter().copied().fold(0.0_f64, f64::max).max(1.0);
+fn render_distribution_bars(ui: &mut Ui, p: &ThemePalette, title: &str, entries: &[(&str, f64)]) {
+    let total: f64 = entries.iter().map(|(_, v)| *v).sum::<f64>().max(1.0);
+    let max_val: f64 = entries
+        .iter()
+        .map(|(_, v)| *v)
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
 
     ui.horizontal(|ui| {
         ui.label(
@@ -649,7 +776,7 @@ fn render_distribution_bars(
         p.warning,
     ];
 
-    for (idx, (label, &val)) in labels.iter().zip(values.iter()).enumerate() {
+    for (idx, &(label, val)) in entries.iter().enumerate() {
         let frac = (val / max_val) as f32;
         let pct = (val / total) * 100.0;
         let label_lower = label.to_ascii_lowercase();
@@ -657,8 +784,6 @@ fn render_distribution_bars(
             p.success
         } else if label_lower.contains("offline") {
             p.text_muted
-        } else if label_lower.contains("banned") {
-            p.danger
         } else if label_lower.contains("idle") || label_lower.contains("standby") {
             p.warning
         } else {
@@ -735,6 +860,16 @@ fn render_platform_status_card(app: &mut NcxAgentApp, ui: &mut Ui, p: &ThemePale
             match res {
                 Ok(st) => {
                     let ok = st.overall.status.eq_ignore_ascii_case("operational");
+                    let (visible_groups, visible_online, visible_total) =
+                        filter_visible_infra_groups(&st.infrastructure.groups);
+                    let (online_nodes, total_nodes) = if !st.infrastructure.groups.is_empty() {
+                        (visible_online, visible_total)
+                    } else {
+                        (
+                            st.infrastructure.summary.online_nodes,
+                            st.infrastructure.summary.total_nodes,
+                        )
+                    };
                     Frame::NONE
                         .fill(p.bg_canvas)
                         .stroke(Stroke::new(1.0, p.border_subtle))
@@ -755,9 +890,7 @@ fn render_platform_status_card(app: &mut NcxAgentApp, ui: &mut Ui, p: &ThemePale
                                         pill_badge(
                                             ui,
                                             &format!(
-                                                "{}/{} nodes · {:.1}% uptime",
-                                                st.infrastructure.summary.online_nodes,
-                                                st.infrastructure.summary.total_nodes,
+                                                "{online_nodes}/{total_nodes} nodes · {:.1}% uptime",
                                                 st.infrastructure.summary.uptime_pct
                                             ),
                                             p.bg_elevated,
@@ -768,9 +901,9 @@ fn render_platform_status_card(app: &mut NcxAgentApp, ui: &mut Ui, p: &ThemePale
                             });
                         });
 
-                    if !st.infrastructure.groups.is_empty() {
+                    if !visible_groups.is_empty() {
                         ui.add_space(8.0);
-                        for group in &st.infrastructure.groups {
+                        for group in &visible_groups {
                             egui::CollapsingHeader::new(
                                 RichText::new(format!(
                                     "{} ({} nodes)",
@@ -780,7 +913,7 @@ fn render_platform_status_card(app: &mut NcxAgentApp, ui: &mut Ui, p: &ThemePale
                                 .size(12.5)
                                 .color(p.text_secondary),
                             )
-                            .id_salt(("status_grp", &group.id))
+                            .id_salt(("status_grp", group.id))
                             .show(ui, |ui| {
                                 for node in &group.nodes {
                                     ui.horizontal(|ui| {
@@ -878,4 +1011,145 @@ fn kpi_row(ui: &mut Ui, p: &ThemePalette, items: &[(&str, &str, Color32)]) {
                 });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ncx_core::ncx::types::{StatsChart, StatsSummary};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn hides_banned_units_from_distribution_and_summary_total() {
+        let labels = vec![
+            "Online Active".to_owned(),
+            "Idle Standby".to_owned(),
+            "Offline".to_owned(),
+            "Banned".to_owned(),
+        ];
+        let values = vec![37.0, 2.0, 24.0, 5.0];
+
+        let visible = filter_visible_distribution(&labels, &values);
+        assert_eq!(visible.len(), 3);
+        assert!(
+            visible
+                .iter()
+                .all(|(l, _)| !l.eq_ignore_ascii_case("banned"))
+        );
+        let visible_sum: f64 = visible.iter().map(|(_, v)| *v).sum();
+        assert!((visible_sum - 63.0).abs() < f64::EPSILON);
+
+        let mut charts = BTreeMap::new();
+        charts.insert(
+            "fleet_status_breakdown".to_owned(),
+            StatsChart {
+                title: "Fleet Node Status Breakdown".to_owned(),
+                labels,
+                datasets: Vec::new(),
+                series: values,
+            },
+        );
+        let metrics = StatsMetricsResponse {
+            success: true,
+            timestamp: None,
+            timespan: Some("7d".to_owned()),
+            summary: StatsSummary {
+                total_compute_nodes: 68,
+                online_nodes: 37,
+                ..StatsSummary::default()
+            },
+            charts,
+        };
+        assert_eq!(hidden_banned_unit_count(&metrics), 5);
+        assert_eq!(
+            metrics
+                .summary
+                .total_compute_nodes
+                .saturating_sub(hidden_banned_unit_count(&metrics)),
+            63
+        );
+    }
+
+    #[test]
+    fn hides_encrypted_offsite_backup_vaults_and_recomputes_counts() {
+        let mk = |id: &str, name: &str, role: &str, region: &str| InfraNode {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            role: role.to_owned(),
+            region: region.to_owned(),
+            region_code: region.to_owned(),
+            status: "operational".to_owned(),
+            uptime: "Active".to_owned(),
+            last_heartbeat_sec_ago: Some(12),
+        };
+
+        let groups = vec![
+            InfraGroup {
+                id: "core".to_owned(),
+                title: "Core Platform & Control Plane".to_owned(),
+                nodes: vec![mk("ncx-lb-uk-1", "Anycast Load Balancer", "lb", "UK")],
+            },
+            InfraGroup {
+                id: "storage".to_owned(),
+                title: "Sovereign S3 Storage & Backup Vaults".to_owned(),
+                nodes: vec![
+                    mk(
+                        "ncx-s3_storage-uk-1",
+                        "Sovereign S3 Object Storage",
+                        "s3_storage",
+                        "UK",
+                    ),
+                    mk(
+                        "ncx-s3_storage-us-1",
+                        "Sovereign S3 Object Storage",
+                        "s3_storage",
+                        "US-E",
+                    ),
+                    mk(
+                        "ncx-s3_storage-apac-1",
+                        "Sovereign S3 Object Storage",
+                        "s3_storage",
+                        "APAC",
+                    ),
+                    mk(
+                        "ncx-backup_vault-uk-1",
+                        "Encrypted Offsite Backup Vault",
+                        "backup_vault",
+                        "UK",
+                    ),
+                    mk(
+                        "ncx-backup_vault-us-1",
+                        "Encrypted Offsite Backup Vault",
+                        "backup_vault",
+                        "US-E",
+                    ),
+                ],
+            },
+            InfraGroup {
+                id: "dr_only".to_owned(),
+                title: "Offsite Backups".to_owned(),
+                nodes: vec![mk(
+                    "ncx-offsite-eu-1",
+                    "Cold Offsite Vault",
+                    "offsite_dr",
+                    "EU",
+                )],
+            },
+        ];
+
+        let (visible, online, total) = filter_visible_infra_groups(&groups);
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[0].title, "Core Platform & Control Plane");
+        assert_eq!(visible[1].title, "Sovereign S3 Storage");
+        assert_eq!(visible[1].nodes.len(), 3);
+        assert_eq!(online, 4);
+        assert_eq!(total, 4);
+        assert!(visible.iter().all(|g| {
+            !g.title.to_ascii_lowercase().contains("backup")
+                && g.nodes.iter().all(|n| {
+                    !n.name.to_ascii_lowercase().contains("offsite")
+                        && !n.name.to_ascii_lowercase().contains("backup")
+                })
+        }));
+    }
 }

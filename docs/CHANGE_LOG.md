@@ -8,7 +8,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.0.4` enhancements.
+- Post-`1.0.5` enhancements.
+
+---
+
+## [1.0.5] - 2026-12-15
+
+Patch release filtering internal operational details from the end-user **Usage & Stats** dashboard.
+
+### Changed
+- **Platform Operational Status (`GET /api/v1/status` in `crates/ncx-gui/src/views/usage.rs`)**:
+  - Filtered out internal Encrypted Offsite Backup Vault nodes (`role`/`name`/`id` matching `offsite` or `backup`), sanitized group titles to omit `"& Backup Vaults"` (e.g., `"Sovereign S3 Storage"`), skipped any groups left empty, and recomputed displayed `online/total` node counts strictly from visible public infrastructure nodes.
+- **Fleet Telemetry & Metrics (`GET /v1/stats/metrics` in `crates/ncx-gui/src/views/usage.rs`)**:
+  - Excluded `"Banned"` unit counts from fleet distribution breakdowns, time-series datasets, percentage/total calculations, and the top-level `Online Nodes` summary denominator so banned unit counts are never shown or inferable.
+  - Added unit tests covering both filters and recomputed totals.
 
 ---
 
@@ -276,7 +289,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.4...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.5...HEAD
+[1.0.5]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.1...v1.0.2
