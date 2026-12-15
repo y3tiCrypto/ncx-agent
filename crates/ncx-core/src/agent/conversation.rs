@@ -270,6 +270,13 @@ impl Conversation {
                     t.push('…');
                 }
                 self.title = t;
+            } else if let Some(first_att) = attachments.first() {
+                let label = first_att.display_label();
+                let mut t: String = label.chars().take(48).collect();
+                if label.chars().count() > 48 {
+                    t.push('…');
+                }
+                self.title = t;
             }
         }
         self.updated_utc = now.clone();
@@ -459,6 +466,9 @@ impl Conversation {
                     if image_urls.is_empty() {
                         messages.push(ChatMessage::user(text_block));
                     } else {
+                        if text_block.trim().is_empty() {
+                            text_block.push_str("Please inspect the attached image(s).");
+                        }
                         let mut parts = Vec::with_capacity(image_urls.len() + 1);
                         parts.push(ContentPart::Text { text: text_block });
                         for url in image_urls {
@@ -736,5 +746,37 @@ mod tests {
             normalize_workspace_key(Path::new("/work/NCX/")),
             normalize_workspace_key(Path::new("/work/NCX"))
         );
+    }
+
+    #[test]
+    fn image_only_prompt_sets_title_and_non_empty_multimodal_payload() {
+        let mut conv = Conversation::new();
+        conv.push_user_with_attachments(
+            String::new(),
+            vec![PromptAttachment::Image {
+                name: "clipboard-image-1.png".to_owned(),
+                mime: "image/png".to_owned(),
+                data_uri: "data:image/png;base64,iVBORw0KGgo=".to_owned(),
+                bytes_len: 1024,
+            }],
+        );
+        assert_eq!(conv.title, "clipboard-image-1.png (1 KB)");
+
+        let msgs = conv.to_openai_messages("SYS", true);
+        assert_eq!(msgs.len(), 2);
+        match msgs[1].content.as_ref() {
+            Some(ChatMessageContent::Parts(parts)) => {
+                assert_eq!(parts.len(), 2);
+                assert!(matches!(
+                    &parts[0],
+                    ContentPart::Text { text } if text.contains("Please inspect the attached image")
+                ));
+                assert!(matches!(
+                    &parts[1],
+                    ContentPart::ImageUrl { image_url } if image_url.url.starts_with("data:image/png;base64,")
+                ));
+            }
+            other => panic!("expected multipart image content, got {other:?}"),
+        }
     }
 }

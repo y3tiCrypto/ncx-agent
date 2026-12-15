@@ -6,11 +6,12 @@ use std::time::Instant;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::{
     AgentMode, ApprovalDecision, ConversationTurn, GeneratedMedia, GeneratedMediaKind,
-    ModelSortOrder, ReasoningEffort, RiskLevel, ToastLevel, ToolStatus, UiCommand, compare_models,
+    ModelSortOrder, PromptAttachment, ReasoningEffort, RiskLevel, ToastLevel, ToolStatus,
+    UiCommand, compare_models,
 };
 use uuid::Uuid;
 
-use crate::app::{ActiveTab, NcxAgentApp, SettingsTab};
+use crate::app::{ActiveTab, NcxAgentApp, SettingsTab, get_or_load_attachment_texture};
 use crate::highlight::render_rich_markdown;
 use crate::icons::{Icon, draw_icon_in_rect, icon_button, paint_icon};
 use crate::theme::{
@@ -206,6 +207,7 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
     let mut cancel_edit = false;
     let mut open_media_path: Option<PathBuf> = None;
     let mut save_media_src: Option<(PathBuf, GeneratedMediaKind)> = None;
+    let mut copy_media_image_path: Option<PathBuf> = None;
     let copied_active = app.copied_tag.as_ref().map(|(k, _)| k.clone());
 
     for (turn_idx, turn) in app.active_conversation.turns.iter().enumerate() {
@@ -273,21 +275,92 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                                     egui::Layout::top_down(egui::Align::LEFT),
                                     |ui| {
                                         if !attachments.is_empty() {
+                                            let mut has_images = false;
+                                            let mut non_images: Vec<&PromptAttachment> = Vec::new();
                                             ui.horizontal_wrapped(|ui| {
                                                 for att in attachments {
-                                                    pill_badge(
-                                                        ui,
-                                                        &att.display_label(),
-                                                        p.bg_code,
-                                                        p.accent,
-                                                    );
+                                                    if let PromptAttachment::Image {
+                                                        name,
+                                                        data_uri,
+                                                        bytes_len,
+                                                        ..
+                                                    } = att
+                                                    {
+                                                        if let Some(tex) =
+                                                            get_or_load_attachment_texture(
+                                                                ui.ctx(),
+                                                                &mut app.attachment_textures,
+                                                                data_uri,
+                                                            )
+                                                        {
+                                                            has_images = true;
+                                                            let sz = tex.resolution_vec2();
+                                                            let scale = (220.0 / sz.x.max(1.0))
+                                                                .min(160.0 / sz.y.max(1.0))
+                                                                .min(1.0);
+                                                            let disp = egui::vec2(
+                                                                (sz.x * scale).max(36.0),
+                                                                (sz.y * scale).max(28.0),
+                                                            );
+                                                            let kb = (*bytes_len / 1024).max(1);
+                                                            Frame::NONE
+                                                                .fill(p.bg_code)
+                                                                .stroke(Stroke::new(
+                                                                    1.0,
+                                                                    p.border_subtle,
+                                                                ))
+                                                                .corner_radius(CornerRadius::same(
+                                                                    8,
+                                                                ))
+                                                                .inner_margin(Margin::same(3))
+                                                                .show(ui, |ui| {
+                                                                    ui.add(
+                                                                        egui::Image::new(&tex)
+                                                                            .fit_to_exact_size(disp)
+                                                                            .corner_radius(
+                                                                                CornerRadius::same(
+                                                                                    6,
+                                                                                ),
+                                                                            ),
+                                                                    )
+                                                                    .on_hover_text(format!(
+                                                                        "{name} ({kb} KB)"
+                                                                    ));
+                                                                });
+                                                        } else {
+                                                            non_images.push(att);
+                                                        }
+                                                    } else {
+                                                        non_images.push(att);
+                                                    }
                                                 }
                                             });
-                                            ui.add_space(4.0);
+                                            if !non_images.is_empty() {
+                                                if has_images {
+                                                    ui.add_space(4.0);
+                                                }
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for att in non_images {
+                                                        pill_badge(
+                                                            ui,
+                                                            &att.display_label(),
+                                                            p.bg_code,
+                                                            p.accent,
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                            if !content.is_empty() {
+                                                ui.add_space(6.0);
+                                            }
                                         }
-                                        ui.label(
-                                            RichText::new(content).size(13.5).color(p.text_primary),
-                                        );
+                                        if !content.is_empty() {
+                                            ui.label(
+                                                RichText::new(content)
+                                                    .size(13.5)
+                                                    .color(p.text_primary),
+                                            );
+                                        }
                                     },
                                 );
                                 ui.with_layout(
@@ -478,6 +551,7 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                             &mut app.media_texture_errors,
                             &mut open_media_path,
                             &mut save_media_src,
+                            &mut copy_media_image_path,
                             &mut copy_action,
                         );
                         ui.add_space(8.0);
@@ -701,6 +775,12 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
     if let Some((tag, text)) = copy_action {
         ui.ctx().copy_text(text);
         app.copied_tag = Some((tag, Instant::now()));
+    }
+    if let Some(path) = copy_media_image_path {
+        match copy_local_image_to_clipboard(ui.ctx(), &path) {
+            Ok(()) => app.push_toast(ToastLevel::Success, "Copied image to clipboard."),
+            Err(e) => app.push_toast(ToastLevel::Error, format!("Could not copy image: {e}")),
+        }
     }
     if let Some(path) = open_media_path {
         open_local_media_in_os(&path);
@@ -979,44 +1059,124 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                 ui.add_space(4.0);
             }
 
-            // Pending context & multimodal attachment chips above text box
+            // Pending context & multimodal attachment chips/thumbnails above text box
             if !app.pending_attachments.is_empty() {
                 let mut remove_idx: Option<usize> = None;
-                ui.horizontal_wrapped(|ui| {
-                    for (idx, att) in app.pending_attachments.iter().enumerate() {
-                        Frame::NONE
-                            .fill(p.bg_elevated)
-                            .stroke(Stroke::new(1.0, p.border_subtle))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(8, 3))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    ui.label(
-                                        RichText::new(att.display_label())
-                                            .size(11.5)
-                                            .color(p.accent),
+                {
+                    let pending = &app.pending_attachments;
+                    let att_textures = &mut app.attachment_textures;
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, att) in pending.iter().enumerate() {
+                            match att {
+                                PromptAttachment::Image {
+                                    name,
+                                    data_uri,
+                                    bytes_len,
+                                    ..
+                                } => {
+                                    let thumb = get_or_load_attachment_texture(
+                                        ui.ctx(),
+                                        att_textures,
+                                        data_uri,
                                     );
-                                    if icon_button(
-                                        ui,
-                                        Icon::Close,
-                                        10.0,
-                                        p.text_muted,
-                                        p.bg_hover,
-                                        "Remove attachment",
-                                    )
-                                    .clicked()
-                                    {
-                                        remove_idx = Some(idx);
-                                    }
-                                });
-                            });
-                    }
-                });
+                                    let kb = (*bytes_len / 1024).max(1);
+                                    let short_name: String = if name.chars().count() > 22 {
+                                        let prefix: String = name.chars().take(19).collect();
+                                        format!("{prefix}...")
+                                    } else {
+                                        name.clone()
+                                    };
+                                    Frame::NONE
+                                        .fill(p.bg_elevated)
+                                        .stroke(Stroke::new(1.0, p.border_subtle))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(Margin::symmetric(6, 5))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 7.0;
+                                                if let Some(tex) = thumb {
+                                                    let sz = tex.resolution_vec2();
+                                                    let scale = (56.0 / sz.x.max(1.0))
+                                                        .min(40.0 / sz.y.max(1.0))
+                                                        .min(1.0);
+                                                    let disp = egui::vec2(
+                                                        (sz.x * scale).max(24.0),
+                                                        (sz.y * scale).max(24.0),
+                                                    );
+                                                    ui.add(
+                                                        egui::Image::new(&tex)
+                                                            .fit_to_exact_size(disp)
+                                                            .corner_radius(CornerRadius::same(6)),
+                                                    );
+                                                }
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                                    ui.label(
+                                                        RichText::new(&short_name)
+                                                            .size(11.5)
+                                                            .strong()
+                                                            .color(p.text_primary),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!("Image · {kb} KB"))
+                                                            .size(10.5)
+                                                            .color(p.text_muted),
+                                                    );
+                                                });
+                                                if icon_button(
+                                                    ui,
+                                                    Icon::Close,
+                                                    10.0,
+                                                    p.text_muted,
+                                                    p.bg_hover,
+                                                    "Remove image attachment",
+                                                )
+                                                .clicked()
+                                                {
+                                                    remove_idx = Some(idx);
+                                                }
+                                            });
+                                        })
+                                        .response
+                                        .on_hover_text(format!("{name} ({kb} KB)"));
+                                }
+                                _ => {
+                                    Frame::NONE
+                                        .fill(p.bg_elevated)
+                                        .stroke(Stroke::new(1.0, p.border_subtle))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(8, 3))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                ui.label(
+                                                    RichText::new(att.display_label())
+                                                        .size(11.5)
+                                                        .color(p.accent),
+                                                );
+                                                if icon_button(
+                                                    ui,
+                                                    Icon::Close,
+                                                    10.0,
+                                                    p.text_muted,
+                                                    p.bg_hover,
+                                                    "Remove attachment",
+                                                )
+                                                .clicked()
+                                                {
+                                                    remove_idx = Some(idx);
+                                                }
+                                            });
+                                        });
+                                }
+                            }
+                        }
+                    });
+                }
                 if let Some(i) = remove_idx {
                     app.pending_attachments.remove(i);
                 }
-                ui.add_space(4.0);
+                ui.add_space(6.0);
             }
 
             let budget = app.active_context_budget();
@@ -1075,9 +1235,9 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
             let hint = if is_streaming {
                 "Type a follow-up to queue while NCX is streaming..."
             } else if app.config.send_with_ctrl_enter {
-                "Ask anything, @ to mention files/MCP, / for actions (Ctrl+Enter to send)"
+                "Ask anything, @ files/MCP, / actions, Ctrl+V paste images (Ctrl+Enter to send)"
             } else {
-                "Ask anything, @ to mention files/MCP, / for actions"
+                "Ask anything, @ files/MCP, / actions, Ctrl+V to paste images"
             };
 
             let resp = ui.add(
@@ -1087,6 +1247,45 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                     .desired_width(ui.available_width())
                     .frame(Frame::NONE),
             );
+            let mut pick_file_requested = false;
+            let mut paste_clipboard_requested = false;
+            let menu_frame = Frame::NONE
+                .fill(p.bg_surface)
+                .stroke(Stroke::new(1.0, p.border_strong))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(6));
+            egui::Popup::context_menu(&resp)
+                .width(210.0)
+                .frame(menu_frame)
+                .show(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    if ui
+                        .add(styled_button(
+                            &p,
+                            "Paste Image / File  (Ctrl+V)",
+                            ButtonTone::Secondary,
+                            198.0,
+                            BTN_HEIGHT_SM,
+                        ))
+                        .clicked()
+                    {
+                        paste_clipboard_requested = true;
+                        ui.close();
+                    }
+                    if ui
+                        .add(styled_button(
+                            &p,
+                            "Attach File or Image...",
+                            ButtonTone::Secondary,
+                            198.0,
+                            BTN_HEIGHT_SM,
+                        ))
+                        .clicked()
+                    {
+                        pick_file_requested = true;
+                        ui.close();
+                    }
+                });
             if app.focus_composer_requested {
                 resp.request_focus();
                 app.focus_composer_requested = false;
@@ -1109,7 +1308,7 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
             // Antigravity Bottom Composer Control Strip:
             // Left: [+]  [✦ Model Name ⌄]   |   Right: [Think ⌄]  [Mode ⌄]  [(↑) Send / (■ Stop)]
             ui.horizontal(|ui| {
-                // Quick '+' file / image attachment picker button (drag-and-drop also supported!)
+                // Quick '+' attachment menu (Attach File/Image or Paste Image from Clipboard)
                 let (plus_rect, plus_resp) =
                     ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
                 if plus_resp.hovered() {
@@ -1121,9 +1320,44 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                     Icon::Plus,
                     p.text_secondary,
                 );
-                if plus_resp
-                    .on_hover_text("Attach image or file (or drag & drop onto window)")
-                    .clicked()
+                let plus_resp = plus_resp.on_hover_text(
+                    "Attach file or paste clipboard image (Ctrl+V, Ctrl+Shift+V, or drag & drop)",
+                );
+                egui::Popup::menu(&plus_resp)
+                    .align(egui::RectAlign::TOP_START)
+                    .gap(6.0)
+                    .width(214.0)
+                    .frame(menu_frame)
+                    .show(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        if ui
+                            .add(styled_button(
+                                &p,
+                                "Attach File or Image...",
+                                ButtonTone::Secondary,
+                                202.0,
+                                BTN_HEIGHT_SM,
+                            ))
+                            .clicked()
+                        {
+                            pick_file_requested = true;
+                            ui.close();
+                        }
+                        if ui
+                            .add(styled_button(
+                                &p,
+                                "Paste Image / File  (Ctrl+V)",
+                                ButtonTone::Secondary,
+                                202.0,
+                                BTN_HEIGHT_SM,
+                            ))
+                            .clicked()
+                        {
+                            paste_clipboard_requested = true;
+                            ui.close();
+                        }
+                    });
+                if pick_file_requested
                     && let Some(file) = rfd::FileDialog::new()
                         .add_filter(
                             "Code, Text & Images",
@@ -1135,6 +1369,9 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                         .pick_file()
                 {
                     app.send(UiCommand::AttachLocalPath(file));
+                }
+                if paste_clipboard_requested {
+                    app.paste_image_from_os_clipboard(ui.ctx());
                 }
 
                 // Clean Antigravity Model Picker Pill (`✦ Model Name ⌄` — pure vector icons, ZERO `▯`!)
@@ -1998,6 +2235,7 @@ fn render_generated_media_card(
     tex_errors: &mut HashMap<Uuid, String>,
     open_media_path: &mut Option<PathBuf>,
     save_media_src: &mut Option<(PathBuf, GeneratedMediaKind)>,
+    copy_media_image_path: &mut Option<PathBuf>,
     copy_action: &mut Option<(String, String)>,
 ) {
     let card_w = (ui.available_width() - 4.0).clamp(240.0, 560.0);
@@ -2132,6 +2370,19 @@ fn render_generated_media_card(
                     {
                         *save_media_src = Some((path.clone(), media.kind));
                     }
+                    if media.kind == GeneratedMediaKind::Image
+                        && ui
+                            .add(styled_button(
+                                p,
+                                "Copy Image",
+                                ButtonTone::Secondary,
+                                98.0,
+                                BTN_HEIGHT_SM,
+                            ))
+                            .clicked()
+                    {
+                        *copy_media_image_path = Some(path.clone());
+                    }
                     if ui
                         .add(styled_button(
                             p,
@@ -2214,6 +2465,32 @@ fn load_media_texture_cached(
     );
     textures.insert(media.id, handle.clone());
     Some(handle)
+}
+
+fn copy_local_image_to_clipboard(
+    ctx: &egui::Context,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > 32 * 1024 * 1024 {
+        return Err("Image exceeds 32 MiB clipboard limit.".to_owned());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let dyn_img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+    if dyn_img.width() == 0
+        || dyn_img.height() == 0
+        || dyn_img.width() > 4096
+        || dyn_img.height() > 4096
+    {
+        return Err("Image dimensions exceed safe clipboard bounds.".to_owned());
+    }
+    let rgba = dyn_img.to_rgba8();
+    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    );
+    ctx.copy_image(color_img);
+    Ok(())
 }
 
 fn open_local_media_in_os(path: &std::path::Path) {

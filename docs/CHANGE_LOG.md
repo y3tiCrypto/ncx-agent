@@ -8,7 +8,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.2.0` enhancements.
+- Post-`1.2.1` enhancements.
+
+---
+
+## [1.2.1] - 2026-12-15
+
+Patch release adding Antigravity-parity **Clipboard Image Copy/Paste** directly into the chat prompt, inline image thumbnail previews in the composer and chat timeline, and one-click **Copy Image** for generated images.
+
+### Added
+- **Direct Clipboard Image Paste (`crates/ncx-gui/src/app.rs`, `views/chat.rs`)**:
+  - Pressing `Ctrl+V` / `Cmd+V` (or `Shift+Insert` on Windows) anywhere on the Chat tab now captures clipboard images directly (screenshots from Snipping Tool `Win+Shift+S`, PrintScreen, browser *Copy Image*, macOS screenshots, Linux X11/Wayland) via `egui::Event::PasteImage`, automatically downscales oversized captures (`> 2048px`), PNG-encodes them with strict dimension (`<= 16,384px`) and payload (`<= 10 MiB`) bounds, and attaches them straight to the composer.
+  - Added **`Ctrl+Shift+V` / `Cmd+Shift+V`**, a composer **`+`** attachment popup menu (**`Attach File or Image...`** and **`Paste Image / File (Ctrl+V)`**), and a right-click context menu on the prompt box powered by `arboard 3.7.0` (already locked in `Cargo.lock` — zero new crates, zero CVEs) that also supports pasting files copied in File Explorer / Finder.
+- **Inline Image Thumbnails & Bidirectional `Copy Image` Parity (`crates/ncx-gui/src/views/chat.rs`, `ncx-core/src/agent/conversation.rs`)**:
+  - Pending image attachments render as Antigravity-style thumbnail cards (`56×40` live preview + filename + KB size + `×`) above the composer, and sent user messages display crisp rounded inline image previews (`max 220×160`) using a bounded 24-texture cache cleared on conversation switches.
+  - Image-only prompts (without text) automatically derive clean conversation titles and supply a multimodal text fallback so vision-capable NCX models always receive valid requests.
+  - Added a **`Copy Image`** button on generated image cards (alongside `Open Image`, `Save As...`, and `Copy Path`) to copy generated images straight back to the OS clipboard.
 
 ---
 
@@ -435,7 +450,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.3...v1.2.0
 [1.1.3]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.2...v1.1.3
 [1.1.2]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.1...v1.1.2

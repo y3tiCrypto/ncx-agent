@@ -2211,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "ncx-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "apple-native-keyring-store",
  "bytes",
@@ -2246,8 +2246,9 @@ dependencies = [
 
 [[package]]
 name = "ncx-gui"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
+ "arboard",
  "eframe",
  "egui",
  "egui_commonmark",
@@ -2264,7 +2265,7 @@ dependencies = [
 
 [[package]]
 name = "ncx-sandbox"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "landlock",
  "windows-sys 0.101.0",

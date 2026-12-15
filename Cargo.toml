@@ -8,7 +8,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -26,6 +26,7 @@ todo = "warn"
 unimplemented = "warn"
 
 [workspace.dependencies]
+arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
 bytes = "1.12.2"
 chacha20poly1305 = "0.11.0"
 dirs = "7.0.0"

@@ -1,4 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -251,6 +253,9 @@ pub struct NcxAgentApp {
     // Bounded inline generated-media texture cache (max 16 textures, cleared on chat switch).
     pub media_textures: HashMap<Uuid, egui::TextureHandle>,
     pub media_texture_errors: HashMap<Uuid, String>,
+    // Bounded inline attached/pasted image thumbnail cache (max 24 textures, cleared on chat switch).
+    pub attachment_textures: HashMap<u64, egui::TextureHandle>,
+    pub clipboard_paste_seq: u32,
     pub routed_model_badge: Option<Arc<str>>,
     pub composer_text: String,
     pub chat_search: String,
@@ -341,6 +346,8 @@ impl NcxAgentApp {
             markdown_cache: CommonMarkCache::default(),
             media_textures: HashMap::new(),
             media_texture_errors: HashMap::new(),
+            attachment_textures: HashMap::new(),
+            clipboard_paste_seq: 0,
             routed_model_badge: None,
             composer_text: String::new(),
             chat_search: String::new(),
@@ -417,6 +424,8 @@ impl NcxAgentApp {
             markdown_cache: CommonMarkCache::default(),
             media_textures: HashMap::new(),
             media_texture_errors: HashMap::new(),
+            attachment_textures: HashMap::new(),
+            clipboard_paste_seq: 0,
             routed_model_badge: None,
             composer_text: String::new(),
             chat_search: String::new(),
@@ -563,6 +572,86 @@ impl NcxAgentApp {
         self.markdown_cache = CommonMarkCache::default();
         self.media_textures.clear();
         self.media_texture_errors.clear();
+        self.attachment_textures.clear();
+    }
+
+    /// Attaches an RGBA image (from `egui::Event::PasteImage` or explicit `arboard` clipboard read)
+    /// into `pending_attachments` as a bounded, base64-encoded PNG `PromptAttachment::Image` and
+    /// immediately primes its inline thumbnail texture.
+    pub fn attach_clipboard_rgba_image(
+        &mut self,
+        ctx: &egui::Context,
+        width: usize,
+        height: usize,
+        rgba_bytes: &[u8],
+    ) {
+        if self.pending_attachments.len() >= 8 {
+            self.push_toast(
+                ToastLevel::Warning,
+                "Maximum of 8 attachments per message reached.",
+            );
+            return;
+        }
+        self.clipboard_paste_seq = self.clipboard_paste_seq.saturating_add(1);
+        let name = format!("clipboard-image-{}.png", self.clipboard_paste_seq);
+        match encode_rgba_to_image_attachment(width, height, rgba_bytes, name) {
+            Ok((att, preview_img)) => {
+                if let PromptAttachment::Image { data_uri, .. } = &att {
+                    let key = attachment_cache_key(data_uri);
+                    if self.attachment_textures.len() >= 24 {
+                        self.attachment_textures.clear();
+                    }
+                    let tex = ctx.load_texture(
+                        format!("ncx_att_thumb_{key}"),
+                        preview_img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.attachment_textures.insert(key, tex);
+                }
+                self.active_tab = ActiveTab::Chat;
+                self.pending_attachments.push(att);
+                self.focus_composer_requested = true;
+            }
+            Err(err) => {
+                self.push_toast(ToastLevel::Warning, err);
+            }
+        }
+    }
+
+    /// Reads an image (or copied file list) directly from the native OS clipboard via `arboard`
+    /// and attaches it to the active chat composer.
+    pub fn paste_image_from_os_clipboard(&mut self, ctx: &egui::Context) {
+        let Ok(mut cb) = arboard::Clipboard::new() else {
+            self.push_toast(ToastLevel::Warning, "Could not open the system clipboard.");
+            return;
+        };
+        if let Ok(img) = cb.get_image() {
+            self.attach_clipboard_rgba_image(ctx, img.width, img.height, img.bytes.as_ref());
+            return;
+        }
+        if let Ok(files) = cb.get().file_list() {
+            let valid_files: Vec<PathBuf> = files.into_iter().filter(|p| p.is_file()).collect();
+            if !valid_files.is_empty() {
+                let remaining = 8usize.saturating_sub(self.pending_attachments.len());
+                if remaining == 0 {
+                    self.push_toast(
+                        ToastLevel::Warning,
+                        "Maximum of 8 attachments per message reached.",
+                    );
+                    return;
+                }
+                for path in valid_files.into_iter().take(remaining) {
+                    self.send(UiCommand::AttachLocalPath(path));
+                }
+                self.active_tab = ActiveTab::Chat;
+                self.focus_composer_requested = true;
+                return;
+            }
+        }
+        self.push_toast(
+            ToastLevel::Info,
+            "No image or file found in your clipboard. Copy a screenshot, image, or file first.",
+        );
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -894,7 +983,7 @@ impl NcxAgentApp {
             CoreEvent::LocalDataWiped => {
                 self.summaries.clear();
                 self.active_conversation = Conversation::new();
-                self.markdown_cache = CommonMarkCache::default();
+                self.reset_markdown_cache();
                 self.queued_prompts.clear();
                 self.pending_attachments.clear();
                 self.memories.clear();
@@ -1011,6 +1100,35 @@ impl eframe::App for NcxAgentApp {
         if ctrl_l {
             self.active_tab = ActiveTab::Chat;
             self.focus_composer_requested = true;
+        }
+
+        // Handle Ctrl+V / Cmd+V clipboard image paste directly into the chat prompt (Antigravity parity),
+        // plus Ctrl+Shift+V / Cmd+Shift+V explicit OS clipboard image/file paste.
+        let no_modal_open = !self.show_settings_modal
+            && !self.show_model_picker
+            && !self.show_command_palette
+            && !self.show_about_popup;
+        if no_modal_open && self.active_tab == ActiveTab::Chat {
+            let (pasted_images, force_paste_media) = ctx.input(|i| {
+                let imgs = i
+                    .events
+                    .iter()
+                    .filter_map(|ev| match ev {
+                        egui::Event::PasteImage(img) => Some(Arc::clone(img)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let cmd = i.modifiers.ctrl || i.modifiers.command;
+                let shift_v = cmd && i.modifiers.shift && i.key_pressed(egui::Key::V);
+                (imgs, shift_v)
+            });
+            for img in pasted_images {
+                let [w, h] = img.resolution();
+                self.attach_clipboard_rgba_image(ctx, w, h, img.as_raw());
+            }
+            if force_paste_media {
+                self.paste_image_from_os_clipboard(ctx);
+            }
         }
 
         // Handle Drag-and-Drop images & workspace files directly into composer attachments
@@ -1143,4 +1261,178 @@ pub fn parse_env_lines(raw: &str) -> BTreeMap<String, String> {
         }
     }
     map
+}
+
+const MAX_CLIPBOARD_IMAGE_DIM: u32 = 2048;
+const MAX_CLIPBOARD_PNG_BYTES: usize = 10 * 1024 * 1024;
+
+pub fn attachment_cache_key(data_uri: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    data_uri.len().hash(&mut hasher);
+    // Hash prefix + suffix + length for O(1) cache key without hashing multi-MB base64 strings every frame.
+    let head_end = data_uri.len().min(256);
+    data_uri.as_bytes()[..head_end].hash(&mut hasher);
+    if data_uri.len() > 256 {
+        let tail_start = data_uri.len().saturating_sub(256);
+        data_uri.as_bytes()[tail_start..].hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+pub fn encode_rgba_to_image_attachment(
+    width: usize,
+    height: usize,
+    rgba_bytes: &[u8],
+    name: String,
+) -> Result<(PromptAttachment, egui::ColorImage), String> {
+    if width == 0 || height == 0 {
+        return Err("Clipboard image has zero dimensions.".to_owned());
+    }
+    if width > 16_384 || height > 16_384 {
+        return Err("Clipboard image exceeds maximum safe dimensions (16,384 px).".to_owned());
+    }
+    let expected = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Clipboard image dimensions overflow.".to_owned())?;
+    if rgba_bytes.len() != expected {
+        return Err("Clipboard image buffer size mismatch.".to_owned());
+    }
+
+    let mut img = image::RgbaImage::from_raw(width as u32, height as u32, rgba_bytes.to_vec())
+        .ok_or_else(|| "Could not construct RGBA image from clipboard.".to_owned())?;
+
+    if img.width() > MAX_CLIPBOARD_IMAGE_DIM || img.height() > MAX_CLIPBOARD_IMAGE_DIM {
+        let resized = image::DynamicImage::ImageRgba8(img).resize(
+            MAX_CLIPBOARD_IMAGE_DIM,
+            MAX_CLIPBOARD_IMAGE_DIM,
+            image::imageops::FilterType::Triangle,
+        );
+        img = resized.to_rgba8();
+    }
+
+    let mut png_bytes = Vec::with_capacity((img.len() / 4).min(2 * 1024 * 1024));
+    {
+        use image::ImageEncoder;
+        let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+        encoder
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|e| format!("Failed encoding clipboard image as PNG: {e}"))?;
+    }
+    if png_bytes.len() > MAX_CLIPBOARD_PNG_BYTES {
+        return Err(format!(
+            "Clipboard image ({:.1} MB) exceeds the 10 MB attachment limit.",
+            png_bytes.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+
+    let preview = egui::ColorImage::from_rgba_unmultiplied(
+        [img.width() as usize, img.height() as usize],
+        img.as_raw(),
+    );
+    let bytes_len = png_bytes.len();
+    let b64 = ncx_core::tools::encode_base64(&png_bytes);
+    let att = PromptAttachment::Image {
+        name,
+        mime: "image/png".to_owned(),
+        data_uri: format!("data:image/png;base64,{b64}"),
+        bytes_len,
+    };
+    Ok((att, preview))
+}
+
+pub fn get_or_load_attachment_texture(
+    ctx: &egui::Context,
+    cache: &mut HashMap<u64, egui::TextureHandle>,
+    data_uri: &str,
+) -> Option<egui::TextureHandle> {
+    let key = attachment_cache_key(data_uri);
+    if let Some(handle) = cache.get(&key) {
+        return Some(handle.clone());
+    }
+    let raw = ncx_core::tools::decode_base64(data_uri, MAX_CLIPBOARD_PNG_BYTES).ok()?;
+    let dyn_img = image::load_from_memory(&raw).ok()?;
+    if dyn_img.width() == 0
+        || dyn_img.height() == 0
+        || dyn_img.width() > 4096
+        || dyn_img.height() > 4096
+    {
+        return None;
+    }
+    let rgba = dyn_img.to_rgba8();
+    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    );
+    if cache.len() >= 24 {
+        cache.clear();
+    }
+    let handle = ctx.load_texture(
+        format!("ncx_att_thumb_{key}"),
+        color_img,
+        egui::TextureOptions::LINEAR,
+    );
+    cache.insert(key, handle.clone());
+    Some(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_and_downscales_clipboard_rgba_image_to_png_attachment() {
+        // 1) Normal 8x6 RGBA image encodes cleanly to a PNG data URI.
+        let small = vec![128u8; 8 * 6 * 4];
+        let (att, preview) =
+            encode_rgba_to_image_attachment(8, 6, &small, "clipboard-image-1.png".to_owned())
+                .expect("small clipboard image should encode cleanly");
+        assert_eq!(preview.resolution(), [8, 6]);
+        match att {
+            PromptAttachment::Image {
+                name,
+                mime,
+                data_uri,
+                bytes_len,
+            } => {
+                assert_eq!(name, "clipboard-image-1.png");
+                assert_eq!(mime, "image/png");
+                assert!(data_uri.starts_with("data:image/png;base64,"));
+                assert!(bytes_len > 20);
+                let decoded = ncx_core::tools::decode_base64(&data_uri, 1024 * 1024).unwrap();
+                assert!(decoded.starts_with(&[0x89, b'P', b'N', b'G']));
+            }
+            _ => panic!("expected PromptAttachment::Image"),
+        }
+
+        // 2) Oversized 3000x1500 screenshot automatically downscales proportionally <= 2048px.
+        let large = vec![64u8; 3000 * 1500 * 4];
+        let (_, scaled_preview) =
+            encode_rgba_to_image_attachment(3000, 1500, &large, "wide.png".to_owned())
+                .expect("oversized screenshot should downscale cleanly");
+        assert_eq!(scaled_preview.resolution(), [2048, 1024]);
+    }
+
+    #[test]
+    fn paste_image_event_attaches_clipboard_image_and_primes_thumbnail() {
+        let ctx = egui::Context::default();
+        let mut app = NcxAgentApp::new_for_test(&ctx);
+        let pasted = egui::ColorImage::from_rgba_unmultiplied([4, 4], &[200u8; 4 * 4 * 4]);
+
+        let [pw, ph] = pasted.resolution();
+        app.attach_clipboard_rgba_image(&ctx, pw, ph, pasted.as_raw());
+        assert_eq!(app.pending_attachments.len(), 1);
+        assert_eq!(app.attachment_textures.len(), 1);
+        assert!(app.focus_composer_requested);
+        assert!(
+            app.pending_attachments[0]
+                .display_label()
+                .starts_with("clipboard-image-1.png")
+        );
+    }
 }
