@@ -1,4 +1,4 @@
-name: Release — Cross-Platform Binaries
+name: Release — Cross-Platform Binaries & Installers
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing Git tag to build and attach artifacts to (e.g. v0.1.0)"
+        description: "Existing Git tag to build and attach artifacts to (e.g. v0.2.0)"
         required: true
-        default: "v0.1.0"
+        default: "v0.2.0"
 
 permissions:
   contents: read
@@ -85,7 +85,14 @@ jobs:
       - name: Build release binary
         run: cargo build --release --bin ncx-agent
 
-      - name: Package Windows release
+      - name: Extract package version
+        id: version
+        shell: bash
+        run: |
+          VER=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          echo "value=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Package Windows portable ZIP and Inno Setup installer
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -97,8 +104,35 @@ jobs:
           $hash = (Get-FileHash "dist/${{ matrix.artifact_name }}.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  ${{ matrix.artifact_name }}.zip" | Set-Content "dist/${{ matrix.artifact_name }}.zip.sha256"
 
-      - name: Package Unix release
-        if: runner.os != 'Windows'
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=${{ steps.version.outputs.value }}" "packaging\windows\ncx-agent.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setupFile = "dist/${{ matrix.artifact_name }}-setup.exe"
+          $setupHash = (Get-FileHash $setupFile -Algorithm SHA256).Hash.ToLower()
+          "$setupHash  ${{ matrix.artifact_name }}-setup.exe" | Set-Content "$setupFile.sha256"
+
+      - name: Package Linux portable tarball and .deb installer
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          stage="dist/${{ matrix.artifact_name }}"
+          mkdir -p "$stage"
+          cp "target/release/${{ matrix.binary_name }}" "$stage/"
+          cp README.md LICENSE docs/CHANGE_LOG.md packaging/linux/ncx-agent.desktop "$stage/"
+          cp assets/icons/ncx-agent-256.png "$stage/ncx-agent.png"
+          tar -czf "dist/${{ matrix.artifact_name }}.tar.gz" -C dist "${{ matrix.artifact_name }}"
+          (cd dist && sha256sum "${{ matrix.artifact_name }}.tar.gz" > "${{ matrix.artifact_name }}.tar.gz.sha256")
+          bash packaging/linux/package_deb.sh "${{ steps.version.outputs.value }}" "target/release/${{ matrix.binary_name }}" "${{ matrix.artifact_name }}"
+
+      - name: Package macOS portable tarball and .app/.dmg installer
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           stage="dist/${{ matrix.artifact_name }}"
@@ -106,11 +140,8 @@ jobs:
           cp "target/release/${{ matrix.binary_name }}" "$stage/"
           cp README.md LICENSE docs/CHANGE_LOG.md "$stage/"
           tar -czf "dist/${{ matrix.artifact_name }}.tar.gz" -C dist "${{ matrix.artifact_name }}"
-          if command -v sha256sum >/dev/null 2>&1; then
-            (cd dist && sha256sum "${{ matrix.artifact_name }}.tar.gz" > "${{ matrix.artifact_name }}.tar.gz.sha256")
-          else
-            (cd dist && shasum -a 256 "${{ matrix.artifact_name }}.tar.gz" > "${{ matrix.artifact_name }}.tar.gz.sha256")
-          fi
+          (cd dist && shasum -a 256 "${{ matrix.artifact_name }}.tar.gz" > "${{ matrix.artifact_name }}.tar.gz.sha256")
+          bash packaging/macos/package_dmg.sh "${{ steps.version.outputs.value }}" "target/release/${{ matrix.binary_name }}" "${{ matrix.artifact_name }}"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -118,8 +149,14 @@ jobs:
           path: |
             dist/${{ matrix.artifact_name }}.zip
             dist/${{ matrix.artifact_name }}.zip.sha256
+            dist/${{ matrix.artifact_name }}-setup.exe
+            dist/${{ matrix.artifact_name }}-setup.exe.sha256
             dist/${{ matrix.artifact_name }}.tar.gz
             dist/${{ matrix.artifact_name }}.tar.gz.sha256
+            dist/${{ matrix.artifact_name }}.deb
+            dist/${{ matrix.artifact_name }}.deb.sha256
+            dist/${{ matrix.artifact_name }}.dmg
+            dist/${{ matrix.artifact_name }}.dmg.sha256
 
   publish:
     name: Publish GitHub Release
@@ -149,10 +186,16 @@ jobs:
           name: "NCX-Agent ${{ inputs.tag || github.ref_name }}"
           generate_release_notes: true
           body: |
-            Cross-platform pure-Rust release binaries for **Windows (`x86_64`)**, **Linux (`x86_64`)**, and **macOS (`aarch64`)**.
+            Native installers (with embedded NCX-Agent app icons) and portable archives for **Windows (`x86_64`)**, **Linux (`x86_64`)**, and **macOS (`aarch64`)**:
+            - **Windows**: `ncx-agent-windows-x86_64-setup.exe` (Inno Setup installer) & portable `.zip`
+            - **macOS**: `ncx-agent-macos-aarch64.dmg` (`NCX-Agent.app` drag-to-Applications) & portable `.tar.gz`
+            - **Linux**: `ncx-agent-linux-x86_64.deb` (`.desktop` + `hicolor` icons) & portable `.tar.gz`
 
             See [`docs/CHANGE_LOG.md`](https://github.com/y3tiCrypto/ncx-agent/blob/main/docs/CHANGE_LOG.md) for full release notes and [`docs/SECURITY_AUDIT.md`](https://github.com/y3tiCrypto/ncx-agent/blob/main/docs/SECURITY_AUDIT.md) for the security & RCE audit report.
           files: |
+            artifacts/*.exe
+            artifacts/*.dmg
+            artifacts/*.deb
             artifacts/*.zip
             artifacts/*.tar.gz
             artifacts/*.sha256
