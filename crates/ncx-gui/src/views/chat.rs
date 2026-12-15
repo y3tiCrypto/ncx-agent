@@ -425,12 +425,17 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                 for inv in &a.tool_invocations {
                     let is_media_tool =
                         inv.tool_name == "generate_image" || inv.tool_name == "generate_video";
+                    let is_web_tool = inv.tool_name == "fetch_url" || inv.tool_name == "web_search";
                     let is_running = inv.status == ToolStatus::Running;
                     let (status_str, status_col) = match inv.status {
                         ToolStatus::PendingApproval => ("Approval Needed", p.warning),
                         ToolStatus::Running => {
                             if is_media_tool {
                                 ("Generating...", p.accent)
+                            } else if inv.tool_name == "fetch_url" {
+                                ("Fetching webpage...", p.accent)
+                            } else if inv.tool_name == "web_search" {
+                                ("Searching web...", p.accent)
                             } else {
                                 ("Running", p.accent)
                             }
@@ -440,7 +445,7 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                         ToolStatus::Failed => ("Failed", p.danger),
                     };
                     let is_running_cmd = is_running && inv.tool_name == "run_command";
-                    let show_stop = is_running && (is_running_cmd || is_media_tool);
+                    let show_stop = is_running && (is_running_cmd || is_media_tool || is_web_tool);
                     Frame::NONE
                         .fill(p.bg_surface)
                         .stroke(Stroke::new(

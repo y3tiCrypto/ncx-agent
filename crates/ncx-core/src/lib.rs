@@ -83,9 +83,12 @@ pub use skills::{
 };
 pub use storage::AppStorage;
 pub use tools::{
-    GitRepoStatus, ToolExecutionOutcome, builtin_tool_definitions, execute_builtin_tool,
-    inspect_git_status, list_workspace_files, load_local_file_attachment,
-    load_workspace_file_attachment, prepare_builtin_approval,
+    ExtractedHtml, GitRepoStatus, ToolExecutionOutcome, builtin_tool_definitions,
+    execute_builtin_tool, execute_web_tool, extract_readable_html, fetch_public_url,
+    inspect_git_status, is_public_unicast_ip, is_web_tool, list_workspace_files,
+    load_local_file_attachment, load_workspace_file_attachment, parse_and_prevalidate_public_url,
+    prepare_builtin_approval, prepare_web_tool_approval, run_public_web_search,
+    web_tool_definitions,
 };
 pub use updater::{
     ALLOWED_RELEASE_URL_PREFIX, HybridManifestSignature, ReleaseAsset, ReleaseManifest,

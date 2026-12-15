@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/CHANGE_LOG.md"><img src="https://img.shields.io/badge/Version-v1.2.3-4F7DF3.svg" alt="Version v1.2.3" /></a>
+  <a href="docs/CHANGE_LOG.md"><img src="https://img.shields.io/badge/Version-v1.3.0-4F7DF3.svg" alt="Version v1.3.0" /></a>
   <a href="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml"><img src="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml"><img src="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024%20Edition-orange.svg" alt="Rust 2024" /></a>
@@ -27,7 +27,7 @@
 - **NCX Cloud & On-Premises Support**:
   - **Cloud Profiles**: Connect to official HTTPS `*.ncx.one` gateways (`api.ncx.one`, `api-lon-01.ncx.one` for 600s deep reasoning, `api-us-01.ncx.one`, `api-sgp-01.ncx.one`, and regional edges) with verified TLS strictly enforced.
   - **On-Prem / LAN Profiles**: Point directly to your local or LAN NCX orchestrator (`http://` or `https://`), with optional authentication, verified custom Root CA / self-signed PEM certificate bundle loading, strict `allowed_hosts` allowlisting, and optional SHA-256 leaf pinning (TLS certificate verification is never disabled).
-- **Full Agent Harness**: Workspace-confined file tools (`read_file`, `list_dir`, `search_files`, `write_file`, `edit_file` with unified diff previews), approval-gated shell execution (`run_command`), Agent / Plan (Read-Only) / Chat modes, and slash commands (`/plan`, `/agent`, `/chat`, `/model`, `/remember`, `/memory`, `/compact`, `/clear`, `/skills`, `/mcp`, `/stats`).
+- **Full Agent Harness & Built-In Safe Web Research (`v1.3.0`)**: Workspace-confined file tools (`read_file`, `list_dir`, `search_files`, `write_file`, `edit_file` with unified diff previews), approval-gated shell execution (`run_command`), built-in SSRF-hardened read-only web tools (`fetch_url` & `web_search` available across Agent, Plan, and Chat modes — even without a workspace folder open), and slash commands (`/plan`, `/agent`, `/chat`, `/model`, `/image`, `/video`, `/remember`, `/memory`, `/compact`, `/clear`, `/skills`, `/mcp`, `/stats`).
 - **Opt-In Token-Saving Persistent Memory (`v1.1.0`)**:
   - 3-tier pure-Rust hybrid memory engine (**Opt-In Off by default**, zero extra dependencies): **Tier 1 Core Pinned Memory** (deterministic KV-cache-friendly prefix), **Tier 2 Zero-Token Local BM25 Recall** (plus opt-in NCX `POST /v1/embeddings` `bge-large-en-v1.5` hybrid semantic fusion and `memory_search`/`memory_save`/`memory_forget` tools), and **Tier 3 NCX Warm Context (`X-NCX-Context-Pin`) + Stale Tool-Output Folding** (folds verbose tool outputs older than 3 turns into 1-line stubs).
   - Hardened against memory poisoning: automatic secret redaction before persistence/embedding, XML delimiter sanitization, explicit trust gate for `.ncx-agent/MEMORY.md`, mandatory user approval escalation after untrusted tool outputs, and transparent Post-Quantum at-rest encryption when enabled.

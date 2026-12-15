@@ -8,7 +8,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.2.3` enhancements.
+- Post-`1.3.0` enhancements.
+
+---
+
+## [1.3.0] - 2026-12-15
+
+Minor feature release adding **Built-in Safe Web Research Tools (`fetch_url` & `web_search`)** so NCX-Agent can read, inspect, and summarize live public websites directly across **Agent**, **Plan (Read-Only)**, and **Direct Chat** modes without requiring shell commands or external MCP servers.
+
+### Added
+- **Built-In SSRF-Hardened Web Tools (`crates/ncx-core/src/tools/web.rs`)**:
+  - Added **`fetch_url`**: Fetches public `https://` / `http://` pages, documentation sites, and JSON/text endpoints directly in pure Rust (`reqwest` + `rustls` — zero new crates, zero CVEs), extracts `<title>`, `<meta description>`, and clean readable body text (stripping `<script>`, `<style>`, `<noscript>`, `<svg>`, `<iframe>`, and comments, decoding HTML entities), and caps downloads to `2 MiB` raw / `16,000` chars returned with `10s` connect / `20s` request timeouts.
+  - Added **`web_search`**: Queries official zero-key developer search APIs (DuckDuckGo Instant Answer JSON API + Wikipedia MediaWiki Search API) in parallel to return structured summaries and clickable URLs ready for `fetch_url` follow-up.
+  - **Zero-Trust Security Guardrails**:
+    - Dedicated credential-free HTTP client (zero NCX API keys, zero cookies).
+    - Full **Anti-SSRF & DNS-Rebinding Guard** validated on EVERY hop across up to 5 manual redirects: blocks non-HTTP(S) schemes (`file://`, `gopher://`), embedded credentials, `localhost`/`*.local`/`*.internal`/`*.lan`, loopback (`127.0.0.0/8`, `::1`), RFC1918 private LAN (`10/8`, `172.16/12`, `192.168/16`), cloud metadata (`169.254.169.254`), CGNAT (`100.64/10`), IPv6 ULA/link-local, and IPv4-mapped IPv6 (`::ffff:127.0.0.1`), and pins the resolved public `SocketAddr` directly into `reqwest` for each hop.
+    - Prompt-injection fencing: all web outputs are wrapped in `<tool_output ... untrusted_external_data="true">` and set `saw_untrusted_tool_output = true`, automatically escalating sensitive follow-up tools (`memory_save`, `memory_forget`, `generate_image`, `generate_video`) to explicit user approval.
+- **Universal Availability Across Modes & Live Spinner UI (`crates/ncx-core/src/agent/harness.rs`, `security/mod.rs`, `ncx-gui/src/views/{chat,settings}.rs`)**:
+  - Enabled read-only `fetch_url` and `web_search` in **Agent**, **Plan (Read-Only)**, and **Direct Chat** modes (working even when no workspace folder is open, while still respecting `ApprovalPolicy::AskAlways` and keeping all filesystem/shell/MCP tools strictly blocked in Chat mode).
+  - Added live **`Fetching webpage...`** / **`Searching web...`** spinner status with elapsed timer and inline **`Stop`** button on running web tool cards.
 
 ---
 
@@ -484,7 +502,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.3...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.3...v1.3.0
 [1.2.3]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.2...v1.2.3
 [1.2.2]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.0...v1.2.1

@@ -587,7 +587,7 @@ fn render_general_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut boo
             app.config.agent_mode == AgentMode::Chat,
             Icon::Sparkle,
             "Direct Chat",
-            "Pure NCX LLM conversation without filesystem or shell tool bindings.",
+            "NCX LLM conversation with safe read-only web lookup; no filesystem or shell access.",
         ) {
             app.config.agent_mode = AgentMode::Chat;
             *config_dirty = true;

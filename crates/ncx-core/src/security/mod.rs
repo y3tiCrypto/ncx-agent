@@ -69,7 +69,15 @@ pub fn evaluate_tool_policy(
 ) -> PolicyVerdict {
     match mode {
         AgentMode::Chat => {
-            return PolicyVerdict::Deny("tools are disabled in Chat mode");
+            // Chat mode strictly disables all workspace, mutating, shell, and MCP tools,
+            // while permitting built-in SSRF-hardened read-only web lookup tools.
+            let allowed_chat_web =
+                !is_mcp && risk == RiskLevel::ReadOnly && crate::tools::is_web_tool(tool_name);
+            if !allowed_chat_web {
+                return PolicyVerdict::Deny(
+                    "local workspace, shell, and MCP tools are disabled in Chat mode",
+                );
+            }
         }
         AgentMode::Plan => {
             if risk != RiskLevel::ReadOnly || is_mcp {
@@ -157,6 +165,58 @@ mod tests {
                 true,
                 false,
                 true,
+            ),
+            PolicyVerdict::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn chat_mode_allows_readonly_web_tools_but_blocks_local_and_mcp_tools() {
+        assert_eq!(
+            evaluate_tool_policy(
+                AgentMode::Chat,
+                ApprovalPolicy::AutoReadAskMutate,
+                "fetch_url",
+                RiskLevel::ReadOnly,
+                false,
+                false,
+                false,
+            ),
+            PolicyVerdict::AllowImmediately
+        );
+        assert_eq!(
+            evaluate_tool_policy(
+                AgentMode::Chat,
+                ApprovalPolicy::AskAlways,
+                "fetch_url",
+                RiskLevel::ReadOnly,
+                false,
+                false,
+                false,
+            ),
+            PolicyVerdict::RequireApproval
+        );
+        assert!(matches!(
+            evaluate_tool_policy(
+                AgentMode::Chat,
+                ApprovalPolicy::AutoReadAskMutate,
+                "read_file",
+                RiskLevel::ReadOnly,
+                false,
+                false,
+                true,
+            ),
+            PolicyVerdict::Deny(_)
+        ));
+        assert!(matches!(
+            evaluate_tool_policy(
+                AgentMode::Chat,
+                ApprovalPolicy::AutoReadAskMutate,
+                "run_command",
+                RiskLevel::Standard,
+                false,
+                false,
+                false,
             ),
             PolicyVerdict::Deny(_)
         ));

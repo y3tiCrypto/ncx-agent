@@ -913,3 +913,155 @@ async fn e2e_auto_router_fails_over_from_flux2_504_to_flux1_schnell() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn e2e_chat_mode_exposes_only_web_tools_and_blocks_ssrf_targets() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let mut captured_reqs = Vec::new();
+        for step in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 32 * 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            captured_reqs.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+
+            let body = if step == 0 {
+                serde_json::json!({
+                    "id": "chatcmpl-web-1",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [
+                                {
+                                    "id": "call_ssrf_meta",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "fetch_url",
+                                        "arguments": r#"{"url":"http://169.254.169.254/latest/meta-data/"}"#
+                                    }
+                                },
+                                {
+                                    "id": "call_ssrf_loop",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "fetch_url",
+                                        "arguments": r#"{"url":"http://127.0.0.1:8080/admin"}"#
+                                    }
+                                }
+                            ]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+                .to_string()
+            } else {
+                serde_json::json!({
+                    "id": "chatcmpl-web-2",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Both internal addresses were blocked by the SSRF guard."
+                        },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string()
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+        captured_reqs
+    });
+
+    let profile = ConnectionProfile {
+        id: Uuid::new_v4(),
+        name: "Mock Web Tool Orchestrator".to_owned(),
+        kind: ProfileKind::OnPrem {
+            base_url: format!("http://{addr}/v1"),
+            custom_ca_pem_path: None,
+            auth_optional: true,
+            tls_pin_sha256: None,
+            allowed_hosts: Vec::new(),
+        },
+    };
+    let client = NcxClient::from_profile(&profile, None).unwrap();
+
+    struct NoopSink;
+    impl AgentEventSink for NoopSink {
+        fn on_stream_delta(&self, _turn_id: Uuid, _content: String, _reasoning: String) {}
+        fn on_tool_update(&self, _turn_id: Uuid, _record: ToolInvocationRecord) {}
+        fn on_approval_required(&self, _request: ApprovalRequest) {}
+    }
+
+    let mut conv = Conversation::new();
+    conv.push_user("Check those internal links".to_owned());
+
+    let cfg = AgentTurnConfig {
+        profile_id: profile.id,
+        model_id: Arc::from("Qwen/Qwen4-35B-A3B"),
+        supports_system_role: true,
+        agent_mode: AgentMode::Chat,
+        approval_policy: ApprovalPolicy::AutoReadAskMutate,
+        inference: InferenceDefaults::default(),
+        workspace_path: None, // Works even with NO workspace folder opened!
+        loaded_skills: Vec::new(),
+        memory_config: ncx_core::MemoryConfig::default(),
+        memory_store: None,
+        memory_master_key: None,
+        recalled_bundle: ncx_core::RecalledMemoryBundle::default(),
+        available_models: Arc::from(Vec::new()),
+        generated_media_dir: std::env::temp_dir(),
+        forced_media_kind: None,
+    };
+
+    let outcome = run_agent_turn(
+        &client,
+        &Arc::new(tokio::sync::RwLock::new(McpManager::new(
+            Vec::new(),
+            Arc::new(InMemoryVault::new()),
+        ))),
+        &Arc::new(ApprovalBroker::new()),
+        &Arc::new(Mutex::new(HashSet::new())),
+        &Arc::new(CheckpointStore::new()),
+        &conv,
+        Uuid::new_v4(),
+        &cfg,
+        &CancellationToken::new(),
+        Arc::new(NoopSink),
+    )
+    .await
+    .unwrap();
+
+    let reqs = server.await.unwrap();
+    assert_eq!(reqs.len(), 2);
+    // Chat mode exposes fetch_url & web_search ONLY (no local filesystem/shell tools).
+    assert!(reqs[0].contains("\"name\":\"fetch_url\""));
+    assert!(reqs[0].contains("\"name\":\"web_search\""));
+    assert!(!reqs[0].contains("\"name\":\"run_command\""));
+    assert!(!reqs[0].contains("\"name\":\"write_file\""));
+    assert!(!reqs[0].contains("\"name\":\"read_file\""));
+
+    // Both SSRF attempts must fail cleanly before any network socket is opened.
+    assert_eq!(outcome.tool_invocations.len(), 2);
+    assert_eq!(
+        outcome.tool_invocations[0].status,
+        ncx_core::ToolStatus::Failed
+    );
+    assert_eq!(
+        outcome.tool_invocations[1].status,
+        ncx_core::ToolStatus::Failed
+    );
+    assert!(outcome.tool_invocations[0].output.contains("non-public IP"));
+    assert!(outcome.tool_invocations[1].output.contains("non-public IP"));
+    assert!(outcome.final_content.contains("blocked by the SSRF guard"));
+}

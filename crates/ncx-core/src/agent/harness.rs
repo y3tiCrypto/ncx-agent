@@ -35,8 +35,8 @@ use crate::security::{
 };
 use crate::skills::{SkillSummary, format_skills_for_prompt};
 use crate::tools::{
-    builtin_tool_definitions, decode_base64, execute_builtin_tool_with_hooks,
-    prepare_builtin_approval,
+    builtin_tool_definitions, decode_base64, execute_builtin_tool_with_hooks, execute_web_tool,
+    is_web_tool, prepare_builtin_approval, prepare_web_tool_approval, web_tool_definitions,
 };
 
 /// Coalescing window for streaming token deltas (~60fps frame boundary).
@@ -681,6 +681,18 @@ pub async fn run_agent_turn(
                     &mut touched_files,
                 )
                 .await
+            } else if is_web_tool(&call.function.name) {
+                saw_untrusted_tool_output = true;
+                execute_web_tool_call(
+                    &call,
+                    cfg,
+                    approvals,
+                    session_approved_tools,
+                    turn_id,
+                    cancel,
+                    &sink,
+                )
+                .await
             } else {
                 saw_untrusted_tool_output = true;
                 execute_single_tool_call(
@@ -744,6 +756,182 @@ pub async fn run_agent_turn(
             0
         },
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_web_tool_call(
+    call: &ToolCall,
+    cfg: &AgentTurnConfig,
+    approvals: &Arc<ApprovalBroker>,
+    session_approved_tools: &Arc<Mutex<HashSet<String>>>,
+    turn_id: Uuid,
+    cancel: &CancellationToken,
+    sink: &Arc<dyn AgentEventSink>,
+) -> (ToolInvocationRecord, ChatMessage) {
+    let start = Instant::now();
+    let parsed_args: Value = match serde_json::from_str(&call.function.arguments) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("Invalid JSON arguments for `{}`: {e}", call.function.name);
+            let rec = ToolInvocationRecord {
+                call_id: call.id.clone(),
+                tool_name: call.function.name.clone(),
+                source_label: "Web".to_owned(),
+                arguments_json: call.function.arguments.clone(),
+                diff_preview: None,
+                output: msg.clone(),
+                status: ToolStatus::Failed,
+                duration_ms: 0,
+            };
+            sink.on_tool_update(turn_id, rec.clone());
+            return (
+                rec,
+                ChatMessage::tool_result(call.id.clone(), call.function.name.clone(), msg),
+            );
+        }
+    };
+
+    let approval_req = match prepare_web_tool_approval(&call.function.name, &parsed_args) {
+        Ok(req) => req,
+        Err(e) => {
+            let msg = format!("Web request blocked by security policy: {e}");
+            let rec = ToolInvocationRecord {
+                call_id: call.id.clone(),
+                tool_name: call.function.name.clone(),
+                source_label: "Web Security Policy".to_owned(),
+                arguments_json: call.function.arguments.clone(),
+                diff_preview: None,
+                output: msg.clone(),
+                status: ToolStatus::Failed,
+                duration_ms: start.elapsed().as_millis() as u64,
+            };
+            sink.on_tool_update(turn_id, rec.clone());
+            return (
+                rec,
+                ChatMessage::tool_result(call.id.clone(), call.function.name.clone(), msg),
+            );
+        }
+    };
+
+    let session_approved = session_approved_tools
+        .lock()
+        .map(|s| s.contains(&call.function.name))
+        .unwrap_or(false);
+
+    let verdict = evaluate_tool_policy(
+        cfg.agent_mode,
+        cfg.approval_policy,
+        &call.function.name,
+        approval_req.risk,
+        false,
+        false,
+        session_approved,
+    );
+
+    let mut record = ToolInvocationRecord {
+        call_id: call.id.clone(),
+        tool_name: call.function.name.clone(),
+        source_label: approval_req.source_label.clone(),
+        arguments_json: call.function.arguments.clone(),
+        diff_preview: None,
+        output: String::new(),
+        status: ToolStatus::PendingApproval,
+        duration_ms: 0,
+    };
+
+    match verdict {
+        PolicyVerdict::Deny(reason) => {
+            record.status = ToolStatus::Rejected;
+            record.output = format!("Blocked by policy: {reason}");
+            sink.on_tool_update(turn_id, record.clone());
+            return (
+                record.clone(),
+                ChatMessage::tool_result(
+                    call.id.clone(),
+                    call.function.name.clone(),
+                    record.output,
+                ),
+            );
+        }
+        PolicyVerdict::RequireApproval => {
+            sink.on_tool_update(turn_id, record.clone());
+            let req_id = approval_req.id;
+            let Ok(rx) = approvals.register(req_id) else {
+                record.status = ToolStatus::Failed;
+                record.output = "Internal approval broker error".to_owned();
+                sink.on_tool_update(turn_id, record.clone());
+                return (
+                    record.clone(),
+                    ChatMessage::tool_result(
+                        call.id.clone(),
+                        call.function.name.clone(),
+                        record.output,
+                    ),
+                );
+            };
+            sink.on_approval_required(approval_req);
+
+            let decision = tokio::select! {
+                _ = cancel.cancelled() => {
+                    approvals.cancel_pending(req_id);
+                    ApprovalDecision::Reject("Cancelled by user".to_owned())
+                }
+                res = rx => res.unwrap_or_else(|_| ApprovalDecision::Reject("Approval prompt closed".to_owned())),
+            };
+
+            match decision {
+                ApprovalDecision::ApproveOnce => {}
+                ApprovalDecision::ApproveSession => {
+                    if let Ok(mut set) = session_approved_tools.lock() {
+                        set.insert(call.function.name.clone());
+                    }
+                }
+                ApprovalDecision::Reject(reason) => {
+                    record.status = ToolStatus::Rejected;
+                    record.output = format!("User rejected web request: {reason}");
+                    record.duration_ms = start.elapsed().as_millis() as u64;
+                    sink.on_tool_update(turn_id, record.clone());
+                    return (
+                        record.clone(),
+                        ChatMessage::tool_result(
+                            call.id.clone(),
+                            call.function.name.clone(),
+                            record.output,
+                        ),
+                    );
+                }
+            }
+        }
+        PolicyVerdict::AllowImmediately => {}
+    }
+
+    record.status = ToolStatus::Running;
+    sink.on_tool_update(turn_id, record.clone());
+
+    let exec = execute_web_tool(&call.function.name, &parsed_args, cancel).await;
+    record.duration_ms = start.elapsed().as_millis() as u64;
+
+    match exec {
+        Ok(content) => {
+            record.output = content;
+            record.status = ToolStatus::Succeeded;
+        }
+        Err(e) => {
+            record.output = format!("Web tool error: {e}");
+            record.status = ToolStatus::Failed;
+        }
+    }
+    sink.on_tool_update(turn_id, record.clone());
+
+    // Always fence web content as untrusted external data against prompt injection.
+    let wrapped = format!(
+        "<tool_output tool=\"{}\" status=\"{:?}\" untrusted_external_data=\"true\">\n{}\n</tool_output>",
+        record.tool_name, record.status, record.output
+    );
+    (
+        record,
+        ChatMessage::tool_result(call.id.clone(), call.function.name.clone(), wrapped),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2375,13 +2563,14 @@ async fn assemble_tools(
     mcp: &Arc<tokio::sync::RwLock<McpManager>>,
 ) -> Vec<ToolDefinition> {
     match cfg.agent_mode {
-        AgentMode::Chat => Vec::new(),
+        AgentMode::Chat => web_tool_definitions(),
         AgentMode::Plan => {
             let mut defs = if cfg.workspace_path.is_some() {
                 builtin_tool_definitions(false)
             } else {
                 Vec::new()
             };
+            defs.extend(web_tool_definitions());
             defs.extend(memory_tool_definitions(cfg));
             defs
         }
@@ -2391,6 +2580,7 @@ async fn assemble_tools(
             } else {
                 Vec::new()
             };
+            defs.extend(web_tool_definitions());
             defs.extend(memory_tool_definitions(cfg));
             defs.extend(media_tool_definitions(cfg));
             let guard = mcp.read().await;
@@ -2426,10 +2616,14 @@ fn build_system_prompt(cfg: &AgentTurnConfig) -> String {
         }
         AgentMode::Chat => {
             prompt.push_str(
-                "Current Mode: Chat (conversational mode without local tool execution).\n",
+                "Current Mode: Chat (conversational mode with built-in read-only web lookup tools; local workspace, shell, and MCP tools are disabled).\n",
             );
         }
     }
+
+    prompt.push_str(
+        "Built-in Web Tools: You have native read-only `fetch_url` and `web_search` tools. Whenever the user provides a website URL (e.g. https://example.com) or asks for a summary or information from an online site, ALWAYS call `fetch_url` (or `web_search`) directly — NEVER use shell commands or refuse due to not having a browser.\n",
+    );
 
     if let Some(ws) = &cfg.workspace_path {
         prompt.push_str(&format!("Active Workspace Root: {}\n", ws.display()));
