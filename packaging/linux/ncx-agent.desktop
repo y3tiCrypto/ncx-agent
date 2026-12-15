@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=NCX-Agent
+GenericName=AI Agent Harness
+Comment=Pure-Rust AI Agent Harness for NuCompute Exchange (NCX)
+Exec=/usr/bin/ncx-agent
+Icon=ncx-agent
+Terminal=false
+Categories=Development;Utility;
+StartupNotify=true
+StartupWMClass=ncx-agent

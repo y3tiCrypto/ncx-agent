@@ -8,7 +8,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Future enhancements and post-v0.1.0 improvements will be tracked here.
+- Future enhancements and post-v0.2.0 improvements will be tracked here.
+
+---
+
+## [0.2.0] - 2026-12-14
+
+### Added
+- **Cross-Platform Brand App Icons (`assets/icons/`)**:
+  - Designed custom transparent squircle NCX-Agent icon rendered across `32px`–`1024px` PNGs, multi-resolution Windows `.ico` (`16`–`256px`), and macOS `.icns` (`16`–`1024px`).
+  - Embedded runtime window & taskbar icon across Windows, Linux, and macOS via `eframe::icon_data::from_png_bytes`, plus sidebar brand header and welcome hero logo rendering.
+  - Added `crates/ncx-gui/build.rs` with `winresource 0.1.34` to embed `ncx-agent.ico` and Windows PE version/product metadata directly into `ncx-agent.exe`.
+- **Native Platform Installers (`packaging/`)**:
+  - **Windows**: Inno Setup 6 installer (`packaging/windows/ncx-agent.iss` -> `ncx-agent-windows-x86_64-setup.exe`) with embedded setup icon, Start Menu & optional Desktop shortcuts, and uninstaller icon.
+  - **macOS**: Native `NCX-Agent.app` bundle (`Info.plist` + `ncx-agent.icns`) packaged into a drag-to-Applications `.dmg` (`ncx-agent-macos-aarch64.dmg`).
+  - **Linux**: Native Debian/Ubuntu `.deb` installer (`ncx-agent-linux-x86_64.deb`) installing `/usr/bin/ncx-agent`, `/usr/share/applications/ncx-agent.desktop`, and multi-size `hicolor` app icons.
+- **Open-Source Community & Governance Files (Repo Root)**:
+  - Added `CODE_OF_CONDUCT.md` (Contributor Covenant v2.1), `ACCESSIBILITY.md`, `CONTRIBUTING.md`, and `SECURITY.md`.
+
+### Changed
+- Upgraded GitHub Actions CI & Release workflows to produce both **native OS installers** (`.exe` setup, `.dmg`, `.deb`) and portable archives (`.zip`, `.tar.gz`) with combined `SHA256SUMS.txt`.
 
 ---
 
@@ -51,5 +70,6 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/y3tiCrypto/ncx-agent/releases/tag/v0.1.0

@@ -42,6 +42,9 @@ pub fn show_expanded(app: &mut NcxAgentApp, ui: &mut Ui) {
 
     // Brand Header
     ui.horizontal(|ui| {
+        if let Some(tex) = &app.app_icon_tex {
+            ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(22.0, 22.0)));
+        }
         ui.label(
             RichText::new("NCX-Agent")
                 .size(17.0)

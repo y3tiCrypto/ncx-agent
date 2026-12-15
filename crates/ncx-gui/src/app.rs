@@ -113,6 +113,7 @@ impl Default for UsageUiState {
 
 pub struct NcxAgentApp {
     pub runtime: Option<NcxRuntime>,
+    pub app_icon_tex: Option<egui::TextureHandle>,
     pub config: AppConfig,
     pub applied_theme: ThemeMode,
     pub palette: ThemePalette,
@@ -154,11 +155,23 @@ pub struct NcxAgentApp {
 }
 
 impl NcxAgentApp {
-    pub fn new(ctx: &egui::Context, runtime: NcxRuntime) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        runtime: NcxRuntime,
+        icon_data: Option<egui::IconData>,
+    ) -> Self {
         let default_mode = ThemeMode::Dark;
         let palette = apply_theme(ctx, default_mode);
+        let app_icon_tex = icon_data.map(|ic| {
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                [ic.width as usize, ic.height as usize],
+                &ic.rgba,
+            );
+            ctx.load_texture("ncx_brand_icon", color_img, egui::TextureOptions::LINEAR)
+        });
         Self {
             runtime: Some(runtime),
+            app_icon_tex,
             config: AppConfig::default(),
             applied_theme: default_mode,
             palette,

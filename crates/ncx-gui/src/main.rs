@@ -10,6 +10,8 @@ use eframe::egui;
 use ncx_core::{AppStorage, NcxRuntime, OsKeyringVault, SecretVault};
 use tracing_subscriber::EnvFilter;
 
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/ncx-agent-256.png");
+
 fn main() -> eframe::Result {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
@@ -23,14 +25,21 @@ fn main() -> eframe::Result {
     });
     let vault: Arc<dyn SecretVault> = Arc::new(OsKeyringVault::new());
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(format!(
+            "NCX-Agent v{} — AI Agent Harness",
+            ncx_core::APP_VERSION
+        ))
+        .with_inner_size([1400.0, 900.0])
+        .with_min_inner_size([960.0, 640.0]);
+
+    let decoded_icon = eframe::icon_data::from_png_bytes(APP_ICON_PNG).ok();
+    if let Some(icon) = decoded_icon.clone() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(format!(
-                "NCX-Agent v{} — AI Agent Harness",
-                ncx_core::APP_VERSION
-            ))
-            .with_inner_size([1400.0, 900.0])
-            .with_min_inner_size([960.0, 640.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -45,7 +54,11 @@ fn main() -> eframe::Result {
             let runtime = NcxRuntime::start(storage, vault, wake_cb)
                 .map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e.to_string()))?;
 
-            Ok(Box::new(app::NcxAgentApp::new(&cc.egui_ctx, runtime)))
+            Ok(Box::new(app::NcxAgentApp::new(
+                &cc.egui_ctx,
+                runtime,
+                decoded_icon,
+            )))
         }),
     )
 }

@@ -444,8 +444,12 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
 
 fn render_empty_hero(app: &NcxAgentApp, ui: &mut Ui, starter_prompt: &mut Option<String>) {
     let p = app.palette;
-    ui.add_space(36.0);
+    ui.add_space(28.0);
     ui.vertical_centered(|ui| {
+        if let Some(tex) = &app.app_icon_tex {
+            ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(64.0, 64.0)));
+            ui.add_space(8.0);
+        }
         ui.label(
             RichText::new("NCX-Agent")
                 .size(26.0)
