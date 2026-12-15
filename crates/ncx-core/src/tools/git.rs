@@ -29,6 +29,11 @@ pub struct GitRepoStatus {
 /// Safely queries Git branch & dirty count without invoking a shell (`git status --porcelain=v2 --branch`).
 pub async fn inspect_git_status(workspace_root: &Path) -> Option<GitRepoStatus> {
     let mut cmd = Command::new("git");
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.args(["status", "--porcelain=v2", "--branch"])
         .current_dir(workspace_root)
         .env_clear()

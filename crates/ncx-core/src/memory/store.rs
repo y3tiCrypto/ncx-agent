@@ -50,9 +50,12 @@ impl MemoryStore {
     pub fn new(app_base_dir: &Path) -> Result<Self> {
         let root_dir = app_base_dir.join("memory");
         let ws_dir = root_dir.join("workspaces");
+        let newly_created = !ws_dir.exists();
         fs::create_dir_all(&ws_dir)?;
-        ncx_sandbox::harden_storage_dir_permissions(&root_dir);
-        ncx_sandbox::harden_storage_dir_permissions(&ws_dir);
+        if newly_created {
+            ncx_sandbox::harden_storage_dir_permissions(&root_dir);
+            ncx_sandbox::harden_storage_dir_permissions(&ws_dir);
+        }
         Ok(Self { root_dir })
     }
 

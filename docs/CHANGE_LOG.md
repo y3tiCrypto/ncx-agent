@@ -8,7 +8,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.1.0` enhancements.
+- Post-`1.1.1` enhancements.
+
+---
+
+## [1.1.1] - 2026-12-15
+
+Patch release eliminating the brief Windows Command Prompt flash after each prompt completes.
+
+### Fixed
+- **Eliminated Post-Turn Windows Console Flash (`crates/ncx-core/src/tools/git.rs`, `memory/store.rs`)**:
+  - Added Windows `CREATE_NO_WINDOW` (`0x0800_0000`) to `inspect_git_status` (`git status --porcelain=v2 --branch`), which runs automatically when each assistant turn completes to update the top breadcrumb Git indicator—the only remaining subprocess in the workspace without `CREATE_NO_WINDOW`.
+  - Avoided re-spawning Windows NTFS ACL hardening (`icacls.exe`) inside `MemoryStore::new` once the memory directories already exist.
 
 ---
 
@@ -374,7 +385,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.10...v1.1.0
 [1.0.10]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.9...v1.0.10
 [1.0.9]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.8...v1.0.9
