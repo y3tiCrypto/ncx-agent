@@ -164,6 +164,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -174,10 +176,49 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Combine SHA256SUMS
+      - name: Combine SHA256SUMS, SHA512SUMS & generate CycloneDX SBOM
         run: |
           cat artifacts/*.sha256 > artifacts/SHA256SUMS.txt
+          (cd artifacts && sha512sum *.exe *.dmg *.deb *.zip *.tar.gz > SHA512SUMS.txt)
           cat artifacts/SHA256SUMS.txt
+          python3 - <<'PY'
+          import json, subprocess, datetime
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked"]))
+          components = []
+          for pkg in meta.get("packages", []):
+              components.append({
+                  "type": "library",
+                  "name": pkg["name"],
+                  "version": pkg["version"],
+                  "purl": f"pkg:cargo/{pkg['name']}@{pkg['version']}",
+              })
+          sbom = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "version": 1,
+              "metadata": {
+                  "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                  "component": {
+                      "type": "application",
+                      "name": "ncx-agent",
+                  },
+              },
+              "components": components,
+          }
+          with open("artifacts/sbom-cyclonedx.json", "w", encoding="utf-8") as f:
+              json.dump(sbom, f, indent=2)
+          print(f"Generated CycloneDX SBOM with {len(components)} components")
+          PY
+
+      - name: Attest SLSA Build Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/*.exe
+            artifacts/*.dmg
+            artifacts/*.deb
+            artifacts/*.zip
+            artifacts/*.tar.gz
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
@@ -186,12 +227,12 @@ jobs:
           name: "NCX-Agent ${{ inputs.tag || github.ref_name }}"
           generate_release_notes: true
           body: |
-            Native installers (with embedded NCX-Agent app icons) and portable archives for **Windows (`x86_64`)**, **Linux (`x86_64`)**, and **macOS (`aarch64`)**:
+            Native unsigned open-source installers (with embedded NCX-Agent app icons) and portable archives for **Windows (`x86_64`)**, **Linux (`x86_64`)**, and **macOS (`aarch64`)**, backed by `SHA256SUMS.txt`, `SHA512SUMS.txt`, CycloneDX SBOM (`sbom-cyclonedx.json`), and GitHub SLSA Build Provenance:
             - **Windows**: `ncx-agent-windows-x86_64-setup.exe` (Inno Setup installer) & portable `.zip`
             - **macOS**: `ncx-agent-macos-aarch64.dmg` (`NCX-Agent.app` drag-to-Applications) & portable `.tar.gz`
             - **Linux**: `ncx-agent-linux-x86_64.deb` (`.desktop` + `hicolor` icons) & portable `.tar.gz`
 
-            See [`docs/CHANGE_LOG.md`](https://github.com/y3tiCrypto/ncx-agent/blob/main/docs/CHANGE_LOG.md) for full release notes and [`docs/SECURITY_AUDIT.md`](https://github.com/y3tiCrypto/ncx-agent/blob/main/docs/SECURITY_AUDIT.md) for the security & RCE audit report.
+            > **Verification & First-Run**: Verify `SHA256SUMS.txt` or `gh attestation verify` before running. See [`docs/GETTING_STARTED.md`](https://github.com/y3tiCrypto/ncx-agent/blob/main/docs/GETTING_STARTED.md) for Windows SmartScreen / macOS Gatekeeper steps, [`docs/CHANGE_LOG.md`](https://github.com/y3tiCrypto/ncx-agent/blob/main/docs/CHANGE_LOG.md) for full release notes, and [`docs/SECURITY_AUDIT_v1.0.md`](https://github.com/y3tiCrypto/ncx-agent/blob/main/docs/SECURITY_AUDIT_v1.0.md) for the v1.0.0 Security, Post-Quantum & RCE Audit.
           files: |
             artifacts/*.exe
             artifacts/*.dmg
@@ -200,3 +241,5 @@ jobs:
             artifacts/*.tar.gz
             artifacts/*.sha256
             artifacts/SHA256SUMS.txt
+            artifacts/SHA512SUMS.txt
+            artifacts/sbom-cyclonedx.json
