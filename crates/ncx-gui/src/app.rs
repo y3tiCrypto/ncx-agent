@@ -39,7 +39,7 @@ pub enum RightPanelTab {
     Context,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChangesFilter {
     ActiveTurn,
     WorkspaceGit,

@@ -205,7 +205,7 @@ fn render_changes_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                 });
                 ui.add_space(8.0);
                 for stat in &fc.files {
-                    render_file_diff_card(ui, &p, stat, "turn_diff");
+                    render_file_diff_card(ui, &p, stat, ChangesFilter::ActiveTurn);
                     ui.add_space(8.0);
                 }
             }
@@ -271,7 +271,7 @@ fn render_changes_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                         });
                         ui.add_space(8.0);
                         for stat in &diff.files {
-                            render_file_diff_card(ui, &p, stat, "ws_diff");
+                            render_file_diff_card(ui, &p, stat, ChangesFilter::WorkspaceGit);
                             ui.add_space(8.0);
                         }
                     }
@@ -292,7 +292,7 @@ fn render_file_diff_card(
     ui: &mut Ui,
     p: &crate::theme::ThemePalette,
     stat: &ncx_core::FileChangeStat,
-    salt: &str,
+    scope: ChangesFilter,
 ) {
     Frame::NONE
         .fill(p.bg_surface)
@@ -310,7 +310,7 @@ fn render_file_diff_card(
                 .size(11.5)
                 .color(p.text_primary),
             )
-            .id_salt((salt, &stat.rel_path))
+            .id_salt((scope, &stat.rel_path))
             .default_open(true)
             .show(ui, |ui| {
                 render_diff_block(ui, p, &stat.diff);

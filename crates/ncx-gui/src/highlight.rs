@@ -78,14 +78,14 @@ pub fn render_rich_markdown(
     ui: &mut Ui,
     cache: &mut CommonMarkCache,
     p: &ThemePalette,
-    turn_id_salt: impl std::hash::Hash + Copy + std::fmt::Debug,
+    turn_widget_id: impl std::hash::Hash + Copy + std::fmt::Debug,
     content: &str,
     copied_id: Option<&str>,
     on_copy: &mut Option<(String, String)>,
 ) {
     let segments = split_markdown_blocks(content);
     if segments.is_empty() {
-        ui.push_id(("md_fallback", turn_id_salt), |ui| {
+        ui.push_id(("md_fallback", turn_widget_id), |ui| {
             CommonMarkViewer::new().show(ui, cache, content);
         });
         return;
@@ -94,7 +94,7 @@ pub fn render_rich_markdown(
     for (seg_idx, seg) in segments.into_iter().enumerate() {
         match seg {
             MdSegment::Prose(prose) => {
-                ui.push_id(("md_p", turn_id_salt, seg_idx), |ui| {
+                ui.push_id(("md_p", turn_widget_id, seg_idx), |ui| {
                     CommonMarkViewer::new().show(ui, cache, prose);
                 });
             }
@@ -171,7 +171,7 @@ pub fn render_rich_markdown(
                                                     btn.rect,
                                                     ui.make_persistent_id((
                                                         "copy_code",
-                                                        turn_id_salt,
+                                                        turn_widget_id,
                                                         seg_idx,
                                                     )),
                                                     egui::Sense::click(),
@@ -191,7 +191,7 @@ pub fn render_rich_markdown(
                             .inner_margin(Margin::symmetric(12, 10))
                             .show(ui, |ui| {
                                 egui::ScrollArea::horizontal()
-                                    .id_salt(("code_scroll", turn_id_salt, seg_idx))
+                                    .id_salt(("code_scroll", turn_widget_id, seg_idx))
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         let job = highlight_code_job(lang, code, p);
