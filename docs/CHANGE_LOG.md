@@ -8,7 +8,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.4.0` enhancements.
+- Post-`1.4.1` enhancements.
+
+---
+
+## [1.4.1] - 2026-12-15
+
+Patch release clearing GitHub CodeQL false positives and hardening the Linux CI/Release pipeline after the `ubuntu-latest` (26.04 `resolute`) third-party APT repo `403 Forbidden` outage prevented the `v1.4.0` Linux release artifact from publishing.
+
+### Fixed
+- **GitHub CodeQL False Positives (`crates/ncx-gui/src/views/workspace_panel.rs`, `app.rs`, `highlight.rs`)**: Replaced the `egui::CollapsingHeader` UI widget ID prefix parameter previously named `salt: &str` with strongly typed `scope: ChangesFilter` (deriving `Hash`), and renamed `turn_id_salt` → `turn_widget_id` in `highlight.rs`, clearing CodeQL `rust/hard-coded-cryptographic-value` alerts `#2` and `#3` without changing runtime behavior.
+- **Linux CI & Release Runner Reliability (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**:
+  - Pinned Linux CI and Release jobs from `ubuntu-latest` (`26.04 resolute`) to **`ubuntu-24.04`** (LTS) to avoid broken Ubuntu 26.04 pre-release repo mirrors and ensure broader `glibc` binary compatibility across Linux distributions.
+  - Removed unused third-party `/etc/apt/sources.list.d/microsoft*` APT source definitions and added `Acquire::Retries=3` before `apt-get update` so transient Microsoft CDN `403 Forbidden` errors can no longer abort Linux builds.
+  - Added `dtolnay/rust-toolchain@stable` to the `Publish GitHub Release` job so CycloneDX SBOM generation (`cargo metadata --format-version 1 --locked`) always runs with Rust 2024 edition support, and ensured `workflow_dispatch` checks out the requested tag ref cleanly.
+  - Updated `packaging/macos/package_dmg.sh` default fallback version and `release.yml` release-body link to `docs/SECURITY_AUDIT.md`.
 
 ---
 
@@ -548,7 +562,9 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.3.1...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.0...v1.4.1
+[1.4.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.3...v1.3.0
 [1.2.3]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.2...v1.2.3
