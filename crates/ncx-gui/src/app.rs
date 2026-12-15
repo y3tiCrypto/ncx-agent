@@ -182,6 +182,8 @@ pub struct NcxAgentApp {
     pub api_key_input: String,
     pub mcp_vault_name_input: String,
     pub mcp_vault_secret_input: String,
+    pub installing_ncx_mcp: bool,
+    pub ncx_mcp_installed: bool,
     pub new_profile_name: String,
     pub new_profile_url: String,
     pub new_profile_is_on_prem: bool,
@@ -255,6 +257,8 @@ impl NcxAgentApp {
             api_key_input: String::new(),
             mcp_vault_name_input: "mcp_ncx_api_key".to_owned(),
             mcp_vault_secret_input: String::new(),
+            installing_ncx_mcp: false,
+            ncx_mcp_installed: ncx_core::find_ncx_mcp_executable().is_some(),
             new_profile_name: String::new(),
             new_profile_url: "http://192.168.1.50:8080/v1".to_owned(),
             new_profile_is_on_prem: true,
@@ -316,6 +320,8 @@ impl NcxAgentApp {
             api_key_input: String::new(),
             mcp_vault_name_input: String::new(),
             mcp_vault_secret_input: String::new(),
+            installing_ncx_mcp: false,
+            ncx_mcp_installed: false,
             new_profile_name: String::new(),
             new_profile_url: String::new(),
             new_profile_is_on_prem: true,
@@ -680,6 +686,12 @@ impl NcxAgentApp {
             CoreEvent::McpSnapshots(snaps) => {
                 self.mcp_servers = snaps;
             }
+            CoreEvent::NcxMcpInstallFinished(res) => {
+                self.installing_ncx_mcp = false;
+                if res.is_ok() {
+                    self.ncx_mcp_installed = true;
+                }
+            }
             CoreEvent::UsageLoaded(res) => {
                 self.usage_ui.loading_usage = false;
                 self.usage_ui.report = Some(res);
@@ -728,9 +740,10 @@ impl NcxAgentApp {
         egui::Area::new(egui::Id::NULL.with("ncx_toasts"))
             .order(egui::Order::Tooltip)
             .interactable(false)
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 52.0))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -18.0))
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
                     for toast in &self.toasts {
                         let stripe = match toast.level {
                             ToastLevel::Info => p.accent,
@@ -744,13 +757,17 @@ impl NcxAgentApp {
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::symmetric(12, 8))
                             .show(ui, |ui| {
-                                ui.set_max_width(360.0);
-                                ui.horizontal(|ui| {
+                                ui.set_max_width(380.0);
+                                ui.horizontal_top(|ui| {
+                                    ui.add_space(1.0);
                                     crate::theme::status_dot(ui, stripe);
-                                    ui.label(
-                                        RichText::new(&toast.message)
-                                            .size(12.5)
-                                            .color(p.text_primary),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&toast.message)
+                                                .size(12.5)
+                                                .color(p.text_primary),
+                                        )
+                                        .wrap(),
                                     );
                                 });
                             });

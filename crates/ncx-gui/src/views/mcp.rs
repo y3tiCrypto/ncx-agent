@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::{
-    McpServerConfig, McpServerState, McpTransportConfig, SecretString, UiCommand,
+    McpServerConfig, McpServerState, McpTransportConfig, SecretString, ToastLevel, UiCommand,
     ncx_official_mcp_preset,
 };
 
@@ -21,6 +21,9 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
     let mut attach_resource: Option<(String, String)> = None;
     let mut invoke_prompt: Option<(String, String)> = None;
     let mut updated_configs: Option<Vec<McpServerConfig>> = None;
+    let mut trigger_install_ncx_sdk = false;
+    let mut copy_active_key_account: Option<String> = None;
+    let mut copy_pip_cmd = false;
 
     egui::ScrollArea::vertical()
         .id_salt("mcp_scroll")
@@ -48,7 +51,7 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                             );
                             ui.label(
                                 RichText::new(
-                                    "JSON-RPC 2.0 stdio (direct spawn without shell) and Streamable HTTP/SSE servers with explicit Trust gates.",
+                                    "Connect local (stdio) and remote (HTTP/SSE) tool servers with explicit Trust approval.",
                                 )
                                 .size(12.5)
                                 .color(p.text_secondary),
@@ -289,10 +292,11 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                             ui.label(RichText::new("Key Name").size(12.0).color(p.text_secondary));
                             ui.add(
                                 egui::TextEdit::singleline(&mut app.mcp_vault_name_input)
-                                    .desired_width(180.0),
+                                    .desired_width(165.0),
                             );
                             ui.label(RichText::new("Secret").size(12.0).color(p.text_secondary));
-                            let sec_w = (ui.available_width() - 155.0).max(160.0);
+                            let extra_btn_w = if app.has_api_key { 148.0 } else { 0.0 };
+                            let sec_w = (ui.available_width() - 140.0 - extra_btn_w).max(120.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut app.mcp_vault_secret_input)
                                     .password(true)
@@ -318,6 +322,27 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                     account: app.mcp_vault_name_input.trim().to_owned(),
                                     secret,
                                 });
+                            }
+                            if app.has_api_key {
+                                let use_key_btn = egui::Button::new(
+                                    RichText::new("Use Active NCX Key")
+                                        .size(12.0)
+                                        .color(p.accent),
+                                )
+                                .fill(p.accent_card_bg)
+                                .stroke(Stroke::new(1.0, p.border_subtle))
+                                .corner_radius(CornerRadius::same(7));
+                                if ui
+                                    .add(use_key_btn)
+                                    .on_hover_text(
+                                        "Copies the active NCX profile API key into this OS MCP Vault key name",
+                                    )
+                                    .clicked()
+                                    && !app.mcp_vault_name_input.trim().is_empty()
+                                {
+                                    copy_active_key_account =
+                                        Some(app.mcp_vault_name_input.trim().to_owned());
+                                }
                             }
                         });
                     });
@@ -453,8 +478,98 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                 );
 
                                 if let McpServerState::Error(err) = &snap.state {
-                                    ui.add_space(3.0);
+                                    ui.add_space(4.0);
                                     ui.label(RichText::new(err).size(12.0).color(p.danger));
+                                }
+
+                                let is_ncx_mcp = matches!(
+                                    &snap.config.transport,
+                                    McpTransportConfig::Stdio { command, .. }
+                                    if command.trim().eq_ignore_ascii_case("ncx-mcp")
+                                        || command.trim().eq_ignore_ascii_case("ncx-mcp.exe")
+                                );
+                                let err_missing_bin = matches!(
+                                    &snap.state,
+                                    McpServerState::Error(err)
+                                    if err.to_ascii_lowercase().contains("not installed")
+                                        || err.to_ascii_lowercase().contains("program not found")
+                                );
+                                let err_missing_vault = matches!(
+                                    &snap.state,
+                                    McpServerState::Error(err)
+                                    if err.to_ascii_lowercase().contains("vault key")
+                                        || err.to_ascii_lowercase().contains("not set in the mcp vault")
+                                );
+
+                                if is_ncx_mcp
+                                    && !matches!(snap.state, McpServerState::Connected)
+                                    && (!app.ncx_mcp_installed || err_missing_bin || err_missing_vault)
+                                {
+                                    ui.add_space(8.0);
+                                    Frame::NONE
+                                        .fill(p.bg_canvas)
+                                        .stroke(Stroke::new(1.0, p.border_subtle))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(12, 8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                if !app.ncx_mcp_installed || err_missing_bin {
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Requires the official NCX SDK (`pip install ncx-sdk`).",
+                                                        )
+                                                        .size(12.0)
+                                                        .color(p.text_secondary),
+                                                    );
+                                                    let install_btn = egui::Button::new(
+                                                        RichText::new(if app.installing_ncx_mcp {
+                                                            "Installing ncx-sdk..."
+                                                        } else {
+                                                            "Install ncx-sdk"
+                                                        })
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                    )
+                                                    .fill(p.accent)
+                                                    .corner_radius(CornerRadius::same(7));
+                                                    if ui
+                                                        .add_enabled(
+                                                            !app.installing_ncx_mcp,
+                                                            install_btn,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        trigger_install_ncx_sdk = true;
+                                                    }
+                                                    let copy_btn = egui::Button::new(
+                                                        RichText::new("Copy pip command")
+                                                            .size(12.0)
+                                                            .color(p.text_primary),
+                                                    )
+                                                    .fill(p.bg_elevated)
+                                                    .stroke(Stroke::new(1.0, p.border_subtle))
+                                                    .corner_radius(CornerRadius::same(7));
+                                                    if ui.add(copy_btn).clicked() {
+                                                        copy_pip_cmd = true;
+                                                    }
+                                                }
+                                                if err_missing_vault && app.has_api_key {
+                                                    let key_btn = egui::Button::new(
+                                                        RichText::new("Use Active NCX Key")
+                                                            .size(12.0)
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .fill(p.accent)
+                                                    .corner_radius(CornerRadius::same(7));
+                                                    if ui.add(key_btn).clicked() {
+                                                        copy_active_key_account =
+                                                            Some("mcp_ncx_api_key".to_owned());
+                                                    }
+                                                }
+                                            });
+                                        });
                                 }
 
                                 if !snap.tools.is_empty() {
@@ -582,6 +697,20 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
     if let Some((server, uri)) = attach_resource {
         app.active_tab = crate::app::ActiveTab::Chat;
         app.send(UiCommand::AttachMcpResource { server, uri });
+    }
+    if trigger_install_ncx_sdk && !app.installing_ncx_mcp {
+        app.installing_ncx_mcp = true;
+        app.send(UiCommand::InstallNcxMcpSdk);
+    }
+    if let Some(account) = copy_active_key_account {
+        app.send(UiCommand::CopyActiveKeyToMcpVault { account });
+    }
+    if copy_pip_cmd {
+        ui.ctx().copy_text("pip install ncx-sdk".to_owned());
+        app.push_toast(
+            ToastLevel::Info,
+            "Copied `pip install ncx-sdk` to clipboard.",
+        );
     }
     if let Some((server, prompt_name)) = invoke_prompt {
         app.active_tab = crate::app::ActiveTab::Chat;

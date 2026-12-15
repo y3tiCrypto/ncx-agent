@@ -149,6 +149,10 @@ pub enum UiCommand {
     ConnectMcpServer(String),
     DisconnectMcpServer(String),
     RemoveMcpServer(String),
+    InstallNcxMcpSdk,
+    CopyActiveKeyToMcpVault {
+        account: String,
+    },
     FetchUsage(UsageQuery),
     LookupReceipt(String),
     FetchStatsMetrics(String),
@@ -232,6 +236,7 @@ pub enum CoreEvent {
         content: String,
     },
     McpSnapshots(Vec<McpServerSnapshot>),
+    NcxMcpInstallFinished(std::result::Result<String, String>),
     UsageLoaded(std::result::Result<UsageReport, String>),
     ReceiptLoaded(std::result::Result<ReceiptLookup, String>),
     StatsMetricsLoaded(std::result::Result<StatsMetricsResponse, String>),
@@ -1065,6 +1070,108 @@ impl BackendActor {
                 let _ = tokio::task::spawn_blocking(move || storage.save_mcp_config(&file)).await;
                 self.emit_mcp_snapshots().await;
                 self.publish_status().await;
+            }
+            UiCommand::InstallNcxMcpSdk => {
+                let bridge = self.bridge.clone();
+                let cancel = self.root_cancel.child_token();
+                let logs_dir = self.storage.logs_dir();
+                self.tracker.spawn(async move {
+                    match crate::mcp::install_ncx_mcp_sdk(&cancel).await {
+                        Ok(msg) => {
+                            bridge
+                                .emit_async(CoreEvent::NcxMcpInstallFinished(Ok(msg.clone())))
+                                .await;
+                            bridge
+                                .emit_async(CoreEvent::Toast {
+                                    level: ToastLevel::Success,
+                                    message: msg,
+                                })
+                                .await;
+                        }
+                        Err(e) => {
+                            let err_str = e.to_string();
+                            append_rotating_log(
+                                &logs_dir,
+                                "ERROR",
+                                &format!("ncx-sdk install failed: {err_str}"),
+                            );
+                            bridge
+                                .emit_async(CoreEvent::NcxMcpInstallFinished(Err(err_str.clone())))
+                                .await;
+                            bridge
+                                .emit_async(CoreEvent::Toast {
+                                    level: ToastLevel::Error,
+                                    message: err_str,
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            UiCommand::CopyActiveKeyToMcpVault { account } => {
+                let profile_account = format!("profile:{}", self.config.active_profile_id);
+                let scoped = match crate::mcp::stdio::normalize_mcp_vault_key(&account) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: e.to_string(),
+                            })
+                            .await;
+                        return;
+                    }
+                };
+                match OsKeyringVault::get_secret_async(Arc::clone(&self.vault), profile_account)
+                    .await
+                {
+                    Ok(Some(secret)) => {
+                        match OsKeyringVault::set_secret_async(
+                            Arc::clone(&self.vault),
+                            scoped.clone(),
+                            secret,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                self.bridge
+                                    .emit_async(CoreEvent::Toast {
+                                        level: ToastLevel::Success,
+                                        message: format!(
+                                            "Copied active NCX profile key into OS MCP Vault (`{scoped}`)."
+                                        ),
+                                    })
+                                    .await;
+                            }
+                            Err(e) => {
+                                self.bridge
+                                    .emit_async(CoreEvent::Toast {
+                                        level: ToastLevel::Error,
+                                        message: format!("Failed saving MCP vault key: {e}"),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Warning,
+                                message:
+                                    "No NCX API key is saved on the active profile yet. Add it in Settings → NCX Connection first."
+                                        .to_owned(),
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: format!("Failed reading active profile key: {e}"),
+                            })
+                            .await;
+                    }
+                }
             }
             UiCommand::FetchUsage(query) => self.spawn_fetch_usage(query),
             UiCommand::LookupReceipt(req_id) => self.spawn_lookup_receipt(req_id),

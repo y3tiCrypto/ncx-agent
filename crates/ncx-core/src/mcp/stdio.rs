@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -75,8 +77,16 @@ impl StdioMcpTransport {
             child_env.insert(k.clone(), resolved);
         }
 
-        let mut cmd = Command::new(trimmed_cmd);
-        cmd.args(args)
+        let (resolved_cmd, resolved_args) =
+            resolve_stdio_executable(trimmed_cmd, args, &child_env).await?;
+
+        let mut cmd = Command::new(&resolved_cmd);
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.args(&resolved_args)
             .current_dir(std::env::temp_dir())
             .env_clear()
             .envs(child_env)
@@ -370,6 +380,363 @@ pub fn normalize_mcp_vault_key(raw: &str) -> Result<String> {
     } else {
         Ok(format!("mcp:{trimmed}"))
     }
+}
+
+/// Searches `PATH` and common Python user/system script locations for the `ncx-mcp` executable.
+/// Pure filesystem lookup (zero subprocesses, zero shell).
+pub fn find_ncx_mcp_executable() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let bin_name = "ncx-mcp.exe";
+    #[cfg(not(target_os = "windows"))]
+    let bin_name = "ncx-mcp";
+
+    if let Some(found) = find_on_path(bin_name, None) {
+        return Some(found);
+    }
+
+    for dir in candidate_python_script_dirs() {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
+/// Locates a real Python 3 interpreter (skipping the Windows Store alias stub in `WindowsApps`).
+pub fn find_python_executable() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let names: &[&str] = &["python.exe", "python3.exe", "py.exe"];
+    #[cfg(not(target_os = "windows"))]
+    let names: &[&str] = &["python3", "python"];
+
+    for name in names {
+        if let Some(found) = find_on_path(name, None)
+            && !is_windows_store_python_stub(&found)
+        {
+            return Some(found);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        for root_env in ["LOCALAPPDATA", "ProgramFiles"] {
+            if let Some(root) = std::env::var_os(root_env) {
+                let base = PathBuf::from(root).join("Programs").join("Python");
+                if let Some(py) = find_versioned_file(&base, "Python", "python.exe") {
+                    return Some(py);
+                }
+            }
+        }
+        if let Some(py) = find_versioned_file(Path::new(r"C:\"), "Python", "python.exe") {
+            return Some(py);
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        for p in [
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3",
+        ] {
+            let path = PathBuf::from(p);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+
+    None
+}
+
+/// Installs the official `ncx-sdk` Python package (which bundles `ncx-mcp` and `ncx_mcp_server`)
+/// via a direct shell-free `python -m pip install --user --upgrade ncx-sdk` invocation.
+/// Only ever called in response to an explicit user button click.
+pub async fn install_ncx_mcp_sdk(cancel: &CancellationToken) -> Result<String> {
+    let python = find_python_executable().ok_or_else(|| {
+        NcxError::Mcp(
+            "Python 3 was not found on this machine. Install Python 3 and run: pip install ncx-sdk"
+                .to_owned(),
+        )
+    })?;
+
+    let first = run_pip_install(
+        &python,
+        &["-m", "pip", "install", "--user", "--upgrade", "ncx-sdk"],
+        cancel,
+    )
+    .await?;
+    if first.0 {
+        return Ok("Installed official ncx-sdk — `ncx-mcp` is ready to connect.".to_owned());
+    }
+
+    // Retry without `--user` if running inside a virtualenv or managed environment that rejects `--user`.
+    let stderr_l = first.1.to_ascii_lowercase();
+    if stderr_l.contains("--user") || stderr_l.contains("virtualenv") {
+        let second = run_pip_install(
+            &python,
+            &["-m", "pip", "install", "--upgrade", "ncx-sdk"],
+            cancel,
+        )
+        .await?;
+        if second.0 {
+            return Ok("Installed official ncx-sdk — `ncx-mcp` is ready to connect.".to_owned());
+        }
+        return Err(NcxError::Mcp(format!(
+            "Failed installing ncx-sdk via pip: {}",
+            summarize_pip_error(&second.1)
+        )));
+    }
+
+    Err(NcxError::Mcp(format!(
+        "Failed installing ncx-sdk via pip: {}",
+        summarize_pip_error(&first.1)
+    )))
+}
+
+async fn run_pip_install(
+    python: &Path,
+    args: &[&str],
+    cancel: &CancellationToken,
+) -> Result<(bool, String)> {
+    let mut cmd = Command::new(python);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.args(args)
+        .current_dir(std::env::temp_dir())
+        .env_clear()
+        .envs(sanitized_child_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = cmd.spawn().map_err(|e| {
+        NcxError::Mcp(format!(
+            "Failed launching Python pip ({}): {e}",
+            python.display()
+        ))
+    })?;
+
+    let out = tokio::select! {
+        _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+        res = tokio::time::timeout(Duration::from_secs(120), child.wait_with_output()) => {
+            match res {
+                Ok(Ok(o)) => o,
+                Ok(Err(e)) => return Err(NcxError::Mcp(format!("pip process error: {e}"))),
+                Err(_) => return Err(NcxError::Mcp("pip install ncx-sdk timed out after 120s".to_owned())),
+            }
+        }
+    };
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok((out.status.success(), combined))
+}
+
+fn summarize_pip_error(raw: &str) -> String {
+    let trimmed = raw
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("unknown pip error")
+        .trim();
+    trimmed.chars().take(240).collect()
+}
+
+async fn resolve_stdio_executable(
+    trimmed_cmd: &str,
+    args: &[String],
+    child_env: &BTreeMap<String, String>,
+) -> Result<(OsString, Vec<String>)> {
+    let is_ncx_mcp = trimmed_cmd.eq_ignore_ascii_case("ncx-mcp")
+        || trimmed_cmd.eq_ignore_ascii_case("ncx-mcp.exe");
+
+    if is_ncx_mcp {
+        if let Some(exe) = find_ncx_mcp_executable() {
+            return Ok((exe.into_os_string(), args.to_vec()));
+        }
+
+        // Fall back to `python -m ncx_mcp_server` if `ncx-sdk` is installed in Python but its Scripts folder isn't on PATH.
+        if let Some(python) = find_python_executable()
+            && python_has_ncx_mcp_module(&python, child_env).await
+        {
+            let mut full_args = Vec::with_capacity(args.len() + 2);
+            full_args.push("-m".to_owned());
+            full_args.push("ncx_mcp_server".to_owned());
+            full_args.extend(args.iter().cloned());
+            return Ok((python.into_os_string(), full_args));
+        }
+
+        return Err(NcxError::Mcp(
+            "`ncx-mcp` is not installed yet. Click 'Install ncx-sdk' (or run `pip install ncx-sdk`), then click Connect."
+                .to_owned(),
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if !trimmed_cmd.contains('\\')
+            && !trimmed_cmd.contains('/')
+            && !trimmed_cmd.to_ascii_lowercase().ends_with(".exe")
+            && let Some(exe) = find_on_path(&format!("{trimmed_cmd}.exe"), child_env.get("PATH"))
+        {
+            return Ok((exe.into_os_string(), args.to_vec()));
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = child_env;
+
+    Ok((OsString::from(trimmed_cmd), args.to_vec()))
+}
+
+async fn python_has_ncx_mcp_module(python: &Path, child_env: &BTreeMap<String, String>) -> bool {
+    let mut cmd = Command::new(python);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.args([
+        "-c",
+        "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('ncx_mcp_server') else 1)",
+    ])
+    .env_clear()
+    .envs(child_env)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), cmd.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+fn find_on_path(file_name: &str, custom_path: Option<&String>) -> Option<PathBuf> {
+    let path_os = match custom_path {
+        Some(p) => OsString::from(p),
+        None => std::env::var_os("PATH")?,
+    };
+    for dir in std::env::split_paths(&path_os) {
+        let candidate = dir.join(file_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_windows_store_python_stub(path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        lower.contains(r"\microsoft\windowsapps\")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn find_versioned_file(base: &Path, dir_prefix: &str, file_name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(base).ok()?;
+    let mut matches: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name
+                .to_ascii_lowercase()
+                .starts_with(&dir_prefix.to_ascii_lowercase())
+            {
+                let candidate = e.path().join(file_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            None
+        })
+        .collect();
+    // Prefer newest Python version first (reverse lexicographical e.g. Python314 before Python311).
+    matches.sort();
+    matches.pop()
+}
+
+fn candidate_python_script_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let py_base = PathBuf::from(appdata).join("Python");
+            collect_versioned_subdirs(&py_base, "Python", "Scripts", &mut dirs);
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let py_base = PathBuf::from(local).join("Programs").join("Python");
+            collect_versioned_subdirs(&py_base, "Python", "Scripts", &mut dirs);
+        }
+        collect_versioned_subdirs(Path::new(r"C:\"), "Python", "Scripts", &mut dirs);
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            dirs.push(PathBuf::from(profile).join(".local").join("bin"));
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_p = PathBuf::from(home);
+            dirs.push(home_p.join(".local").join("bin"));
+            let mac_py = home_p.join("Library").join("Python");
+            if let Ok(entries) = std::fs::read_dir(&mac_py) {
+                for entry in entries.flatten() {
+                    let bin = entry.path().join("bin");
+                    if bin.is_dir() {
+                        dirs.push(bin);
+                    }
+                }
+            }
+        }
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+
+    dirs
+}
+
+#[cfg(target_os = "windows")]
+fn collect_versioned_subdirs(base: &Path, prefix: &str, leaf: &str, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    let prefix_l = prefix.to_ascii_lowercase();
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.to_ascii_lowercase().starts_with(&prefix_l) {
+                let sub = e.path().join(leaf);
+                if sub.is_dir() {
+                    return Some(sub);
+                }
+            }
+            None
+        })
+        .collect();
+    found.sort();
+    found.reverse();
+    out.extend(found);
 }
 
 #[cfg(test)]

@@ -8,7 +8,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.0.7` enhancements.
+- Post-`1.0.8` enhancements.
+
+---
+
+## [1.0.8] - 2026-12-15
+
+Patch release fixing `ncx-mcp` setup, Windows executable resolution, and toast notification positioning on the **MCP Servers** page.
+
+### Fixed
+- **NCX MCP Preset (`ncx-compute`) Executable Resolution & Setup (`crates/ncx-core/src/mcp/{stdio,manager}.rs`, `runtime.rs`, `ncx-gui/src/views/mcp.rs`)**:
+  - Automatically resolves `ncx-mcp` across `PATH` and common Python user/system `Scripts` / `bin` directories (with automatic shell-free `python -m ncx_mcp_server` fallback if installed in Python off `PATH`), sets Windows `CREATE_NO_WINDOW` on stdio MCP servers so no console flashes, and normalizes Cloud preset `NCX_BASE_URL` to `https://ncx.one/api/v1` per the official `ncx-sdk` specification.
+  - Added an actionable inline setup banner on `ncx-compute` with a one-click **`Install ncx-sdk`** button (`python -m pip install --user --upgrade ncx-sdk`, shell-free, strictly user-triggered) and **`Copy pip command`**, plus a **`Use Active NCX Key`** action to populate `mcp:mcp_ncx_api_key` cleanly without breaking `mcp:*` vault isolation.
+  - Made `connect_server_with_backoff` fail fast on permanent vault/missing-executable errors instead of waiting 7 seconds across retries.
+- **Toast Notification Positioning & Wrapping (`crates/ncx-gui/src/app.rs`)**:
+  - Moved floating toast notifications from top-right (where long error toasts covered page header action buttons like `+ NCX MCP Preset` and `+ Add Server`) to bottom-right with clean multi-line text wrapping (`380px` max width).
 
 ---
 
@@ -310,7 +324,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.7...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.8...HEAD
+[1.0.8]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.7...v1.0.8
 [1.0.7]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.6...v1.0.7
 [1.0.6]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.4...v1.0.5

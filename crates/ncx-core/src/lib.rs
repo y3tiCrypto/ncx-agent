@@ -41,7 +41,7 @@ pub use diagnostics::{
 pub use error::{NcxError, Result};
 pub use mcp::{
     McpManager, McpPromptDef, McpResourceDef, McpServerSnapshot, McpServerState, McpToolCallResult,
-    McpToolDef, ncx_official_mcp_preset,
+    McpToolDef, find_ncx_mcp_executable, install_ncx_mcp_sdk, ncx_official_mcp_preset,
 };
 pub use ncx::{
     ChatCompletionRequest, ChatMessage, ChatMessageContent, ChatStreamEvent, ConnectionProbe,

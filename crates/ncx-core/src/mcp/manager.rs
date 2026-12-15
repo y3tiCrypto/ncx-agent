@@ -139,7 +139,14 @@ impl McpManager {
 
         let transport_res = match &cfg.transport {
             McpTransportConfig::Stdio { command, args, env } => {
-                StdioMcpTransport::spawn(command, args, env, &self.vault)
+                let mut effective_env = env.clone();
+                if (command.trim().eq_ignore_ascii_case("ncx-mcp")
+                    || command.trim().eq_ignore_ascii_case("ncx-mcp.exe"))
+                    && let Some(url) = effective_env.get_mut("NCX_BASE_URL")
+                {
+                    *url = normalize_ncx_mcp_base_url(url);
+                }
+                StdioMcpTransport::spawn(command, args, &effective_env, &self.vault)
                     .await
                     .map(|t| McpTransport::Stdio(Box::new(t)))
             }
@@ -443,6 +450,7 @@ impl McpManager {
     }
 
     /// Connects a trusted MCP server with capped exponential backoff (`1s -> 2s -> 4s`) on transient errors.
+    /// Fails fast on permanent configuration/security/vault/missing-executable errors.
     pub async fn connect_server_with_backoff(
         &mut self,
         name: &str,
@@ -454,6 +462,10 @@ impl McpManager {
             match self.connect_server(name, cancel).await {
                 Ok(()) => return Ok(()),
                 Err(NcxError::Security(msg)) => return Err(NcxError::Security(msg)),
+                Err(NcxError::Vault(msg)) => return Err(NcxError::Vault(msg)),
+                Err(NcxError::Mcp(msg)) if is_non_transient_mcp_error(&msg) => {
+                    return Err(NcxError::Mcp(msg));
+                }
                 Err(e) => {
                     last_err = Some(e);
                     if attempt < delays_ms.len() {
@@ -469,14 +481,23 @@ impl McpManager {
     }
 }
 
+fn is_non_transient_mcp_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("not installed")
+        || lower.contains("program not found")
+        || lower.contains("not found")
+        || lower.contains("must not be empty")
+}
+
 /// Official NCX MCP server (`ncx-mcp` from `pip install ncx-sdk`) ready-to-enable template.
 pub fn ncx_official_mcp_preset(base_url: &str) -> McpServerConfig {
+    let mcp_base_url = normalize_ncx_mcp_base_url(base_url);
     let mut env = BTreeMap::new();
     env.insert(
         "NCX_API_KEY".to_owned(),
         "${keyring:mcp_ncx_api_key}".to_owned(),
     );
-    env.insert("NCX_BASE_URL".to_owned(), base_url.to_owned());
+    env.insert("NCX_BASE_URL".to_owned(), mcp_base_url);
     McpServerConfig {
         name: "ncx-compute".to_owned(),
         enabled: true,
@@ -488,6 +509,21 @@ pub fn ncx_official_mcp_preset(base_url: &str) -> McpServerConfig {
             env,
         },
     }
+}
+
+/// Maps NCX Cloud inference gateways (`https://api*.ncx.one/v1`) to the official `ncx-sdk`
+/// control-plane API base (`https://ncx.one/api/v1`) while preserving custom On-Prem URLs.
+fn normalize_ncx_mcp_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed)
+        && let Some(host) = parsed.host_str()
+    {
+        let host_l = host.to_ascii_lowercase();
+        if host_l == "ncx.one" || host_l.ends_with(".ncx.one") {
+            return "https://ncx.one/api/v1".to_owned();
+        }
+    }
+    trimmed.to_owned()
 }
 
 #[cfg(test)]
@@ -503,6 +539,23 @@ mod tests {
         let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::new());
         let preset = ncx_official_mcp_preset("https://api.ncx.one/v1");
         assert!(!preset.trusted);
+        if let McpTransportConfig::Stdio { env, .. } = &preset.transport {
+            assert_eq!(
+                env.get("NCX_BASE_URL").map(String::as_str),
+                Some("https://ncx.one/api/v1")
+            );
+        } else {
+            panic!("expected stdio preset");
+        }
+        let onprem_preset = ncx_official_mcp_preset("http://192.168.1.50:8080/v1");
+        if let McpTransportConfig::Stdio { env, .. } = &onprem_preset.transport {
+            assert_eq!(
+                env.get("NCX_BASE_URL").map(String::as_str),
+                Some("http://192.168.1.50:8080/v1")
+            );
+        } else {
+            panic!("expected stdio preset");
+        }
         let mut mgr = McpManager::new(vec![preset], vault);
         let err = mgr
             .connect_server("ncx-compute", &CancellationToken::new())
