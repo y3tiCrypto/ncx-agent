@@ -1,11 +1,11 @@
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::{SkillSource, UiCommand};
 
-use crate::app::NcxAgentApp;
+use crate::app::{NcxAgentApp, SkillSourceFilter};
 use crate::icons::{Icon, icon_button, paint_icon};
 use crate::theme::{
     BTN_HEIGHT_MD, BTN_HEIGHT_SM, ButtonTone, full_width_card, hairline_divider, pill_badge,
-    styled_button,
+    segmented_control, styled_button,
 };
 
 const PAGE_MAX_WIDTH: f32 = 960.0;
@@ -16,6 +16,7 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
     let mut trust_path = None;
     let mut toggle_skill = None;
     let mut inspect_path = None;
+    let mut import_skill_req: Option<(std::path::PathBuf, bool)> = None;
     let mut close_inspector = false;
 
     egui::ScrollArea::vertical()
@@ -44,7 +45,7 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                             );
                             ui.label(
                                 RichText::new(
-                                    "Reusable instruction modules loaded from Global (~/.config/ncx-agent/skills) and trusted Workspace folders.",
+                                    "Reusable instruction modules from Global, Workspace, and the 16-skill Starter Pack (disabled by default = 0 tokens until enabled).",
                                 )
                                 .size(12.5)
                                 .color(p.text_secondary),
@@ -67,11 +68,32 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                 app.new_skill.open = !app.new_skill.open;
                             }
 
+                            let import_btn = styled_button(
+                                &p,
+                                "Import Skill...",
+                                ButtonTone::Secondary,
+                                118.0,
+                                BTN_HEIGHT_MD,
+                            );
+                            if ui
+                                .add(import_btn)
+                                .on_hover_text(
+                                    "Import a pure-Markdown SKILL.md file into your Global skills (any scripts are strictly stripped)",
+                                )
+                                .clicked()
+                                && let Some(path) = rfd::FileDialog::new()
+                                    .set_title("Import SKILL.md (Pure Markdown Only)")
+                                    .add_filter("Skill Markdown", &["md"])
+                                    .pick_file()
+                            {
+                                import_skill_req = Some((path, false));
+                            }
+
                             let reload_btn = styled_button(
                                 &p,
                                 "Reload",
                                 ButtonTone::Secondary,
-                                110.0,
+                                92.0,
                                 BTN_HEIGHT_MD,
                             );
                             if ui.add(reload_btn).clicked() {
@@ -80,7 +102,44 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                         });
                     });
 
-                    ui.add_space(16.0);
+                    ui.add_space(12.0);
+
+                    // Search + Filter Bar (All / Active / Custom / Starter Pack)
+                    ui.horizontal(|ui| {
+                        let search_w = (ui.available_width() - 330.0).max(180.0);
+                        Frame::NONE
+                            .fill(p.bg_elevated)
+                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(search_w);
+                                ui.horizontal(|ui| {
+                                    paint_icon(ui, Icon::Search, 12.0, p.text_muted);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.skill_search)
+                                            .hint_text("Search skills by name, category, or description...")
+                                            .frame(Frame::NONE)
+                                            .desired_width(ui.available_width()),
+                                    );
+                                });
+                            });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            segmented_control(
+                                ui,
+                                &p,
+                                &mut app.skill_source_filter,
+                                &[
+                                    (SkillSourceFilter::All, "All"),
+                                    (SkillSourceFilter::Active, "Active"),
+                                    (SkillSourceFilter::Custom, "Custom"),
+                                    (SkillSourceFilter::Bundled, "Starter"),
+                                ],
+                            );
+                        });
+                    });
+
+                    ui.add_space(14.0);
 
                     // Slide-open Create Skill Card
                     if app.new_skill.open {
@@ -175,22 +234,49 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                         ui.add_space(14.0);
                     }
 
-                    // Discovered Skills List
-                    if app.skills.is_empty() {
+                    // Discovered Skills List (Filtered)
+                    let q = app.skill_search.trim().to_ascii_lowercase();
+                    let filtered_skills: Vec<&ncx_core::SkillSummary> = app
+                        .skills
+                        .iter()
+                        .filter(|s| match app.skill_source_filter {
+                            SkillSourceFilter::All => true,
+                            SkillSourceFilter::Active => s.trusted && s.enabled,
+                            SkillSourceFilter::Custom => {
+                                matches!(s.source, SkillSource::Global | SkillSource::Workspace)
+                            }
+                            SkillSourceFilter::Bundled => s.source == SkillSource::Bundled,
+                        })
+                        .filter(|s| {
+                            q.is_empty()
+                                || s.name.to_ascii_lowercase().contains(&q)
+                                || s.slug.to_ascii_lowercase().contains(&q)
+                                || s.description.to_ascii_lowercase().contains(&q)
+                                || s.category
+                                    .as_deref()
+                                    .is_some_and(|c| c.to_ascii_lowercase().contains(&q))
+                        })
+                        .collect();
+
+                    if filtered_skills.is_empty() {
                         full_width_card(ui, &p, |ui| {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(14.0);
                                 paint_icon(ui, Icon::Layers, 24.0, p.text_muted);
                                 ui.add_space(8.0);
                                 ui.label(
-                                    RichText::new("No skills discovered yet")
-                                        .size(14.0)
-                                        .strong()
-                                        .color(p.text_primary),
+                                    RichText::new(if app.skills.is_empty() {
+                                        "No skills discovered yet"
+                                    } else {
+                                        "No skills match this filter"
+                                    })
+                                    .size(14.0)
+                                    .strong()
+                                    .color(p.text_primary),
                                 );
                                 ui.label(
                                     RichText::new(
-                                        "Create a SKILL.md module above or open a workspace containing .ncx-agent/skills/ or .agent/skills/.",
+                                        "Create a SKILL.md module above, click Import Skill..., or switch the filter to Starter.",
                                     )
                                     .size(12.5)
                                     .color(p.text_muted),
@@ -200,7 +286,7 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                         });
                     } else {
                         full_width_card(ui, &p, |ui| {
-                            for (idx, skill) in app.skills.iter().enumerate() {
+                            for (idx, skill) in filtered_skills.iter().enumerate() {
                                 if idx > 0 {
                                     ui.add_space(10.0);
                                     hairline_divider(ui, &p);
@@ -217,12 +303,15 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                         ui,
                                         skill.source.label(),
                                         p.bg_elevated,
-                                        if skill.source == SkillSource::Global {
-                                            p.accent
-                                        } else {
-                                            p.text_secondary
+                                        match skill.source {
+                                            SkillSource::Global => p.accent,
+                                            SkillSource::Workspace => p.text_secondary,
+                                            SkillSource::Bundled => p.success,
                                         },
                                     );
+                                    if let Some(cat) = &skill.category {
+                                        pill_badge(ui, cat.as_ref(), p.bg_canvas, p.text_secondary);
+                                    }
                                     if !skill.trusted {
                                         pill_badge(
                                             ui,
@@ -284,16 +373,23 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                     );
                                 });
                                 ui.add_space(3.0);
-                                ui.label(
-                                    RichText::new(skill.description.as_ref())
-                                        .size(12.5)
-                                        .color(p.text_secondary),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(skill.description.as_ref())
+                                            .size(12.5)
+                                            .color(p.text_secondary),
+                                    )
+                                    .wrap(),
                                 );
                                 ui.label(
-                                    RichText::new(skill.path.display().to_string())
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(p.text_muted),
+                                    RichText::new(if skill.source == SkillSource::Bundled {
+                                        format!("Built-in Starter Skill ({})", skill.slug)
+                                    } else {
+                                        skill.path.display().to_string()
+                                    })
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(p.text_muted),
                                 );
                             }
                         });
@@ -359,6 +455,12 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
     }
     if let Some((name, enabled)) = toggle_skill {
         app.send(UiCommand::ToggleSkill { name, enabled });
+    }
+    if let Some((source_path, workspace)) = import_skill_req {
+        app.send(UiCommand::ImportSkill {
+            source_path,
+            workspace,
+        });
     }
     if let Some(path) = inspect_path {
         app.send(UiCommand::InspectSkill(path));

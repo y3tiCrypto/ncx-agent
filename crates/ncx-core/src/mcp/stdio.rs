@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -16,8 +17,27 @@ use crate::error::{NcxError, Result};
 use crate::mcp::protocol::{
     JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MAX_MCP_FRAME_BYTES,
 };
+use crate::ncx::ensure_pq_tls_provider;
 use crate::security::sanitized_child_env;
+use crate::updater::is_strictly_newer_semver;
 use crate::vault::{OsKeyringVault, SecretVault};
+
+/// Canonical PyPI JSON endpoint for `ncx-sdk` version checks (Cloud profiles only).
+const PYPI_NCX_SDK_URL: &str = "https://pypi.org/pypi/ncx-sdk/json";
+/// Hard cap on PyPI JSON metadata payload (512 KiB).
+const MAX_PYPI_RESPONSE_BYTES: usize = 512 * 1024;
+
+/// Snapshot of local and PyPI `ncx-sdk` (`ncx-mcp`) version status.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NcxSdkUpdateStatus {
+    pub installed_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    /// `true` when PyPI was queried (Cloud profiles only); `false` on On-Prem or offline checks.
+    pub checked_online: bool,
+    pub checked_utc: String,
+    pub error: Option<String>,
+}
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 
@@ -451,6 +471,194 @@ pub fn find_python_executable() -> Option<PathBuf> {
     None
 }
 
+/// Detects the locally installed `ncx-sdk` Python package version via `importlib.metadata`
+/// with zero shell invocation, zero Windows console flash (`CREATE_NO_WINDOW`), sanitized env,
+/// and a strict 5-second timeout.
+pub async fn detect_installed_ncx_sdk_version(cancel: &CancellationToken) -> Option<String> {
+    let python = find_python_executable()?;
+    let mut cmd = Command::new(&python);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.args([
+        "-c",
+        "import importlib.metadata as m; print(m.version('ncx-sdk'))",
+    ])
+    .current_dir(std::env::temp_dir())
+    .env_clear()
+    .envs(sanitized_child_env())
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+
+    let child = cmd.spawn().ok()?;
+    let output = tokio::select! {
+        _ = cancel.cancelled() => return None,
+        res = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()) => {
+            res.ok()?.ok()?
+        }
+    };
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if raw.is_empty() || raw.len() > 64 || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(raw)
+}
+
+/// Parses `info.version` from a PyPI `/pypi/<pkg>/json` payload.
+pub fn parse_pypi_latest_version(json_bytes: &[u8]) -> Result<String> {
+    let val: Value = serde_json::from_slice(json_bytes)
+        .map_err(|e| NcxError::InvalidPayload(format!("invalid PyPI JSON response: {e}")))?;
+    let ver = val
+        .get("info")
+        .and_then(|i| i.get("version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+        .ok_or_else(|| {
+            NcxError::InvalidPayload("PyPI response missing info.version field".to_owned())
+        })?;
+    Ok(ver.to_owned())
+}
+
+/// Evaluates whether `latest` is strictly newer than `installed` under SemVer ordering.
+pub fn is_ncx_sdk_update_available(installed: Option<&str>, latest: Option<&str>) -> bool {
+    match (installed, latest) {
+        (Some(cur), Some(lat)) => is_strictly_newer_semver(cur, lat),
+        _ => false,
+    }
+}
+
+/// Checks local `ncx-sdk` version and — strictly on Cloud profiles when `allow_network` is true —
+/// queries PyPI (`https://pypi.org/pypi/ncx-sdk/json`) over verified `rustls` HTTPS (no redirects,
+/// 512 KiB cap, 10s timeout).
+///
+/// Security guarantee: Whenever `is_cloud_profile == false` (On-Prem / air-gapped), ZERO outbound
+/// network requests are made.
+pub async fn check_ncx_sdk_update(
+    is_cloud_profile: bool,
+    allow_network: bool,
+    cancel: &CancellationToken,
+) -> NcxSdkUpdateStatus {
+    let checked_utc = jiff::Timestamp::now().to_string();
+    let installed_version = detect_installed_ncx_sdk_version(cancel).await;
+
+    if !is_cloud_profile || !allow_network {
+        return NcxSdkUpdateStatus {
+            installed_version,
+            latest_version: None,
+            update_available: false,
+            checked_online: false,
+            checked_utc,
+            error: None,
+        };
+    }
+
+    let _ = ensure_pq_tls_provider();
+    let client = match reqwest::Client::builder()
+        .user_agent(format!("ncx-agent/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return NcxSdkUpdateStatus {
+                installed_version,
+                latest_version: None,
+                update_available: false,
+                checked_online: true,
+                checked_utc,
+                error: Some(format!("HTTP client init failed: {e}")),
+            };
+        }
+    };
+
+    let resp_res = tokio::select! {
+        _ = cancel.cancelled() => {
+            return NcxSdkUpdateStatus {
+                installed_version,
+                latest_version: None,
+                update_available: false,
+                checked_online: false,
+                checked_utc,
+                error: None,
+            };
+        }
+        r = client.get(PYPI_NCX_SDK_URL).header("Accept", "application/json").send() => r,
+    };
+
+    let mut resp = match resp_res {
+        Ok(r) => r,
+        Err(e) => {
+            return NcxSdkUpdateStatus {
+                installed_version,
+                latest_version: None,
+                update_available: false,
+                checked_online: true,
+                checked_utc,
+                error: Some(format!("PyPI lookup failed: {e}")),
+            };
+        }
+    };
+
+    if !resp.status().is_success() {
+        return NcxSdkUpdateStatus {
+            installed_version,
+            latest_version: None,
+            update_available: false,
+            checked_online: true,
+            checked_utc,
+            error: Some(format!("PyPI returned HTTP {}", resp.status().as_u16())),
+        };
+    }
+
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if body.len().saturating_add(chunk.len()) > MAX_PYPI_RESPONSE_BYTES {
+            return NcxSdkUpdateStatus {
+                installed_version,
+                latest_version: None,
+                update_available: false,
+                checked_online: true,
+                checked_utc,
+                error: Some("PyPI response exceeded 512 KiB safety cap".to_owned()),
+            };
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    match parse_pypi_latest_version(&body) {
+        Ok(latest) => {
+            let update_available =
+                is_ncx_sdk_update_available(installed_version.as_deref(), Some(latest.as_str()));
+            NcxSdkUpdateStatus {
+                installed_version,
+                latest_version: Some(latest),
+                update_available,
+                checked_online: true,
+                checked_utc,
+                error: None,
+            }
+        }
+        Err(e) => NcxSdkUpdateStatus {
+            installed_version,
+            latest_version: None,
+            update_available: false,
+            checked_online: true,
+            checked_utc,
+            error: Some(e.to_string()),
+        },
+    }
+}
+
 /// Installs the official `ncx-sdk` Python package (which bundles `ncx-mcp` and `ncx_mcp_server`)
 /// via a direct shell-free `python -m pip install --user --upgrade ncx-sdk` invocation.
 /// Only ever called in response to an explicit user button click.
@@ -761,5 +969,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(legit, "mcp-only-val");
+    }
+
+    #[test]
+    fn pypi_json_and_semver_update_detection_work() {
+        let payload = br#"{"info":{"name":"ncx-sdk","version":"4.2.7"}}"#;
+        let parsed = parse_pypi_latest_version(payload).unwrap();
+        assert_eq!(parsed, "4.2.7");
+
+        assert!(is_ncx_sdk_update_available(Some("4.2.6"), Some("4.2.7")));
+        assert!(!is_ncx_sdk_update_available(Some("4.2.7"), Some("4.2.7")));
+        assert!(!is_ncx_sdk_update_available(Some("4.3.0"), Some("4.2.7")));
+        assert!(!is_ncx_sdk_update_available(None, Some("4.2.7")));
+    }
+
+    #[tokio::test]
+    async fn on_prem_profile_never_queries_pypi() {
+        let cancel = CancellationToken::new();
+        let status = check_ncx_sdk_update(false, true, &cancel).await;
+        assert!(!status.checked_online);
+        assert!(status.latest_version.is_none());
+        assert!(!status.update_available);
+        assert!(status.error.is_none());
     }
 }

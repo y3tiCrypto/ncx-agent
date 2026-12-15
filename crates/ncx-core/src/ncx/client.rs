@@ -121,7 +121,7 @@ impl NcxClient {
             .connect_timeout(Duration::from_secs(15))
             // NCX direct regional gateways allow up to 600s for long reasoning prefills.
             .read_timeout(Duration::from_secs(600))
-            .pool_max_idle_per_host(4)
+            .pool_max_idle_per_host(10)
             .pool_idle_timeout(Duration::from_secs(30))
             .tls_info(true)
             // Never auto-follow HTTP redirects on API endpoints so Authorization Bearer

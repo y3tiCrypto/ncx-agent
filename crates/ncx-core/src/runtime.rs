@@ -20,7 +20,7 @@ use crate::config::{AppConfig, CURRENT_SCHEMA_VERSION, McpServerConfig};
 use crate::crypto::{get_or_create_local_master_key, try_get_local_master_key};
 use crate::diagnostics::append_rotating_log;
 use crate::error::{NcxError, Result};
-use crate::mcp::{McpManager, McpServerSnapshot};
+use crate::mcp::{McpManager, McpServerSnapshot, NcxSdkUpdateStatus, check_ncx_sdk_update};
 use crate::memory::search::assemble_turn_memory;
 use crate::memory::store::inspect_repo_memory_file;
 use crate::memory::{
@@ -33,7 +33,8 @@ use crate::ncx::{
 };
 use crate::security::{ApprovalDecision, ApprovalRequest};
 use crate::skills::{
-    SkillSummary, create_skill, discover_skills_async, load_skill_body, load_skill_raw_async,
+    SkillSummary, create_skill, discover_skills_async, import_skill_from_path, load_skill_body,
+    load_skill_raw_async,
 };
 use crate::storage::{AppStorage, McpConfigFile};
 use crate::tools::{
@@ -153,6 +154,10 @@ pub enum UiCommand {
         description: String,
         body: String,
     },
+    ImportSkill {
+        source_path: PathBuf,
+        workspace: bool,
+    },
     InspectSkill(PathBuf),
     RefreshMemories,
     UpsertMemory(MemoryEntry),
@@ -179,6 +184,7 @@ pub enum UiCommand {
     DisconnectMcpServer(String),
     RemoveMcpServer(String),
     InstallNcxMcpSdk,
+    CheckNcxSdkUpdate,
     CopyActiveKeyToMcpVault {
         account: String,
     },
@@ -283,6 +289,7 @@ pub enum CoreEvent {
     },
     McpSnapshots(Vec<McpServerSnapshot>),
     NcxMcpInstallFinished(std::result::Result<String, String>),
+    NcxSdkStatusUpdated(NcxSdkUpdateStatus),
     UsageLoaded(std::result::Result<UsageReport, String>),
     ReceiptLoaded(std::result::Result<ReceiptLookup, String>),
     StatsMetricsLoaded(std::result::Result<StatsMetricsResponse, String>),
@@ -1108,6 +1115,66 @@ impl BackendActor {
                     }
                 }
             }
+            UiCommand::ImportSkill {
+                source_path,
+                workspace,
+            } => {
+                let root = if workspace {
+                    match &self.config.workspace_path {
+                        Some(ws) => ws.join(".ncx-agent").join("skills"),
+                        None => {
+                            self.bridge
+                                .emit_async(CoreEvent::Toast {
+                                    level: ToastLevel::Warning,
+                                    message:
+                                        "Open a workspace folder first to import a workspace skill."
+                                            .to_owned(),
+                                })
+                                .await;
+                            return;
+                        }
+                    }
+                } else {
+                    self.storage.global_skills_dir()
+                };
+                let res = tokio::task::spawn_blocking(move || {
+                    import_skill_from_path(&source_path, &root)
+                })
+                .await;
+                match res {
+                    Ok(Ok((display_name, dest_path))) => {
+                        if workspace && !self.config.trusted_workspace_skills.contains(&dest_path) {
+                            self.config.trusted_workspace_skills.push(dest_path);
+                            self.save_config_async().await;
+                        }
+                        self.refresh_skills().await;
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Success,
+                                message: format!(
+                                    "Imported pure-Markdown skill `{display_name}` (disabled by default; enable when needed)."
+                                ),
+                            })
+                            .await;
+                    }
+                    Ok(Err(e)) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: format!("Failed importing skill: {e}"),
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: format!("Skill import task failed: {e}"),
+                            })
+                            .await;
+                    }
+                }
+            }
             UiCommand::InspectSkill(path) => match load_skill_raw_async(path.clone()).await {
                 Ok(content) => {
                     self.bridge
@@ -1394,9 +1461,42 @@ impl BackendActor {
                 let bridge = self.bridge.clone();
                 let cancel = self.root_cancel.child_token();
                 let logs_dir = self.storage.logs_dir();
+                let is_cloud = self.config.active_profile().is_some_and(|p| p.is_cloud());
+                let mcp = Arc::clone(&self.mcp);
                 self.tracker.spawn(async move {
                     match crate::mcp::install_ncx_mcp_sdk(&cancel).await {
                         Ok(msg) => {
+                            let status = check_ncx_sdk_update(is_cloud, is_cloud, &cancel).await;
+                            bridge
+                                .emit_async(CoreEvent::NcxSdkStatusUpdated(status))
+                                .await;
+
+                            // Cleanly reconnect any connected `ncx-mcp` server so new tools load immediately.
+                            let connected_ncx_servers: Vec<String> = {
+                                let guard = mcp.read().await;
+                                guard
+                                    .snapshots()
+                                    .into_iter()
+                                    .filter(|s| {
+                                        matches!(s.state, crate::mcp::McpServerState::Connected)
+                                            && matches!(
+                                                &s.config.transport,
+                                                crate::config::McpTransportConfig::Stdio { command, .. }
+                                                if command.trim().eq_ignore_ascii_case("ncx-mcp")
+                                                    || command.trim().eq_ignore_ascii_case("ncx-mcp.exe")
+                                            )
+                                    })
+                                    .map(|s| s.config.name)
+                                    .collect()
+                            };
+                            for srv in connected_ncx_servers {
+                                let mut guard = mcp.write().await;
+                                guard.disconnect_server(&srv).await;
+                                let _ = guard.connect_server_with_backoff(&srv, &cancel).await;
+                            }
+                            let snaps = mcp.read().await.snapshots();
+                            bridge.emit_async(CoreEvent::McpSnapshots(snaps)).await;
+
                             bridge
                                 .emit_async(CoreEvent::NcxMcpInstallFinished(Ok(msg.clone())))
                                 .await;
@@ -1426,6 +1526,10 @@ impl BackendActor {
                         }
                     }
                 });
+            }
+            UiCommand::CheckNcxSdkUpdate => {
+                let is_cloud = self.config.active_profile().is_some_and(|p| p.is_cloud());
+                self.spawn_check_ncx_sdk_update(is_cloud);
             }
             UiCommand::CopyActiveKeyToMcpVault { account } => {
                 let profile_account = format!("profile:{}", self.config.active_profile_id);
@@ -1663,10 +1767,13 @@ impl BackendActor {
         self.spawn_refresh_models();
         self.spawn_refresh_workspace_context();
         // Automatically check for updates ONLY on Cloud profiles (zero traffic on On-Prem).
-        if self.config.auto_check_updates
-            && self.config.active_profile().is_some_and(|p| p.is_cloud())
-        {
+        let is_cloud = self.config.active_profile().is_some_and(|p| p.is_cloud());
+        if self.config.auto_check_updates && is_cloud {
             self.spawn_check_updates();
+            self.spawn_check_ncx_sdk_update(true);
+        } else {
+            // Detect local ncx-sdk version offline (zero network traffic on On-Prem).
+            self.spawn_check_ncx_sdk_update(false);
         }
     }
 
@@ -2711,6 +2818,18 @@ impl BackendActor {
             let outcome = check_for_cloud_update(&profile, auto_enabled, &cancel).await;
             bridge
                 .emit_async(CoreEvent::UpdateStatusChanged(outcome))
+                .await;
+        });
+    }
+
+    fn spawn_check_ncx_sdk_update(&self, allow_network: bool) {
+        let is_cloud = self.config.active_profile().is_some_and(|p| p.is_cloud());
+        let cancel = self.root_cancel.child_token();
+        let bridge = Arc::clone(&self.bridge);
+        self.tracker.spawn(async move {
+            let status = check_ncx_sdk_update(is_cloud, allow_network, &cancel).await;
+            bridge
+                .emit_async(CoreEvent::NcxSdkStatusUpdated(status))
                 .await;
         });
     }

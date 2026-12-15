@@ -11,9 +11,9 @@ use ncx_core::{
     AppConfig, ApprovalRequest, ConnectionProbe, ConnectionStatusSnapshot, Conversation,
     ConversationSummary, ConversationTurn, CoreEvent, GitRepoStatus, McpServerSnapshot,
     MemoryCategory, MemoryEntry, MemoryScope, MemoryStats, ModelInfo, NcxRuntime,
-    PlatformStatusResponse, PromptAttachment, QueuedPrompt, ReceiptLookup, RepoMemoryStatus,
-    SkillSummary, StatsMetricsResponse, ThemeMode, ToastLevel, UiCommand, UpdateCheckOutcome,
-    UsageQuery, UsageReport,
+    NcxSdkUpdateStatus, PlatformStatusResponse, PromptAttachment, QueuedPrompt, ReceiptLookup,
+    RepoMemoryStatus, SkillSummary, StatsMetricsResponse, ThemeMode, ToastLevel, UiCommand,
+    UpdateCheckOutcome, UsageQuery, UsageReport,
 };
 use uuid::Uuid;
 
@@ -27,6 +27,14 @@ pub enum ActiveTab {
     Skills,
     Mcp,
     Usage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillSourceFilter {
+    All,
+    Active,
+    Custom,
+    Bundled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,6 +287,8 @@ pub struct NcxAgentApp {
     pub summaries: Vec<ConversationSummary>,
     pub active_conversation: Conversation,
     pub skills: Vec<SkillSummary>,
+    pub skill_search: String,
+    pub skill_source_filter: SkillSourceFilter,
     pub inspected_skill: Option<(PathBuf, String)>,
     pub memories: Vec<MemoryEntry>,
     pub repo_memory_status: RepoMemoryStatus,
@@ -328,6 +338,8 @@ pub struct NcxAgentApp {
     pub mcp_vault_secret_input: String,
     pub installing_ncx_mcp: bool,
     pub ncx_mcp_installed: bool,
+    pub checking_ncx_sdk_update: bool,
+    pub ncx_sdk_status: Option<NcxSdkUpdateStatus>,
     pub new_profile_name: String,
     pub new_profile_url: String,
     pub new_profile_is_on_prem: bool,
@@ -378,6 +390,8 @@ impl NcxAgentApp {
             summaries: Vec::new(),
             active_conversation: Conversation::new(),
             skills: Vec::new(),
+            skill_search: String::new(),
+            skill_source_filter: SkillSourceFilter::All,
             inspected_skill: None,
             memories: Vec::new(),
             repo_memory_status: RepoMemoryStatus::None,
@@ -421,6 +435,8 @@ impl NcxAgentApp {
             mcp_vault_secret_input: String::new(),
             installing_ncx_mcp: false,
             ncx_mcp_installed: ncx_core::find_ncx_mcp_executable().is_some(),
+            checking_ncx_sdk_update: false,
+            ncx_sdk_status: None,
             new_profile_name: String::new(),
             new_profile_url: "http://192.168.1.50:8080/v1".to_owned(),
             new_profile_is_on_prem: true,
@@ -459,6 +475,8 @@ impl NcxAgentApp {
             summaries: Vec::new(),
             active_conversation: Conversation::new(),
             skills: Vec::new(),
+            skill_search: String::new(),
+            skill_source_filter: SkillSourceFilter::All,
             inspected_skill: None,
             memories: Vec::new(),
             repo_memory_status: RepoMemoryStatus::None,
@@ -502,6 +520,8 @@ impl NcxAgentApp {
             mcp_vault_secret_input: String::new(),
             installing_ncx_mcp: false,
             ncx_mcp_installed: false,
+            checking_ncx_sdk_update: false,
+            ncx_sdk_status: None,
             new_profile_name: String::new(),
             new_profile_url: String::new(),
             new_profile_is_on_prem: true,
@@ -1034,6 +1054,13 @@ impl NcxAgentApp {
                 if res.is_ok() {
                     self.ncx_mcp_installed = true;
                 }
+            }
+            CoreEvent::NcxSdkStatusUpdated(status) => {
+                self.checking_ncx_sdk_update = false;
+                if status.installed_version.is_some() {
+                    self.ncx_mcp_installed = true;
+                }
+                self.ncx_sdk_status = Some(status);
             }
             CoreEvent::UsageLoaded(res) => {
                 self.usage_ui.loading_usage = false;

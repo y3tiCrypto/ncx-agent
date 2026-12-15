@@ -29,9 +29,10 @@ pub use agent::{
 };
 pub use config::{
     AgentMode, AppConfig, ApprovalPolicy, CURRENT_SCHEMA_VERSION, ConnectionProfile,
-    InferenceDefaults, MAX_NUM_CTX, MIN_NUM_CTX, McpServerConfig, McpTransportConfig,
-    MemoryBudgetPreset, MemoryConfig, MemorySavePolicy, ModelSortOrder, PrivacyShieldMode,
-    ProfileKind, ReasoningEffort, ThemeMode,
+    DEFAULT_SWARM_MAX_STEPS_PER_WORKER, DEFAULT_SWARM_MAX_WORKERS, DEFAULT_SWARM_SPEND_CAP_USD,
+    InferenceDefaults, MAX_NUM_CTX, MAX_SWARM_WORKERS, MIN_NUM_CTX, MIN_SWARM_WORKERS,
+    McpServerConfig, McpTransportConfig, MemoryBudgetPreset, MemoryConfig, MemorySavePolicy,
+    ModelSortOrder, PrivacyShieldMode, ProfileKind, ReasoningEffort, SwarmConfig, ThemeMode,
 };
 pub use crypto::{
     ENVELOPE_ALG_V1, ENVELOPE_VERSION_V1, EncryptedEnvelope, LOCAL_MASTER_KEY_VAULT_ACCOUNT,
@@ -44,7 +45,9 @@ pub use diagnostics::{
 pub use error::{NcxError, Result};
 pub use mcp::{
     McpManager, McpPromptDef, McpResourceDef, McpServerSnapshot, McpServerState, McpToolCallResult,
-    McpToolDef, find_ncx_mcp_executable, install_ncx_mcp_sdk, ncx_official_mcp_preset,
+    McpToolDef, NcxSdkUpdateStatus, check_ncx_sdk_update, detect_installed_ncx_sdk_version,
+    find_ncx_mcp_executable, install_ncx_mcp_sdk, is_ncx_sdk_update_available,
+    ncx_official_mcp_preset, parse_pypi_latest_version,
 };
 pub use memory::{
     MemoryCategory, MemoryEntry, MemoryScope, MemoryStats, RecalledMemoryBundle, RepoMemoryStatus,
@@ -78,8 +81,9 @@ pub use security::{
     WorkspacePathGuard, evaluate_tool_policy,
 };
 pub use skills::{
-    SkillSource, SkillSummary, create_skill, discover_skills, discover_skills_async,
-    format_skills_for_prompt, load_skill_body, load_skill_raw_async, validate_skill_slug,
+    SkillSource, SkillSummary, bundled_skill_raw, bundled_skill_raw_by_path, create_skill,
+    discover_skills, discover_skills_async, format_skills_for_prompt, import_skill_from_path,
+    load_skill_body, load_skill_raw_async, validate_skill_slug,
 };
 pub use storage::AppStorage;
 pub use tools::{

@@ -14,6 +14,16 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 pub const MIN_NUM_CTX: u32 = 512;
 /// Maximum supported context window (`1M` tokens — supports 1M CTX models like Qwen 4 35B).
 pub const MAX_NUM_CTX: u32 = 1_048_576;
+/// Default number of concurrent Swarm workers (configurable `1..=8`).
+pub const DEFAULT_SWARM_MAX_WORKERS: usize = 4;
+/// Minimum configurable concurrent Swarm workers.
+pub const MIN_SWARM_WORKERS: usize = 1;
+/// Maximum configurable concurrent Swarm workers.
+pub const MAX_SWARM_WORKERS: usize = 8;
+/// Default soft spend guard per Swarm run (USD).
+pub const DEFAULT_SWARM_SPEND_CAP_USD: f64 = 1.0;
+/// Default maximum agentic steps per individual Swarm worker.
+pub const DEFAULT_SWARM_MAX_STEPS_PER_WORKER: usize = 12;
 
 pub(crate) fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
@@ -506,6 +516,51 @@ impl Default for MemoryConfig {
     }
 }
 
+fn default_swarm_max_workers() -> usize {
+    DEFAULT_SWARM_MAX_WORKERS
+}
+
+fn default_swarm_spend_cap_usd() -> f64 {
+    DEFAULT_SWARM_SPEND_CAP_USD
+}
+
+fn default_swarm_max_steps_per_worker() -> usize {
+    DEFAULT_SWARM_MAX_STEPS_PER_WORKER
+}
+
+/// Configurable limits and routing policy for Multi-Agent Swarm Mode (`/swarm` & `/teamwork`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SwarmConfig {
+    /// Maximum concurrent Swarm workers (`1..=8`, default `4`).
+    #[serde(default = "default_swarm_max_workers")]
+    pub max_concurrent_workers: usize,
+    /// Soft USD spend cap per Swarm run (pauses for user confirmation if exceeded; default `$1.00`).
+    #[serde(default = "default_swarm_spend_cap_usd")]
+    pub spend_cap_usd: f64,
+    /// Hard ceiling on tool-call steps per individual worker agent (default `12`).
+    #[serde(default = "default_swarm_max_steps_per_worker")]
+    pub max_steps_per_worker: usize,
+    /// Allows the Coordinator to route specialist workers to distinct live NCX models.
+    #[serde(default = "default_true")]
+    pub allow_specialist_models: bool,
+    /// Optional Git worktree isolation for coding workers when inside a Git repository.
+    /// Defaults to `false` (shared workspace protected by a per-file write mutex).
+    #[serde(default)]
+    pub use_worktree_isolation: bool,
+}
+
+impl Default for SwarmConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_workers: DEFAULT_SWARM_MAX_WORKERS,
+            spend_cap_usd: DEFAULT_SWARM_SPEND_CAP_USD,
+            max_steps_per_worker: DEFAULT_SWARM_MAX_STEPS_PER_WORKER,
+            allow_specialist_models: true,
+            use_worktree_isolation: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_schema_version")]
@@ -556,6 +611,9 @@ pub struct AppConfig {
     /// Opt-in Persistent Memory & token-saving context controls.
     #[serde(default)]
     pub memory: MemoryConfig,
+    /// Multi-Agent Swarm Mode concurrency, spend cap, and isolation settings.
+    #[serde(default)]
+    pub swarm: SwarmConfig,
 }
 
 impl Default for AppConfig {
@@ -585,6 +643,7 @@ impl Default for AppConfig {
             auto_check_updates: true,
             model_sort_order: ModelSortOrder::ParamsAsc,
             memory: MemoryConfig::default(),
+            swarm: SwarmConfig::default(),
         }
     }
 }
@@ -631,6 +690,16 @@ impl AppConfig {
         if self.memory.embedding_model.trim().is_empty() {
             self.memory.embedding_model = default_embedding_model();
         }
+        self.swarm.max_concurrent_workers = self
+            .swarm
+            .max_concurrent_workers
+            .clamp(MIN_SWARM_WORKERS, MAX_SWARM_WORKERS);
+        self.swarm.spend_cap_usd = if self.swarm.spend_cap_usd.is_finite() {
+            self.swarm.spend_cap_usd.clamp(0.05, 100.0)
+        } else {
+            DEFAULT_SWARM_SPEND_CAP_USD
+        };
+        self.swarm.max_steps_per_worker = self.swarm.max_steps_per_worker.clamp(2, 30);
     }
 
     /// Clamps `inference.num_ctx` down to the active model's maximum context window when the
@@ -785,5 +854,26 @@ mod tests {
         // Unknown model CTX does not alter user preference.
         assert_eq!(cfg.clamp_num_ctx_to_model(None), None);
         assert_eq!(cfg.inference.num_ctx, 1024);
+    }
+
+    #[test]
+    fn swarm_config_defaults_and_sanitize_clamping() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.swarm.max_concurrent_workers, DEFAULT_SWARM_MAX_WORKERS);
+        assert_eq!(cfg.swarm.max_concurrent_workers, 4);
+        assert!(cfg.swarm.allow_specialist_models);
+        assert!(!cfg.swarm.use_worktree_isolation);
+
+        cfg.swarm.max_concurrent_workers = 99;
+        cfg.swarm.spend_cap_usd = f64::NAN;
+        cfg.swarm.max_steps_per_worker = 0;
+        cfg.sanitize();
+        assert_eq!(cfg.swarm.max_concurrent_workers, MAX_SWARM_WORKERS);
+        assert_eq!(cfg.swarm.spend_cap_usd, DEFAULT_SWARM_SPEND_CAP_USD);
+        assert_eq!(cfg.swarm.max_steps_per_worker, 2);
+
+        cfg.swarm.max_concurrent_workers = 0;
+        cfg.sanitize();
+        assert_eq!(cfg.swarm.max_concurrent_workers, MIN_SWARM_WORKERS);
     }
 }

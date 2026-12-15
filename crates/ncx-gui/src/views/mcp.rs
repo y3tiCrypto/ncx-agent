@@ -25,6 +25,7 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
     let mut invoke_prompt: Option<(String, String)> = None;
     let mut updated_configs: Option<Vec<McpServerConfig>> = None;
     let mut trigger_install_ncx_sdk = false;
+    let mut trigger_check_ncx_sdk = false;
     let mut copy_active_key_account: Option<String> = None;
     let mut copy_pip_cmd = false;
 
@@ -354,6 +355,181 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                         });
                     });
 
+                    ui.add_space(12.0);
+
+                    // Official NCX-SDK (`ncx-mcp`) Version & Update Status Strip
+                    full_width_card(ui, &p, |ui| {
+                        ui.horizontal(|ui| {
+                            let left_w = (ui.available_width() - 280.0).max(200.0);
+                            ui.vertical(|ui| {
+                                ui.set_max_width(left_w);
+                                ui.horizontal_wrapped(|ui| {
+                                    paint_icon(ui, Icon::Plug, 14.0, p.accent);
+                                    ui.label(
+                                        RichText::new("NCX-SDK (ncx-mcp)")
+                                            .size(13.5)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    match &app.ncx_sdk_status {
+                                        Some(st) => {
+                                            if let Some(inst) = &st.installed_version {
+                                                pill_badge(
+                                                    ui,
+                                                    &format!("v{inst}"),
+                                                    p.bg_elevated,
+                                                    p.text_primary,
+                                                );
+                                            } else if app.ncx_mcp_installed {
+                                                pill_badge(
+                                                    ui,
+                                                    "Installed",
+                                                    p.bg_elevated,
+                                                    p.success,
+                                                );
+                                            } else {
+                                                pill_badge(
+                                                    ui,
+                                                    "Not Installed",
+                                                    p.bg_elevated,
+                                                    p.warning,
+                                                );
+                                            }
+                                            if st.update_available
+                                                && let Some(lat) = &st.latest_version
+                                            {
+                                                pill_badge(
+                                                    ui,
+                                                    &format!("Update v{lat} available"),
+                                                    p.accent_card_bg,
+                                                    p.accent,
+                                                );
+                                            } else if st.checked_online
+                                                && st.installed_version.is_some()
+                                                && st.error.is_none()
+                                            {
+                                                pill_badge(
+                                                    ui,
+                                                    "Up to date",
+                                                    p.bg_elevated,
+                                                    p.success,
+                                                );
+                                            }
+                                        }
+                                        None => {
+                                            if app.ncx_mcp_installed {
+                                                pill_badge(
+                                                    ui,
+                                                    "Installed",
+                                                    p.bg_elevated,
+                                                    p.success,
+                                                );
+                                            } else {
+                                                pill_badge(
+                                                    ui,
+                                                    "Not Detected",
+                                                    p.bg_elevated,
+                                                    p.text_muted,
+                                                );
+                                            }
+                                        }
+                                    }
+                                });
+                                let detail_text = match &app.ncx_sdk_status {
+                                    Some(st) if st.error.is_some() => format!(
+                                        "Update check warning: {}",
+                                        st.error.as_deref().unwrap_or("")
+                                    ),
+                                    Some(st) if !app.status_snap.is_cloud && !st.checked_online => {
+                                        "On-Prem profile active: local version detected offline (PyPI checks disabled)."
+                                            .to_owned()
+                                    }
+                                    Some(st) if st.update_available => format!(
+                                        "A newer ncx-sdk release (v{}) is available on PyPI. Click Update to upgrade and reconnect ncx-compute.",
+                                        st.latest_version.as_deref().unwrap_or("")
+                                    ),
+                                    _ => {
+                                        "Powers the official ncx-compute MCP server (GPU rentals, S3 routing, hardware telemetry, and NCX batch APIs)."
+                                            .to_owned()
+                                    }
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(detail_text)
+                                            .size(11.5)
+                                            .color(p.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let needs_upgrade = app
+                                        .ncx_sdk_status
+                                        .as_ref()
+                                        .is_some_and(|s| s.update_available);
+                                    let install_label = if app.installing_ncx_mcp {
+                                        "Updating..."
+                                    } else if needs_upgrade {
+                                        "Update ncx-sdk"
+                                    } else if app.ncx_mcp_installed {
+                                        "Reinstall SDK"
+                                    } else {
+                                        "Install ncx-sdk"
+                                    };
+                                    let install_tone = if needs_upgrade || !app.ncx_mcp_installed {
+                                        ButtonTone::Primary
+                                    } else {
+                                        ButtonTone::Secondary
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            !app.installing_ncx_mcp,
+                                            styled_button(
+                                                &p,
+                                                install_label,
+                                                install_tone,
+                                                124.0,
+                                                BTN_HEIGHT_SM,
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        trigger_install_ncx_sdk = true;
+                                    }
+
+                                    let check_label = if app.checking_ncx_sdk_update {
+                                        "Checking..."
+                                    } else {
+                                        "Check Updates"
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            !app.checking_ncx_sdk_update,
+                                            styled_button(
+                                                &p,
+                                                check_label,
+                                                ButtonTone::Secondary,
+                                                124.0,
+                                                BTN_HEIGHT_SM,
+                                            ),
+                                        )
+                                        .on_hover_text(if app.status_snap.is_cloud {
+                                            "Check locally installed ncx-sdk version against PyPI"
+                                        } else {
+                                            "Re-detect locally installed ncx-sdk version (zero outbound traffic on On-Prem)"
+                                        })
+                                        .clicked()
+                                    {
+                                        trigger_check_ncx_sdk = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+
                     ui.add_space(14.0);
 
                     // Configured MCP Servers List
@@ -584,6 +760,7 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
 
                                 if !snap.tools.is_empty() {
                                     ui.add_space(4.0);
+                                    let tools_outer_w = ui.available_width();
                                     egui::CollapsingHeader::new(
                                         RichText::new(format!(
                                             "Exposed Tools ({})",
@@ -594,27 +771,48 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                     )
                                     .id_salt(("mcp_tools", &snap.config.name))
                                     .show(ui, |ui| {
+                                        let box_w = (tools_outer_w - 28.0).max(200.0);
                                         Frame::NONE
                                             .fill(p.bg_code)
                                             .stroke(Stroke::new(1.0, p.border_subtle))
                                             .corner_radius(CornerRadius::same(8))
                                             .inner_margin(Margin::same(10))
                                             .show(ui, |ui| {
-                                                for t in &snap.tools {
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            RichText::new(&t.name)
-                                                                .monospace()
-                                                                .strong()
-                                                                .size(12.0)
-                                                                .color(p.accent),
+                                                let inner_w = (box_w - 20.0).max(180.0);
+                                                ui.set_width(inner_w);
+                                                ui.set_max_width(inner_w);
+                                                for (t_idx, t) in snap.tools.iter().enumerate() {
+                                                    if t_idx > 0 {
+                                                        ui.add_space(5.0);
+                                                        hairline_divider(ui, &p);
+                                                        ui.add_space(5.0);
+                                                    }
+                                                    ui.vertical(|ui| {
+                                                        ui.set_width(inner_w);
+                                                        ui.set_max_width(inner_w);
+                                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&t.name)
+                                                                    .monospace()
+                                                                    .strong()
+                                                                    .size(12.0)
+                                                                    .color(p.accent),
+                                                            )
+                                                            .wrap(),
                                                         );
                                                         if let Some(d) = &t.description {
-                                                            ui.label(
-                                                                RichText::new(d)
-                                                                    .size(12.0)
-                                                                    .color(p.text_secondary),
-                                                            );
+                                                            let clean_desc = d.trim();
+                                                            if !clean_desc.is_empty() {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(clean_desc)
+                                                                            .size(11.5)
+                                                                            .color(p.text_secondary),
+                                                                    )
+                                                                    .wrap(),
+                                                                );
+                                                            }
                                                         }
                                                     });
                                                 }
@@ -636,27 +834,39 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                     .show(ui, |ui| {
                                         for r in &snap.resources {
                                             ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(&r.uri)
-                                                        .monospace()
-                                                        .size(11.5)
-                                                        .color(p.accent),
+                                                let lbl_w = (ui.available_width() - 124.0).max(120.0);
+                                                ui.vertical(|ui| {
+                                                    ui.set_max_width(lbl_w);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&r.uri)
+                                                                .monospace()
+                                                                .size(11.5)
+                                                                .color(p.accent),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(styled_button(
+                                                                &p,
+                                                                "Attach to Chat",
+                                                                ButtonTone::Secondary,
+                                                                108.0,
+                                                                BTN_HEIGHT_SM,
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            attach_resource = Some((
+                                                                snap.config.name.clone(),
+                                                                r.uri.clone(),
+                                                            ));
+                                                        }
+                                                    },
                                                 );
-                                                if ui
-                                                    .add(styled_button(
-                                                        &p,
-                                                        "Attach to Chat",
-                                                        ButtonTone::Secondary,
-                                                        108.0,
-                                                        BTN_HEIGHT_SM,
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    attach_resource = Some((
-                                                        snap.config.name.clone(),
-                                                        r.uri.clone(),
-                                                    ));
-                                                }
                                             });
                                         }
                                     });
@@ -730,6 +940,10 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
         app.installing_ncx_mcp = true;
         app.send(UiCommand::InstallNcxMcpSdk);
     }
+    if trigger_check_ncx_sdk && !app.checking_ncx_sdk_update {
+        app.checking_ncx_sdk_update = true;
+        app.send(UiCommand::CheckNcxSdkUpdate);
+    }
     if let Some(account) = copy_active_key_account {
         app.send(UiCommand::CopyActiveKeyToMcpVault { account });
     }
@@ -746,5 +960,70 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
             server,
             prompt_name,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ncx_core::{McpServerSnapshot, McpToolDef};
+
+    #[test]
+    fn expanded_mcp_tools_wrap_vertically_without_widening_card() {
+        let ctx = egui::Context::default();
+        let mut app = NcxAgentApp::new_for_test(&ctx);
+        app.mcp_servers = vec![McpServerSnapshot {
+            config: McpServerConfig {
+                name: "ncx-compute".to_owned(),
+                enabled: true,
+                trusted: true,
+                require_approval: true,
+                transport: McpTransportConfig::Stdio {
+                    command: "ncx-mcp".to_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+            },
+            state: McpServerState::Connected,
+            tools: vec![McpToolDef {
+                name: "ncx_get_bmc_telemetry".to_owned(),
+                description: Some(
+                    "Retrieve strictly read-only Redfish BMC Bridge hardware telemetry (AC wattage, GPU core/mem temps, fan RPMs, chassis/BIOS) across all bound NCX Sovereign compute rigs and farms with full diagnostics output."
+                        .to_owned(),
+                ),
+                input_schema: serde_json::json!({"type": "object"}),
+            }],
+            resources: Vec::new(),
+            prompts: Vec::new(),
+        }];
+
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1040.0, 760.0));
+        // Pre-open the collapsing header so Exposed Tools renders expanded on pass 1.
+        let mut max_content_width = 0.0f32;
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let id = ui.make_persistent_id(("mcp_tools", "ncx-compute"));
+                    egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        id,
+                        true,
+                    )
+                    .set_open(true);
+                    show(&mut app, ui);
+                    max_content_width = ui.min_rect().width();
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            max_content_width <= screen.width() + 2.0,
+            "Expanded MCP Exposed Tools pushed container wider than viewport: {max_content_width} > {}",
+            screen.width()
+        );
     }
 }

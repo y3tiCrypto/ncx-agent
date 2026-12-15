@@ -518,22 +518,31 @@ fn setting_row(
     right_control: impl FnOnce(&mut Ui),
 ) {
     ui.horizontal(|ui| {
-        let left_w = (ui.available_width() * 0.54).max(160.0);
+        let total_w = ui.available_width();
+        let left_w = ((total_w - 20.0) * 0.50).max(150.0);
         ui.vertical(|ui| {
+            ui.set_width(left_w);
             ui.set_max_width(left_w);
             ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(
-                RichText::new(title)
-                    .size(13.0)
-                    .strong()
-                    .color(p.text_primary),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(title)
+                        .size(13.0)
+                        .strong()
+                        .color(p.text_primary),
+                )
+                .wrap(),
             );
-            ui.label(
-                RichText::new(description)
-                    .size(11.5)
-                    .color(p.text_secondary),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(description)
+                        .size(11.5)
+                        .color(p.text_secondary),
+                )
+                .wrap(),
             );
         });
+        ui.add_space(16.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             right_control(ui);
         });
@@ -1379,71 +1388,99 @@ fn render_models_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool
             MIN_NUM_CTX.min(active_max_ctx)
         };
 
-        setting_row(ui, &p, "Context Window (num_ctx)", &ctx_desc, |ui| {
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    for (val, label) in [
-                        (16_384u32, "16K"),
-                        (65_536, "64K"),
-                        (131_072, "128K"),
-                        (262_144, "256K"),
-                        (MAX_NUM_CTX, "1M"),
-                    ] {
-                        let allowed = val <= active_max_ctx;
-                        let active = app.config.inference.num_ctx == val && allowed;
-                        let btn =
-                            egui::Button::new(RichText::new(label).size(11.5).color(if active {
-                                Color32::WHITE
-                            } else if allowed {
-                                p.text_secondary
-                            } else {
-                                p.text_muted
-                            }))
-                            .fill(if active { p.accent } else { p.bg_elevated })
-                            .stroke(Stroke::new(1.0, p.border_subtle))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(egui::vec2(46.0, BTN_HEIGHT_SM));
-                        let resp = ui.add_enabled(allowed, btn);
-                        if !allowed {
-                            resp.on_disabled_hover_text(format!(
-                                "Exceeds active model max context window ({} tokens)",
-                                format_tokens_short(active_max_ctx as u64)
-                            ));
-                        } else if resp.clicked() {
-                            app.config.inference.num_ctx = val;
-                            *config_dirty = true;
-                        }
-                    }
-                    let at_max = app.config.inference.num_ctx == active_max_ctx;
-                    let max_btn =
-                        egui::Button::new(RichText::new("Max").size(11.5).color(if at_max {
-                            Color32::WHITE
-                        } else {
-                            p.accent
-                        }))
-                        .fill(if at_max { p.accent } else { p.accent_card_bg })
-                        .stroke(Stroke::new(1.0, p.accent_card_border))
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(egui::vec2(46.0, BTN_HEIGHT_SM));
-                    if ui
-                        .add(max_btn)
-                        .on_hover_text(format!(
-                            "Set to active model maximum ({} tokens)",
+        // Full-width stacked block so Context Window preset pills never push the box wider.
+        ui.vertical(|ui| {
+            let block_w = ui.available_width();
+            ui.set_max_width(block_w);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Context Window (num_ctx)")
+                        .size(13.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    pill_badge(
+                        ui,
+                        &format!(
+                            "{} tok",
+                            format_tokens_short(app.config.inference.num_ctx as u64)
+                        ),
+                        p.bg_elevated,
+                        p.accent,
+                    );
+                });
+            });
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(RichText::new(&ctx_desc).size(11.5).color(p.text_secondary))
+                    .wrap(),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for (val, label) in [
+                    (16_384u32, "16K"),
+                    (65_536, "64K"),
+                    (131_072, "128K"),
+                    (262_144, "256K"),
+                    (MAX_NUM_CTX, "1M"),
+                ] {
+                    let allowed = val <= active_max_ctx;
+                    let active = app.config.inference.num_ctx == val && allowed;
+                    let btn = egui::Button::new(RichText::new(label).size(11.5).color(if active {
+                        Color32::WHITE
+                    } else if allowed {
+                        p.text_secondary
+                    } else {
+                        p.text_muted
+                    }))
+                    .fill(if active { p.accent } else { p.bg_elevated })
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(egui::vec2(48.0, BTN_HEIGHT_SM));
+                    let resp = ui.add_enabled(allowed, btn);
+                    if !allowed {
+                        resp.on_disabled_hover_text(format!(
+                            "Exceeds active model max context window ({} tokens)",
                             format_tokens_short(active_max_ctx as u64)
-                        ))
-                        .clicked()
-                    {
-                        app.config.inference.num_ctx = active_max_ctx;
+                        ));
+                    } else if resp.clicked() {
+                        app.config.inference.num_ctx = val;
                         *config_dirty = true;
                     }
-                });
-                if active_max_ctx > slider_min {
-                    let step = if active_max_ctx >= 16_384 {
-                        4096.0
-                    } else {
-                        512.0
-                    };
+                }
+                let at_max = app.config.inference.num_ctx == active_max_ctx;
+                let max_btn = egui::Button::new(RichText::new("Max").size(11.5).color(if at_max {
+                    Color32::WHITE
+                } else {
+                    p.accent
+                }))
+                .fill(if at_max { p.accent } else { p.accent_card_bg })
+                .stroke(Stroke::new(1.0, p.accent_card_border))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(egui::vec2(48.0, BTN_HEIGHT_SM));
+                if ui
+                    .add(max_btn)
+                    .on_hover_text(format!(
+                        "Set to active model maximum ({} tokens)",
+                        format_tokens_short(active_max_ctx as u64)
+                    ))
+                    .clicked()
+                {
+                    app.config.inference.num_ctx = active_max_ctx;
+                    *config_dirty = true;
+                }
+            });
+            ui.add_space(6.0);
+            if active_max_ctx > slider_min {
+                let step = if active_max_ctx >= 16_384 {
+                    4096.0
+                } else {
+                    512.0
+                };
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = (block_w - 104.0).clamp(140.0, 360.0);
                     if ui
                         .add(
                             egui::Slider::new(
@@ -1459,14 +1496,14 @@ fn render_models_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool
                             app.config.inference.num_ctx.min(active_max_ctx);
                         *config_dirty = true;
                     }
-                } else {
-                    ui.label(
-                        RichText::new(format!("Fixed at {active_max_ctx} tokens for active model"))
-                            .size(11.5)
-                            .color(p.text_muted),
-                    );
-                }
-            });
+                });
+            } else {
+                ui.label(
+                    RichText::new(format!("Fixed at {active_max_ctx} tokens for active model"))
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+            }
         });
 
         ui.add_space(10.0);
@@ -1691,6 +1728,122 @@ fn render_models_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool
                     &p,
                     &mut app.config.memory.fold_stale_tool_outputs,
                     &[(true, "On"), (false, "Off")],
+                ) {
+                    *config_dirty = true;
+                }
+            },
+        );
+    });
+
+    ui.add_space(14.0);
+    grouped_settings_box(ui, &p, |ui| {
+        ui.label(
+            RichText::new("Multi-Agent Swarm Mode (/swarm & /teamwork)")
+                .size(12.5)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(8.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Max Concurrent Workers",
+            "Number of Swarm worker agents allowed to run simultaneously (default 4, max 8).",
+            |ui| {
+                if ui
+                    .add(egui::Slider::new(
+                        &mut app.config.swarm.max_concurrent_workers,
+                        ncx_core::MIN_SWARM_WORKERS..=ncx_core::MAX_SWARM_WORKERS,
+                    ))
+                    .changed()
+                {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Swarm Soft Spend Cap (USD)",
+            "Pauses the Swarm and asks for confirmation before spending beyond this per-run limit.",
+            |ui| {
+                if ui
+                    .add(
+                        egui::Slider::new(&mut app.config.swarm.spend_cap_usd, 0.25..=25.0)
+                            .step_by(0.25)
+                            .prefix("$"),
+                    )
+                    .changed()
+                {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Max Steps / Worker",
+            "Tool-call step ceiling for each spawned worker agent before reporting back to Coordinator.",
+            |ui| {
+                if ui
+                    .add(egui::Slider::new(
+                        &mut app.config.swarm.max_steps_per_worker,
+                        2..=30,
+                    ))
+                    .changed()
+                {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Specialist Model Routing",
+            "Lets the Coordinator assign specialist live NCX models (coding, reasoning, fast) to workers.",
+            |ui| {
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.swarm.allow_specialist_models,
+                    &[(true, "Auto"), (false, "Active Only")],
+                ) {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Worker Workspace Isolation",
+            "Shared workspace uses a per-file write mutex; Git Worktree isolates coding workers on separate branches.",
+            |ui| {
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.swarm.use_worktree_isolation,
+                    &[(false, "Shared + Lock"), (true, "Git Worktree")],
                 ) {
                     *config_dirty = true;
                 }
@@ -2151,17 +2304,47 @@ fn render_about_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
         hairline_divider(ui, &p);
         ui.add_space(10.0);
 
+        let sdk_summary = match &app.ncx_sdk_status {
+            Some(st) => match (
+                &st.installed_version,
+                &st.latest_version,
+                st.update_available,
+            ) {
+                (Some(inst), Some(lat), true) => format!("v{inst} (v{lat} available on PyPI)"),
+                (Some(inst), _, _) => format!("v{inst} (Up to date)"),
+                (None, Some(lat), _) => format!("Not installed (latest v{lat})"),
+                (None, None, _) => {
+                    if app.ncx_mcp_installed {
+                        "Installed".to_owned()
+                    } else {
+                        "Not installed".to_owned()
+                    }
+                }
+            },
+            None => {
+                if app.ncx_mcp_installed {
+                    "Installed".to_owned()
+                } else {
+                    "Not detected".to_owned()
+                }
+            }
+        };
+
         for (k, v) in [
             (
                 "Developed By",
-                "Coded and Developed by Zioteria LTD on behalf of NuCompute Exchange",
+                "Coded and Developed by Zioteria LTD on behalf of NuCompute Exchange".to_owned(),
             ),
-            ("Copyright", "© Zioteria LTD • MIT License"),
-            ("Platform", "NCX Cloud & On-Premises (API v4.2.5)"),
+            ("Copyright", "© Zioteria LTD • MIT License".to_owned()),
+            (
+                "Platform",
+                "NCX Cloud & On-Premises (API v4.2.5)".to_owned(),
+            ),
             (
                 "Security",
-                "OS Credential Vault & Hybrid Post-Quantum TLS 1.3",
+                "OS Credential Vault & Hybrid Post-Quantum TLS 1.3".to_owned(),
             ),
+            ("NCX-SDK (ncx-mcp)", sdk_summary),
         ] {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(k).size(12.0).strong().color(p.text_secondary));
@@ -2177,21 +2360,29 @@ fn render_about_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
+            let text_w = (ui.available_width() - 136.0 - 24.0).max(160.0);
             ui.vertical(|ui| {
+                ui.set_width(text_w);
+                ui.set_max_width(text_w);
+                ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(
                     RichText::new("Redacted Diagnostics Bundle")
                         .size(12.5)
                         .strong()
                         .color(p.text_primary),
                 );
-                ui.label(
-                    RichText::new(
-                        "Copies version, OS/arch, active profile type, and last 40 redacted log lines (all keys scrubbed).",
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Copies version, OS/arch, active profile type, and last 40 redacted log lines (all keys scrubbed).",
+                        )
+                        .size(11.5)
+                        .color(p.text_secondary),
                     )
-                    .size(11.5)
-                    .color(p.text_secondary),
+                    .wrap(),
                 );
             });
+            ui.add_space(20.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let btn = styled_button(
                     &p,
@@ -2405,6 +2596,69 @@ mod tests {
         assert!(
             !app.show_settings_modal,
             "clicking dimmed backdrop outside Settings modal must close it"
+        );
+    }
+
+    #[test]
+    fn models_and_about_tabs_respect_modal_width_and_button_gutter() {
+        let ctx = egui::Context::default();
+        let mut app = NcxAgentApp::new_for_test(&ctx);
+        app.show_settings_modal = true;
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 820.0));
+        let expected_modal_w = (screen.width() - 96.0).clamp(640.0, 920.0);
+        let modal_right_bound = (screen.width() + expected_modal_w) * 0.5;
+
+        // 1) Models & Inference: Context Window presets must NOT push the settings box wider than modal.
+        app.settings_tab = SettingsTab::Models;
+        let mut max_text_right = 0.0f32;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw_input_with(screen, Vec::new()), |ui| {
+                show_modal(&mut app, ui.ctx());
+            });
+            for clipped in &out.shapes {
+                if let egui::epaint::Shape::Text(ts) = &clipped.shape {
+                    let t = ts.galley.text();
+                    if matches!(t, "16K" | "64K" | "128K" | "256K" | "1M" | "Max") {
+                        max_text_right = max_text_right.max(ts.visual_bounding_rect().right());
+                    }
+                }
+            }
+            out.textures_delta.clear();
+        }
+        assert!(
+            max_text_right > 0.0 && max_text_right <= modal_right_bound - 20.0,
+            "Context Window preset controls overflowed right modal edge: {max_text_right} vs bound {modal_right_bound}"
+        );
+
+        // 2) About tab: Copy Diagnostics button must have >= 16px clearance from diagnostics description text.
+        app.settings_tab = SettingsTab::About;
+        let mut desc_right = None;
+        let mut btn_left = None;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw_input_with(screen, Vec::new()), |ui| {
+                show_modal(&mut app, ui.ctx());
+            });
+            for clipped in &out.shapes {
+                if let egui::epaint::Shape::Text(ts) = &clipped.shape {
+                    let t = ts.galley.text();
+                    if t.contains("Copies version") {
+                        desc_right = Some(ts.visual_bounding_rect().right());
+                    }
+                    if t == "Copy Diagnostics" {
+                        // Button label sits inside a 136px button centered around the text.
+                        let center_x = ts.visual_bounding_rect().center().x;
+                        btn_left = Some(center_x - 68.0);
+                    }
+                }
+            }
+            out.textures_delta.clear();
+        }
+        let d_right = desc_right.expect("Diagnostics description should render on About tab");
+        let b_left = btn_left.expect("Copy Diagnostics button should render on About tab");
+        assert!(
+            b_left - d_right >= 16.0,
+            "Expected >= 16px clearance between diagnostics description ({d_right}) and Copy Diagnostics button ({b_left}), got {:.1}px",
+            b_left - d_right
         );
     }
 }
