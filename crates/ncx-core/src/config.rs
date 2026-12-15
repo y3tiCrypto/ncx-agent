@@ -17,6 +17,10 @@ pub(crate) fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
 }
 
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
 /// Official NCX Cloud gateway presets from NCX API v4.2.5 documentation.
 pub const CLOUD_GATEWAY_PRESETS: &[(&str, &str)] = &[
     ("Global Anycast (Default)", "https://api.ncx.one/v1"),
@@ -47,6 +51,23 @@ pub enum ThemeMode {
     #[default]
     Dark,
     Light,
+    HighContrastDark,
+    HighContrastLight,
+}
+
+impl ThemeMode {
+    pub fn is_dark(self) -> bool {
+        matches!(self, Self::Dark | Self::HighContrastDark)
+    }
+
+    pub fn toggle_dark_light(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+            Self::HighContrastDark => Self::HighContrastLight,
+            Self::HighContrastLight => Self::HighContrastDark,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -399,6 +420,12 @@ pub struct AppConfig {
     /// keyed from the OS Credential Manager (opt-in at-rest encryption).
     #[serde(default)]
     pub encrypt_local_conversations: bool,
+    /// Accessibility UI zoom factor (`0.85..=1.50`, default `1.0`).
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    /// Disables UI transitions & animations for users who prefer reduced motion.
+    #[serde(default)]
+    pub reduced_motion: bool,
 }
 
 impl Default for AppConfig {
@@ -423,6 +450,8 @@ impl Default for AppConfig {
             pinned_conversations: Vec::new(),
             recent_workspaces: Vec::new(),
             encrypt_local_conversations: false,
+            ui_scale: 1.0,
+            reduced_motion: false,
         }
     }
 }
@@ -455,6 +484,11 @@ impl AppConfig {
             self.active_profile_id = self.profiles[0].id;
         }
         self.schema_version = CURRENT_SCHEMA_VERSION;
+        self.ui_scale = if self.ui_scale.is_finite() {
+            self.ui_scale.clamp(0.85, 1.50)
+        } else {
+            1.0
+        };
         self.inference.temperature = self.inference.temperature.clamp(0.0, 2.0);
         self.inference.top_p = self.inference.top_p.clamp(0.01, 1.0);
         self.inference.num_ctx = self.inference.num_ctx.clamp(2048, MAX_NUM_CTX);

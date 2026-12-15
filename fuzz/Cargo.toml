@@ -1,0 +1,48 @@
+[package]
+name = "ncx-agent-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ncx-core = { path = "../crates/ncx-core" }
+serde_json = "1.0"
+
+[[bin]]
+name = "fuzz_sse_parser"
+path = "fuzz_targets/fuzz_sse_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_tool_call_fallback"
+path = "fuzz_targets/fuzz_tool_call_fallback.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_skill_frontmatter"
+path = "fuzz_targets/fuzz_skill_frontmatter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mcp_jsonrpc"
+path = "fuzz_targets/fuzz_mcp_jsonrpc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_path_guard"
+path = "fuzz_targets/fuzz_path_guard.rs"
+test = false
+doc = false
+bench = false

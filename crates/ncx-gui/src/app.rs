@@ -349,10 +349,7 @@ impl NcxAgentApp {
     }
 
     pub fn toggle_theme(&mut self, ctx: &egui::Context) {
-        self.config.theme = match self.config.theme {
-            ThemeMode::Dark => ThemeMode::Light,
-            ThemeMode::Light => ThemeMode::Dark,
-        };
+        self.config.theme = self.config.theme.toggle_dark_light();
         self.applied_theme = self.config.theme;
         self.palette = apply_theme(ctx, self.config.theme);
         self.send(UiCommand::SaveConfig(Box::new(self.config.clone())));
@@ -400,6 +397,11 @@ impl NcxAgentApp {
                     self.applied_theme = self.config.theme;
                     self.palette = apply_theme(ctx, self.config.theme);
                 }
+                crate::theme::apply_accessibility(
+                    ctx,
+                    self.config.ui_scale,
+                    self.config.reduced_motion,
+                );
                 self.summaries = summaries;
                 self.active_conversation = *active_conversation;
                 self.has_api_key = has_api_key;
@@ -416,6 +418,11 @@ impl NcxAgentApp {
                     self.applied_theme = self.config.theme;
                     self.palette = apply_theme(ctx, self.config.theme);
                 }
+                crate::theme::apply_accessibility(
+                    ctx,
+                    self.config.ui_scale,
+                    self.config.reduced_motion,
+                );
                 self.has_api_key = has_api_key;
             }
             CoreEvent::ModelsLoaded(models) => {

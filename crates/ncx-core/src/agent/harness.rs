@@ -289,6 +289,65 @@ pub async fn run_agent_turn(
             Err(e) => return Err(e),
         }
 
+        // Some NCX swarm backends (e.g. Ollama-backed nodes) drop native `tool_calls` chunks
+        // in SSE streaming mode while returning full `tool_calls` cleanly when `stream: false`.
+        // Automatically retry once non-streaming if a tool-enabled stream ended empty.
+        if tools_opt.is_some()
+            && step_content.trim().is_empty()
+            && step_tool_calls.is_empty()
+            && !cancel.is_cancelled()
+        {
+            let mut non_stream_req = req.clone();
+            non_stream_req.stream = false;
+            let retry_req_id = format!("ncx-agent-{}", Uuid::new_v4());
+            let mut fallback_content = String::new();
+            let mut fallback_reasoning = String::new();
+            let retry_res = client
+                .stream_chat_completion(
+                    &non_stream_req,
+                    cfg.inference.privacy_shield,
+                    &retry_req_id,
+                    cancel,
+                    |ev| match ev {
+                        ChatStreamEvent::Meta(m) => last_meta = Some(m),
+                        ChatStreamEvent::ContentDelta(d) => {
+                            step_content.push_str(&d);
+                            total_content.push_str(&d);
+                            fallback_content.push_str(&d);
+                        }
+                        ChatStreamEvent::ReasoningDelta(r) => {
+                            step_reasoning.push_str(&r);
+                            total_reasoning.push_str(&r);
+                            fallback_reasoning.push_str(&r);
+                        }
+                        ChatStreamEvent::ToolCalls(calls) => step_tool_calls.extend(calls),
+                        ChatStreamEvent::Usage(u) => {
+                            saw_usage = true;
+                            cumulative_usage.prompt_tokens += u.prompt_tokens;
+                            cumulative_usage.completion_tokens += u.completion_tokens;
+                            cumulative_usage.total_tokens += u.total_tokens;
+                            cumulative_usage.cached_tokens += u.cached_tokens;
+                            if let Some(c) = u.cost_usd {
+                                cumulative_usage.cost_usd =
+                                    Some(cumulative_usage.cost_usd.unwrap_or(0.0) + c);
+                            }
+                            if u.rate_per_1m_usd.is_some() {
+                                cumulative_usage.rate_per_1m_usd = u.rate_per_1m_usd;
+                            }
+                        }
+                        ChatStreamEvent::FinishReason(_) | ChatStreamEvent::Done => {}
+                    },
+                )
+                .await;
+            if !fallback_content.is_empty() || !fallback_reasoning.is_empty() {
+                sink.on_stream_delta(turn_id, fallback_content, fallback_reasoning);
+            }
+            if let Err(NcxError::Cancelled) = retry_res {
+                interrupted = true;
+                break;
+            }
+        }
+
         // Fallback parser if the model emitted XML-style `<tool_call>{...}</tool_call>` instead
         // of native OpenAI tool_calls (only when tools were provided to the model).
         if step_tool_calls.is_empty() && tools_opt.is_some() {

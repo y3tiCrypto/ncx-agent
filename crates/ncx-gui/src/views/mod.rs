@@ -7,7 +7,7 @@ pub mod skills;
 pub mod usage;
 
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
-use ncx_core::{PrivacyShieldMode, ThemeMode, UiCommand};
+use ncx_core::{PrivacyShieldMode, UiCommand};
 
 use crate::app::{ActiveTab, NcxAgentApp, SettingsTab};
 use crate::icons::{Icon, icon_button, paint_icon};
@@ -110,9 +110,10 @@ pub fn show_top_bar(app: &mut NcxAgentApp, ctx: &egui::Context, ui: &mut Ui) {
                 }
 
                 // Instant Dark / Light Theme Icon Button
-                let (theme_icon, theme_tip) = match app.config.theme {
-                    ThemeMode::Dark => (Icon::Sun, "Switch to Light Mode"),
-                    ThemeMode::Light => (Icon::Moon, "Switch to Dark Mode"),
+                let (theme_icon, theme_tip) = if app.config.theme.is_dark() {
+                    (Icon::Sun, "Switch to Light Mode")
+                } else {
+                    (Icon::Moon, "Switch to Dark Mode")
                 };
                 if icon_button(
                     ui,

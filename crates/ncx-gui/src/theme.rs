@@ -43,6 +43,66 @@ impl ThemePalette {
         match mode {
             ThemeMode::Dark => Self::dark(),
             ThemeMode::Light => Self::light(),
+            ThemeMode::HighContrastDark => Self::high_contrast_dark(),
+            ThemeMode::HighContrastLight => Self::high_contrast_light(),
+        }
+    }
+
+    pub fn high_contrast_dark() -> Self {
+        Self {
+            is_dark: true,
+            bg_canvas: Color32::from_rgb(0, 0, 0),
+            bg_sidebar: Color32::from_rgb(10, 10, 12),
+            bg_surface: Color32::from_rgb(16, 16, 20),
+            bg_elevated: Color32::from_rgb(24, 24, 30),
+            bg_active_row: Color32::from_rgb(38, 38, 48),
+            bg_hover: Color32::from_rgb(30, 30, 38),
+            bg_user_bubble: Color32::from_rgb(20, 20, 26),
+            bg_code: Color32::from_rgb(8, 8, 10),
+            border_subtle: Color32::from_rgb(120, 120, 134),
+            border_strong: Color32::from_rgb(212, 212, 224),
+            text_primary: Color32::from_rgb(255, 255, 255),
+            text_secondary: Color32::from_rgb(228, 228, 236),
+            text_muted: Color32::from_rgb(186, 186, 200),
+            accent: Color32::from_rgb(96, 165, 250),
+            accent_card_bg: Color32::from_rgb(14, 32, 68),
+            accent_card_border: Color32::from_rgb(147, 197, 253),
+            success: Color32::from_rgb(74, 222, 128),
+            warning: Color32::from_rgb(250, 204, 21),
+            danger: Color32::from_rgb(248, 113, 113),
+            diff_add_bg: Color32::from_rgba_unmultiplied(34, 197, 94, 42),
+            diff_add_fg: Color32::from_rgb(134, 239, 172),
+            diff_del_bg: Color32::from_rgba_unmultiplied(239, 68, 68, 42),
+            diff_del_fg: Color32::from_rgb(254, 202, 202),
+        }
+    }
+
+    pub fn high_contrast_light() -> Self {
+        Self {
+            is_dark: false,
+            bg_canvas: Color32::from_rgb(255, 255, 255),
+            bg_sidebar: Color32::from_rgb(244, 244, 248),
+            bg_surface: Color32::from_rgb(255, 255, 255),
+            bg_elevated: Color32::from_rgb(236, 236, 242),
+            bg_active_row: Color32::from_rgb(218, 224, 242),
+            bg_hover: Color32::from_rgb(228, 232, 240),
+            bg_user_bubble: Color32::from_rgb(240, 242, 248),
+            bg_code: Color32::from_rgb(244, 244, 248),
+            border_subtle: Color32::from_rgb(72, 72, 82),
+            border_strong: Color32::from_rgb(18, 18, 22),
+            text_primary: Color32::from_rgb(0, 0, 0),
+            text_secondary: Color32::from_rgb(24, 24, 28),
+            text_muted: Color32::from_rgb(56, 56, 66),
+            accent: Color32::from_rgb(29, 78, 216),
+            accent_card_bg: Color32::from_rgb(219, 234, 254),
+            accent_card_border: Color32::from_rgb(29, 78, 216),
+            success: Color32::from_rgb(4, 120, 87),
+            warning: Color32::from_rgb(180, 83, 9),
+            danger: Color32::from_rgb(185, 28, 28),
+            diff_add_bg: Color32::from_rgba_unmultiplied(22, 163, 74, 34),
+            diff_add_fg: Color32::from_rgb(20, 83, 45),
+            diff_del_bg: Color32::from_rgba_unmultiplied(220, 38, 38, 34),
+            diff_del_fg: Color32::from_rgb(127, 29, 29),
         }
     }
 
@@ -167,6 +227,13 @@ pub fn install_native_fonts(ctx: &egui::Context) {
     }
 
     ctx.set_fonts(fonts);
+}
+
+pub fn apply_accessibility(ctx: &egui::Context, ui_scale: f32, reduced_motion: bool) {
+    ctx.set_zoom_factor(ui_scale.clamp(0.85, 1.50));
+    ctx.all_styles_mut(|style| {
+        style.animation_time = if reduced_motion { 0.0 } else { 0.0833 };
+    });
 }
 
 pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> ThemePalette {

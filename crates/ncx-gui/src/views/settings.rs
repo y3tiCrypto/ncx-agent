@@ -1628,6 +1628,99 @@ fn render_appearance_tab(
             *config_dirty = true;
         }
     });
+
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        if selectable_option_card(
+            ui,
+            &p,
+            half_w,
+            app.config.theme == ThemeMode::HighContrastDark,
+            Icon::Moon,
+            "High-Contrast Dark (WCAG AAA)",
+            "Pure black canvas (#000000), crisp white text, and high-visibility borders for maximum legibility.",
+        ) {
+            app.config.theme = ThemeMode::HighContrastDark;
+            app.applied_theme = ThemeMode::HighContrastDark;
+            app.palette = crate::theme::apply_theme(ctx, ThemeMode::HighContrastDark);
+            *config_dirty = true;
+        }
+        if selectable_option_card(
+            ui,
+            &p,
+            half_w,
+            app.config.theme == ThemeMode::HighContrastLight,
+            Icon::Sun,
+            "High-Contrast Light (WCAG AAA)",
+            "Pure white canvas with deep black ink and bold focus outlines for daylight accessibility.",
+        ) {
+            app.config.theme = ThemeMode::HighContrastLight;
+            app.applied_theme = ThemeMode::HighContrastLight;
+            app.palette = crate::theme::apply_theme(ctx, ThemeMode::HighContrastLight);
+            *config_dirty = true;
+        }
+    });
+
+    ui.add_space(16.0);
+    grouped_settings_box(ui, &p, |ui| {
+        setting_row(
+            ui,
+            &p,
+            "UI Zoom Scale",
+            "Scale typography and spacing between 85% and 150% for visual comfort.",
+            |ui| {
+                if ui.button("100%").clicked() {
+                    app.config.ui_scale = 1.0;
+                    crate::theme::apply_accessibility(
+                        ctx,
+                        app.config.ui_scale,
+                        app.config.reduced_motion,
+                    );
+                    *config_dirty = true;
+                }
+                if ui
+                    .add(
+                        egui::Slider::new(&mut app.config.ui_scale, 0.85..=1.50)
+                            .step_by(0.05)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    )
+                    .changed()
+                {
+                    crate::theme::apply_accessibility(
+                        ctx,
+                        app.config.ui_scale,
+                        app.config.reduced_motion,
+                    );
+                    *config_dirty = true;
+                }
+            },
+        );
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+        setting_row(
+            ui,
+            &p,
+            "Reduced Motion",
+            "Eliminates interface hover and collapse animations (AccessKit OS screen readers supported natively).",
+            |ui| {
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.reduced_motion,
+                    &[(false, "Standard"), (true, "Reduced")],
+                ) {
+                    crate::theme::apply_accessibility(
+                        ctx,
+                        app.config.ui_scale,
+                        app.config.reduced_motion,
+                    );
+                    *config_dirty = true;
+                }
+            },
+        );
+    });
 }
 
 fn render_about_tab(app: &mut NcxAgentApp, ui: &mut Ui) {

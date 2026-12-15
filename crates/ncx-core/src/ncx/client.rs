@@ -796,9 +796,20 @@ where
     let val: Value = serde_json::from_slice(bytes)
         .map_err(|e| NcxError::InvalidPayload(format!("invalid chat completion JSON: {e}")))?;
 
+    let mut updated = meta.clone();
+    let mut meta_changed = false;
     if let Some(id) = val.get("id").and_then(Value::as_str) {
-        let mut updated = meta.clone();
         updated.completion_id = Some(id.to_owned());
+        meta_changed = true;
+    }
+    if updated.receipt_hash.is_none()
+        && let Some(hash) = val.get("receipt_hash").and_then(Value::as_str)
+        && !hash.is_empty()
+    {
+        updated.receipt_hash = Some(hash.to_owned());
+        meta_changed = true;
+    }
+    if meta_changed {
         on_event(ChatStreamEvent::Meta(updated));
     }
 

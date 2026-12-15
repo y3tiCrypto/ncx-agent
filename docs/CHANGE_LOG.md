@@ -12,6 +12,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.8.0] - 2026-12-15
+
+Milestone 5 on the road to `v1.0.0`: Accessibility (WCAG AAA High-Contrast Themes, UI Scaling, Reduced Motion), Deterministic Mock-NCX E2E & Memory Soak Suite, Live NCX Cloud E2E Verification (`Qwen 4 35B`), Fuzzing Targets & NCX Swarm Tool-Call Reliability Fix.
+
+### Added
+- **Accessibility Controls (`config.rs`, `theme.rs`, `views/settings.rs`)**:
+  - Added WCAG AAA **High-Contrast Dark** and **High-Contrast Light** themes alongside Dark (Default) and Light modes.
+  - Added configurable **UI Zoom Scale** (`85%`–`150%`) and **Reduced Motion** toggle (`animation_time = 0.0`) with native `AccessKit` OS screen-reader tree support via `egui 0.38`.
+- **Deterministic Mock-NCX E2E, Soak & Adversarial Suite (`crates/ncx-core/tests/e2e_harness.rs`)**:
+  - Added CI-run end-to-end tests covering multi-turn SSE streaming, multimodal `image_url` payloads, interactive `ApprovalBroker` gating, `write_file` execution, `CheckpointStore` revert verification, a 200-turn budget/compaction/encrypted-storage soak test, and adversarial zero-panic parser inputs.
+- **Live NCX Cloud E2E Suite (`crates/ncx-core/tests/e2e_live_ncx.rs`)**:
+  - Verified live end-to-end against `https://api.ncx.one/v1` using **Qwen 4 35B (1M CTX)** over hybrid PQ-TLS 1.3 (`X25519MLKEM768`): streaming completions (`PrivacyShieldMode::Redact`), live `write_file` tool execution + checkpoint revert, 7-day usage metering, single-call receipt verification (`billed=true`), fleet telemetry, and platform status.
+- **Fuzzing Harnesses (`fuzz/`)**:
+  - Added 5 `cargo-fuzz` targets covering SSE parsing, slash/command classifiers, skill frontmatter slugs, encrypted envelopes/MCP configs, and `WorkspacePathGuard`.
+
+### Fixed
+- **NCX Swarm Tool-Call Streaming Fallback (`crates/ncx-core/src/agent/harness.rs`, `ncx/client.rs`)**:
+  - Discovered during live E2E testing on `Qwen/Qwen4-35B-A3B` that Ollama-backed NCX swarm workers can omit native `tool_calls` chunks in SSE streaming mode while returning complete tool calls cleanly when `stream: false`. Added an automatic single non-streaming fallback when a tool-enabled streaming turn ends empty, plus JSON-body `receipt_hash` extraction.
+
+---
+
 ## [0.7.0] - 2026-12-15
 
 Milestone 4 on the road to `v1.0.0`: Isolated `ncx-sandbox` OS Confinement, Hybrid Post-Quantum TLS (`X25519MLKEM768`), Enterprise On-Prem Policies, NTFS ACLs & Crypto-Agile Local At-Rest Encryption.
