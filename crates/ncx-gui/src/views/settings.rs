@@ -251,7 +251,7 @@ fn tab_header(tab: SettingsTab) -> (&'static str, &'static str) {
         ),
         SettingsTab::About => (
             "About NCX-Agent",
-            "Pure-Rust AI Agent Harness built directly for NuCompute Exchange.",
+            "AI Agent Workspace built directly for NuCompute Exchange.",
         ),
     }
 }
@@ -1596,14 +1596,14 @@ fn render_security_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bo
     ui.add_space(14.0);
     grouped_settings_box(ui, &p, |ui| {
         ui.label(
-            RichText::new("Zero-Trust Guardrails Enforced in Rust")
+            RichText::new("Built-In Zero-Trust Guardrails")
                 .size(12.5)
                 .strong()
                 .color(p.text_primary),
         );
         ui.add_space(6.0);
         for bullet in [
-            "ncx-core and ncx-gui enforce #![forbid(unsafe_code)]; OS sandbox FFI is isolated inside crates/ncx-sandbox.",
+            "Approved commands run inside OS process confinement (Windows Job Objects, Linux Landlock, macOS Seatbelt).",
             "API keys and local encryption keys live strictly in the OS Credential Manager (Windows Credential Manager, macOS Keychain, Linux Keyutils) and zeroize on drop.",
             "Local storage directories are restricted to the active user (Unix 0o700 / Windows NTFS user-only ACL).",
             "Workspace file tools canonicalize every path to block symlink escapes and traversal outside the opened folder.",
@@ -1771,12 +1771,12 @@ fn render_about_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                             .strong()
                             .color(p.text_primary),
                     );
-                    pill_badge(ui, "Pure Rust", p.accent_card_bg, p.accent);
-                    pill_badge(ui, "#![forbid(unsafe_code)]", p.bg_elevated, p.success);
+                    pill_badge(ui, "Cloud & On-Prem", p.accent_card_bg, p.accent);
+                    pill_badge(ui, "Post-Quantum Ready", p.bg_elevated, p.success);
                 });
                 ui.label(
                     RichText::new(
-                        "Native Antigravity-inspired AI Agent Harness for NuCompute Exchange (NCX API v4.2.5).",
+                        "Native AI Agent Workspace for NuCompute Exchange (NCX API v4.2.5).",
                     )
                     .size(12.5)
                     .color(p.text_secondary),
@@ -1791,16 +1791,16 @@ fn render_about_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
         for (k, v) in [
             ("Release Model", "Semantic Versioning (SemVer 2.0)"),
             (
-                "Memory Safety",
-                "100% safe Rust — zero WebView, bounded streaming buffers",
+                "Desktop Engine",
+                "Native desktop binary — zero WebView, bounded memory",
             ),
             (
-                "CVE Audit",
-                "Verified zero-CVE & zero-warning via cargo-audit",
+                "Security Posture",
+                "Audited zero-CVE dependencies & Hybrid Post-Quantum TLS",
             ),
             (
                 "Documentation",
-                "docs/GETTING_STARTED.md, docs/CHANGE_LOG.md, docs/SECURITY_AUDIT.md",
+                "docs/GETTING_STARTED.md, docs/CHANGE_LOG.md, docs/SECURITY_AUDIT_v1.0.md",
             ),
         ] {
             ui.horizontal(|ui| {

@@ -99,7 +99,7 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                 );
                                 ui.add(
                                     egui::TextEdit::singleline(&mut app.new_skill.slug)
-                                        .hint_text("rust-security-audit")
+                                        .hint_text("code-review-checklist")
                                         .desired_width(180.0),
                                 );
                                 ui.label(
@@ -107,7 +107,7 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                 );
                                 ui.add(
                                     egui::TextEdit::singleline(&mut app.new_skill.name)
-                                        .hint_text("Rust Security Audit")
+                                        .hint_text("Code Review Checklist")
                                         .desired_width(200.0),
                                 );
                                 ui.checkbox(&mut app.new_skill.workspace, "Save in Active Workspace");

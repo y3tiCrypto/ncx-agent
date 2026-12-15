@@ -130,7 +130,7 @@ fn render_empty_hero(
         );
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Pure-Rust AI Agent Harness connected directly to NuCompute Exchange")
+            RichText::new("AI Agent Workspace connected directly to NuCompute Exchange")
                 .size(13.0)
                 .color(p.text_muted),
         );
