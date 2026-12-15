@@ -11,10 +11,11 @@ pub use checkpoint::{
     CheckpointStore, FileChangeStat, FilesChangedSummary, compute_diff_line_stats,
 };
 pub use conversation::{
-    AssistantTurn, Conversation, ConversationSummary, ConversationTurn, PromptAttachment,
-    SessionUsageTotals, ToolInvocationRecord, ToolStatus, normalize_workspace_key,
+    AssistantTurn, Conversation, ConversationSummary, ConversationTurn, GeneratedMedia,
+    GeneratedMediaKind, PromptAttachment, SessionUsageTotals, ToolInvocationRecord, ToolStatus,
+    normalize_workspace_key,
 };
 pub use harness::{
-    AgentEventSink, AgentTurnConfig, ApprovalBroker, SlashCommand, parse_slash_command,
-    run_agent_turn,
+    AgentEventSink, AgentTurnConfig, ApprovalBroker, SlashCommand, detect_direct_media_intent,
+    parse_slash_command, run_agent_turn,
 };

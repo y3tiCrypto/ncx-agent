@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -248,6 +248,10 @@ pub struct NcxAgentApp {
 
     // Bounded Markdown rendering cache (cleared when switching/clearing chats to cap RAM).
     pub markdown_cache: CommonMarkCache,
+    // Bounded inline generated-media texture cache (max 16 textures, cleared on chat switch).
+    pub media_textures: HashMap<Uuid, egui::TextureHandle>,
+    pub media_texture_errors: HashMap<Uuid, String>,
+    pub routed_model_badge: Option<Arc<str>>,
     pub composer_text: String,
     pub chat_search: String,
     pub model_search: String,
@@ -335,6 +339,9 @@ impl NcxAgentApp {
             testing_connection: false,
             update_status: None,
             markdown_cache: CommonMarkCache::default(),
+            media_textures: HashMap::new(),
+            media_texture_errors: HashMap::new(),
+            routed_model_badge: None,
             composer_text: String::new(),
             chat_search: String::new(),
             model_search: String::new(),
@@ -408,6 +415,9 @@ impl NcxAgentApp {
             testing_connection: false,
             update_status: None,
             markdown_cache: CommonMarkCache::default(),
+            media_textures: HashMap::new(),
+            media_texture_errors: HashMap::new(),
+            routed_model_badge: None,
             composer_text: String::new(),
             chat_search: String::new(),
             model_search: String::new(),
@@ -551,6 +561,8 @@ impl NcxAgentApp {
 
     pub fn reset_markdown_cache(&mut self) {
         self.markdown_cache = CommonMarkCache::default();
+        self.media_textures.clear();
+        self.media_texture_errors.clear();
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -662,6 +674,7 @@ impl NcxAgentApp {
                                     reasoning: String::new(),
                                     content: String::new(),
                                     tool_invocations: Vec::new(),
+                                    generated_media: Vec::new(),
                                     usage: None,
                                     meta: None,
                                     interrupted: false,
@@ -733,6 +746,22 @@ impl NcxAgentApp {
                     self.auto_scroll_chat = true;
                 }
             }
+            CoreEvent::MediaGenerated { turn_id, media } => {
+                if let Some(ConversationTurn::Assistant(a)) = self
+                    .active_conversation
+                    .turns
+                    .iter_mut()
+                    .rev()
+                    .find(|t| matches!(t, ConversationTurn::Assistant(a) if a.id == turn_id))
+                    && !a.generated_media.iter().any(|m| m.id == media.id)
+                {
+                    a.generated_media.push(media);
+                    self.auto_scroll_chat = true;
+                }
+            }
+            CoreEvent::TemporaryModelRoute(routed) => {
+                self.routed_model_badge = routed;
+            }
             CoreEvent::ApprovalRequired(req) => {
                 self.pending_approvals.push(req);
                 self.auto_scroll_chat = true;
@@ -745,8 +774,10 @@ impl NcxAgentApp {
                 interrupted,
                 touched_files,
                 files_changed,
+                generated_media,
             } => {
                 self.pending_approvals.clear();
+                self.routed_model_badge = None;
                 if self.active_conversation.id == conversation_id {
                     if let Some(ConversationTurn::Assistant(a)) =
                         self.active_conversation.turns.iter_mut().rev().find(
@@ -757,6 +788,9 @@ impl NcxAgentApp {
                         a.meta = meta;
                         a.interrupted = interrupted;
                         a.files_changed = files_changed;
+                        if !generated_media.is_empty() {
+                            a.generated_media = generated_media;
+                        }
                     }
                     for f in touched_files {
                         self.active_conversation.record_touched_file(&f);

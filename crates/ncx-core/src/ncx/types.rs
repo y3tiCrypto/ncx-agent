@@ -64,6 +64,26 @@ impl ModelInfo {
             || name_lower.contains("flux."))
     }
 
+    /// Returns true if this NCX model supports image generation (`/v1/images/generations`).
+    pub fn is_image_model(&self) -> bool {
+        let lower = self.id.to_ascii_lowercase();
+        let name_lower = self.display_name().to_ascii_lowercase();
+        lower.contains("flux")
+            || lower.contains("sdxl")
+            || lower.contains("janus")
+            || name_lower.contains("flux.")
+    }
+
+    /// Returns true if this NCX model supports text-to-video generation (`/v1/videos/generations`).
+    pub fn is_video_model(&self) -> bool {
+        let lower = self.id.to_ascii_lowercase();
+        let name_lower = self.display_name().to_ascii_lowercase();
+        lower.contains("wan2")
+            || lower.contains("t2v")
+            || name_lower.contains("video moe")
+            || (lower.contains("diffusers") && !lower.contains("flux"))
+    }
+
     /// Extracts the total model parameter count in billions (e.g. `360M` -> `0.36`, `0.5B` -> `0.5`,
     /// `30B-A3B` -> `30.0`, `321B` -> `321.0`, `8x7B` -> `56.0`, `1T` -> `1000.0`).
     /// Prefers explicit total parameters over active MoE tags (`A3B`, `A12B`) when both are present,
@@ -97,6 +117,58 @@ impl ModelInfo {
             Some(format!("{b:.1}B"))
         }
     }
+}
+
+/// Selects the best live NCX image generation model (preferring available `FLUX.2-klein-4B`,
+/// then `FLUX.1-schnell`, then any other available image model).
+pub fn select_best_image_model(models: &[ModelInfo], preferred: Option<&str>) -> Option<ModelInfo> {
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        let q = pref.to_ascii_lowercase();
+        if let Some(m) = models.iter().find(|m| {
+            m.is_image_model()
+                && (m.id.to_ascii_lowercase().contains(&q)
+                    || m.display_name().to_ascii_lowercase().contains(&q)
+                    || m.served_model
+                        .as_deref()
+                        .is_some_and(|sm| sm.to_ascii_lowercase().contains(&q)))
+        }) {
+            return Some(m.clone());
+        }
+    }
+    models
+        .iter()
+        .find(|m| m.available && m.id.to_ascii_lowercase().contains("flux.2"))
+        .or_else(|| {
+            models
+                .iter()
+                .find(|m| m.available && m.id.to_ascii_lowercase().contains("flux.1"))
+        })
+        .or_else(|| models.iter().find(|m| m.available && m.is_image_model()))
+        .or_else(|| models.iter().find(|m| m.is_image_model()))
+        .cloned()
+}
+
+/// Selects the best live NCX text-to-video generation model (preferring available `Wan2.2-T2V-A14B`).
+pub fn select_best_video_model(models: &[ModelInfo], preferred: Option<&str>) -> Option<ModelInfo> {
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        let q = pref.to_ascii_lowercase();
+        if let Some(m) = models.iter().find(|m| {
+            m.is_video_model()
+                && (m.id.to_ascii_lowercase().contains(&q)
+                    || m.display_name().to_ascii_lowercase().contains(&q)
+                    || m.served_model
+                        .as_deref()
+                        .is_some_and(|sm| sm.to_ascii_lowercase().contains(&q)))
+        }) {
+            return Some(m.clone());
+        }
+    }
+    models
+        .iter()
+        .find(|m| m.available && m.id.to_ascii_lowercase().contains("wan2.2"))
+        .or_else(|| models.iter().find(|m| m.available && m.is_video_model()))
+        .or_else(|| models.iter().find(|m| m.is_video_model()))
+        .cloned()
 }
 
 /// Sorts NCX models deterministically (chat/coding models first, available models prioritized)
@@ -393,6 +465,92 @@ pub struct ChatCompletionRequest {
     pub reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_thinking: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageGenerationRequest {
+    pub prompt: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub n: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImageGenerationItem {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub b64_json: Option<String>,
+    #[serde(default)]
+    pub revised_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImageGenerationResponse {
+    #[serde(default)]
+    pub created: i64,
+    #[serde(default)]
+    pub data: Vec<ImageGenerationItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoGenerationRequest {
+    pub prompt: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_frames: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guidance_scale: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_inference_steps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VideoGenerationItem {
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub num_frames: Option<u32>,
+    #[serde(default)]
+    pub fps: Option<u32>,
+    #[serde(default)]
+    pub duration_sec: Option<f64>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub b64_json: Option<String>,
+    #[serde(default)]
+    pub revised_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VideoGenerationResponse {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub created: i64,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub data: Vec<VideoGenerationItem>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

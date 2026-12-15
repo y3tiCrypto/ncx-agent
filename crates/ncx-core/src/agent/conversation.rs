@@ -54,6 +54,39 @@ impl ToolInvocationRecord {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneratedMediaKind {
+    Image,
+    Video,
+}
+
+/// Generated image or video artifact produced via NCX `/v1/images/generations` or `/v1/videos/generations`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeneratedMedia {
+    pub id: Uuid,
+    pub kind: GeneratedMediaKind,
+    pub model_id: Arc<str>,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revised_prompt: Option<String>,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
+    #[serde(default)]
+    pub bytes_len: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssistantTurn {
     pub id: Uuid,
@@ -65,6 +98,8 @@ pub struct AssistantTurn {
     pub content: String,
     #[serde(default)]
     pub tool_invocations: Vec<ToolInvocationRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generated_media: Vec<GeneratedMedia>,
     #[serde(default)]
     pub usage: Option<TokenUsage>,
     #[serde(default)]
@@ -259,6 +294,7 @@ impl Conversation {
                 reasoning: String::new(),
                 content: String::new(),
                 tool_invocations: Vec::new(),
+                generated_media: Vec::new(),
                 usage: None,
                 meta: None,
                 interrupted: false,

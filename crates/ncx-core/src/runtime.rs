@@ -12,8 +12,9 @@ use zeroize::Zeroizing;
 
 use crate::agent::{
     AgentEventSink, AgentTurnConfig, ApprovalBroker, CheckpointStore, Conversation,
-    ConversationSummary, ConversationTurn, FilesChangedSummary, PromptAttachment, SlashCommand,
-    ToolInvocationRecord, normalize_workspace_key, parse_slash_command, run_agent_turn,
+    ConversationSummary, ConversationTurn, FilesChangedSummary, GeneratedMedia, GeneratedMediaKind,
+    PromptAttachment, SlashCommand, ToolInvocationRecord, normalize_workspace_key,
+    parse_slash_command, run_agent_turn,
 };
 use crate::config::{AppConfig, CURRENT_SCHEMA_VERSION, McpServerConfig};
 use crate::crypto::{get_or_create_local_master_key, try_get_local_master_key};
@@ -233,6 +234,11 @@ pub enum CoreEvent {
         call_id: String,
         chunk: String,
     },
+    MediaGenerated {
+        turn_id: Uuid,
+        media: GeneratedMedia,
+    },
+    TemporaryModelRoute(Option<Arc<str>>),
     ApprovalRequired(ApprovalRequest),
     TurnFinished {
         conversation_id: Uuid,
@@ -242,6 +248,7 @@ pub enum CoreEvent {
         interrupted: bool,
         touched_files: Vec<String>,
         files_changed: Option<FilesChangedSummary>,
+        generated_media: Vec<GeneratedMedia>,
     },
     QueuedPromptsUpdated(Vec<QueuedPrompt>),
     TurnReverted {
@@ -417,6 +424,14 @@ impl AgentEventSink for EventBridge {
 
     fn on_approval_required(&self, request: ApprovalRequest) {
         self.emit(CoreEvent::ApprovalRequired(request));
+    }
+
+    fn on_media_generated(&self, turn_id: Uuid, media: GeneratedMedia) {
+        self.emit(CoreEvent::MediaGenerated { turn_id, media });
+    }
+
+    fn on_temporary_model_route(&self, routed_model_label: Option<Arc<str>>) {
+        self.emit(CoreEvent::TemporaryModelRoute(routed_model_label));
     }
 }
 
@@ -615,6 +630,7 @@ impl BackendActor {
                                 a.content = outcome.final_content;
                                 a.reasoning = outcome.final_reasoning;
                                 a.tool_invocations = outcome.tool_invocations;
+                                a.generated_media = outcome.generated_media.clone();
                                 a.usage = outcome.usage.clone();
                                 a.meta = outcome.meta.clone();
                                 a.interrupted = outcome.interrupted;
@@ -642,6 +658,7 @@ impl BackendActor {
                                 interrupted: outcome.interrupted,
                                 touched_files: outcome.touched_files,
                                 files_changed: outcome.files_changed,
+                                generated_media: outcome.generated_media,
                             })
                             .await;
                         self.bridge.emit_async(turn_mem_metrics).await;
@@ -683,6 +700,7 @@ impl BackendActor {
                                 interrupted: true,
                                 touched_files: Vec::new(),
                                 files_changed: None,
+                                generated_media: Vec::new(),
                             })
                             .await;
                         self.bridge
@@ -1847,6 +1865,17 @@ impl BackendActor {
         attachments: Vec<PromptAttachment>,
         from_queue_or_fork: bool,
     ) {
+        self.dispatch_user_prompt_with_media(trimmed, attachments, from_queue_or_fork, None)
+            .await;
+    }
+
+    async fn dispatch_user_prompt_with_media(
+        &mut self,
+        trimmed: String,
+        attachments: Vec<PromptAttachment>,
+        from_queue_or_fork: bool,
+        forced_media_kind: Option<GeneratedMediaKind>,
+    ) {
         let Some(client) = self.client.clone() else {
             self.bridge
                 .emit_async(CoreEvent::Toast {
@@ -1993,6 +2022,9 @@ impl BackendActor {
             memory_store,
             memory_master_key,
             recalled_bundle,
+            available_models: Arc::clone(&self.models),
+            generated_media_dir: self.storage.generated_media_dir(),
+            forced_media_kind,
         };
 
         self.active_turn_cancel = Some(turn_cancel.clone());
@@ -2232,13 +2264,53 @@ impl BackendActor {
             }
             SlashCommand::Help => {
                 self.active_conversation.push_notice(
-                    "Slash commands: /agent • /plan • /chat • /model <name> • /remember [--global] <note> • /memory • /compact • /clear • /skills • /mcp • /stats",
+                    "Slash commands: /agent • /plan • /chat • /model <name> • /image <prompt> • /video <prompt> • /remember [--global] <note> • /memory • /compact • /clear • /skills • /mcp • /stats",
                 );
                 self.bridge
                     .emit_async(CoreEvent::ConversationLoaded(Box::new(
                         self.active_conversation.clone(),
                     )))
                     .await;
+            }
+            SlashCommand::GenerateImage(prompt) => {
+                if self.active_turn_cancel.is_some() {
+                    self.bridge
+                        .emit_async(CoreEvent::Toast {
+                            level: ToastLevel::Warning,
+                            message:
+                                "Wait for the current response to finish before running /image."
+                                    .to_owned(),
+                        })
+                        .await;
+                    return;
+                }
+                self.dispatch_user_prompt_with_media(
+                    prompt,
+                    Vec::new(),
+                    true,
+                    Some(GeneratedMediaKind::Image),
+                )
+                .await;
+            }
+            SlashCommand::GenerateVideo(prompt) => {
+                if self.active_turn_cancel.is_some() {
+                    self.bridge
+                        .emit_async(CoreEvent::Toast {
+                            level: ToastLevel::Warning,
+                            message:
+                                "Wait for the current response to finish before running /video."
+                                    .to_owned(),
+                        })
+                        .await;
+                    return;
+                }
+                self.dispatch_user_prompt_with_media(
+                    prompt,
+                    Vec::new(),
+                    true,
+                    Some(GeneratedMediaKind::Video),
+                )
+                .await;
             }
         }
     }

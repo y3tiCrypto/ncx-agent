@@ -253,6 +253,82 @@ pub fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+/// Pure-Rust zero-dependency standard Base64 decoder (RFC 4648).
+/// Strips an optional `data:<mime>;base64,` prefix and ASCII whitespace, and enforces `max_output_bytes`.
+pub fn decode_base64(input: &str, max_output_bytes: usize) -> Result<Vec<u8>> {
+    let raw = match input.trim().find(";base64,") {
+        Some(idx) if input.trim().starts_with("data:") => &input.trim()[idx + 8..],
+        _ => input.trim(),
+    };
+    let clean: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !clean.len().is_multiple_of(4) {
+        return Err(NcxError::InvalidPayload(
+            "invalid base64 length (not a multiple of 4)".to_owned(),
+        ));
+    }
+    let estimated = (clean.len() / 4) * 3;
+    if estimated > max_output_bytes.saturating_add(3) {
+        return Err(NcxError::InvalidPayload(format!(
+            "base64 payload exceeds safety limit of {max_output_bytes} bytes"
+        )));
+    }
+    let decode_val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    };
+
+    let mut out = Vec::with_capacity(estimated.min(max_output_bytes));
+    let total_chunks = clean.len() / 4;
+    for (idx, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let a = decode_val(chunk[0])
+            .ok_or_else(|| NcxError::InvalidPayload("invalid base64 character".to_owned()))?;
+        let b = decode_val(chunk[1])
+            .ok_or_else(|| NcxError::InvalidPayload("invalid base64 character".to_owned()))?;
+        out.push((a << 2) | (b >> 4));
+
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err(NcxError::InvalidPayload(
+                    "invalid base64 padding".to_owned(),
+                ));
+            }
+            break;
+        }
+        let c = decode_val(chunk[2])
+            .ok_or_else(|| NcxError::InvalidPayload("invalid base64 character".to_owned()))?;
+        out.push((b << 4) | (c >> 2));
+
+        if chunk[3] == b'=' {
+            if !is_last {
+                return Err(NcxError::InvalidPayload(
+                    "invalid base64 padding".to_owned(),
+                ));
+            }
+            break;
+        }
+        let d = decode_val(chunk[3])
+            .ok_or_else(|| NcxError::InvalidPayload("invalid base64 character".to_owned()))?;
+        out.push((c << 6) | d);
+
+        if out.len() > max_output_bytes {
+            return Err(NcxError::InvalidPayload(format!(
+                "decoded media exceeded safety limit of {max_output_bytes} bytes"
+            )));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +340,12 @@ mod tests {
         assert_eq!(encode_base64(b"fo"), "Zm8=");
         assert_eq!(encode_base64(b"foo"), "Zm9v");
         assert_eq!(encode_base64(b"NCX-Agent"), "TkNYLUFnZW50");
+        assert_eq!(decode_base64("TkNYLUFnZW50", 64).unwrap(), b"NCX-Agent");
+        assert_eq!(
+            decode_base64("data:image/png;base64,Zm9v", 64).unwrap(),
+            b"foo"
+        );
+        assert!(decode_base64("TkNYLUFnZW50", 4).is_err());
     }
 
     #[test]

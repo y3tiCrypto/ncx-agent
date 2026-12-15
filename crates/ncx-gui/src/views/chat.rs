@@ -1,10 +1,12 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::{
-    AgentMode, ApprovalDecision, ConversationTurn, ModelSortOrder, ReasoningEffort, RiskLevel,
-    ToastLevel, ToolStatus, UiCommand, compare_models,
+    AgentMode, ApprovalDecision, ConversationTurn, GeneratedMedia, GeneratedMediaKind,
+    ModelSortOrder, ReasoningEffort, RiskLevel, ToastLevel, ToolStatus, UiCommand, compare_models,
 };
 use uuid::Uuid;
 
@@ -202,6 +204,8 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
     let mut start_edit_turn: Option<(usize, String)> = None;
     let mut commit_fork: Option<(usize, String)> = None;
     let mut cancel_edit = false;
+    let mut open_media_path: Option<PathBuf> = None;
+    let mut save_media_src: Option<(PathBuf, GeneratedMediaKind)> = None;
     let copied_active = app.copied_tag.as_ref().map(|(k, _)| k.clone());
 
     for (turn_idx, turn) in app.active_conversation.turns.iter().enumerate() {
@@ -463,6 +467,23 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                     ui.add_space(8.0);
                 }
 
+                // Inline Generated Image & Video Cards (FLUX.2 / FLUX.1 / Wan 2.2 auto-routed media)
+                if !a.generated_media.is_empty() {
+                    for media in &a.generated_media {
+                        render_generated_media_card(
+                            ui,
+                            &p,
+                            media,
+                            &mut app.media_textures,
+                            &mut app.media_texture_errors,
+                            &mut open_media_path,
+                            &mut save_media_src,
+                            &mut copy_action,
+                        );
+                        ui.add_space(8.0);
+                    }
+                }
+
                 // Assistant Markdown with zero-CVE syntax-highlighted copyable code cards
                 if !a.content.is_empty() {
                     render_rich_markdown(
@@ -475,13 +496,14 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                         &mut copy_action,
                     );
                 } else if is_streaming {
+                    let status_msg = if let Some(routed) = &app.routed_model_badge {
+                        format!("Auto-routing media generation to {routed}...")
+                    } else {
+                        "Streaming response from NCX...".to_owned()
+                    };
                     ui.horizontal(|ui| {
                         status_dot(ui, p.accent);
-                        ui.label(
-                            RichText::new("Streaming response from NCX...")
-                                .size(12.5)
-                                .color(p.text_muted),
-                        );
+                        ui.label(RichText::new(status_msg).size(12.5).color(p.text_muted));
                     });
                 }
 
@@ -679,6 +701,38 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
     if let Some((tag, text)) = copy_action {
         ui.ctx().copy_text(text);
         app.copied_tag = Some((tag, Instant::now()));
+    }
+    if let Some(path) = open_media_path {
+        open_local_media_in_os(&path);
+    }
+    if let Some((src, kind)) = save_media_src {
+        let default_name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(match kind {
+                GeneratedMediaKind::Image => "ncx-image.png",
+                GeneratedMediaKind::Video => "ncx-video.mp4",
+            })
+            .to_owned();
+        let (filter_name, exts): (&str, &[&str]) = match kind {
+            GeneratedMediaKind::Image => ("Image", &["png", "jpg", "jpeg", "webp"]),
+            GeneratedMediaKind::Video => ("Video", &["mp4"]),
+        };
+        if let Some(dest) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter(filter_name, exts)
+            .save_file()
+        {
+            match std::fs::copy(&src, &dest) {
+                Ok(_) => app.push_toast(
+                    ToastLevel::Success,
+                    format!("Saved generated media to {}", dest.display()),
+                ),
+                Err(e) => {
+                    app.push_toast(ToastLevel::Error, format!("Could not save media copy: {e}"))
+                }
+            }
+        }
     }
     if cancel_running_cmd {
         app.send(UiCommand::CancelActiveTurn);
@@ -1122,6 +1176,15 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                     app.show_model_picker = !app.show_model_picker;
                 }
 
+                if let Some(routed) = &app.routed_model_badge {
+                    pill_badge(
+                        ui,
+                        &format!("Auto-routing → {routed}"),
+                        p.accent_card_bg,
+                        p.accent,
+                    );
+                }
+
                 // Right-aligned controls: Send/Stop circle + Mode + Think
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if is_streaming {
@@ -1402,6 +1465,8 @@ fn render_slash_popover_inline(app: &mut NcxAgentApp, ui: &mut Ui) {
                     "/plan",
                     "/chat",
                     "/model ",
+                    "/image ",
+                    "/video ",
                     "/remember ",
                     "/memory",
                     "/compact",
@@ -1921,5 +1986,265 @@ pub fn render_command_palette_modal(app: &mut NcxAgentApp, ctx: &egui::Context) 
     if close {
         app.show_command_palette = false;
         app.command_palette_query.clear();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_generated_media_card(
+    ui: &mut Ui,
+    p: &crate::theme::ThemePalette,
+    media: &GeneratedMedia,
+    textures: &mut HashMap<Uuid, egui::TextureHandle>,
+    tex_errors: &mut HashMap<Uuid, String>,
+    open_media_path: &mut Option<PathBuf>,
+    save_media_src: &mut Option<(PathBuf, GeneratedMediaKind)>,
+    copy_action: &mut Option<(String, String)>,
+) {
+    let card_w = (ui.available_width() - 4.0).clamp(240.0, 560.0);
+    Frame::NONE
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.0, p.border_subtle))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width((card_w - 24.0).max(200.0));
+
+            // Header pills: Kind + Model + Resolution / Duration
+            ui.horizontal_wrapped(|ui| {
+                pill_badge(
+                    ui,
+                    match media.kind {
+                        GeneratedMediaKind::Image => "Generated Image",
+                        GeneratedMediaKind::Video => "Generated Video",
+                    },
+                    p.accent_card_bg,
+                    p.accent,
+                );
+                pill_badge(ui, media.model_id.as_ref(), p.bg_elevated, p.text_primary);
+                if let (Some(w), Some(h)) = (media.width, media.height) {
+                    pill_badge(ui, &format!("{w}×{h}"), p.bg_elevated, p.text_muted);
+                }
+                if let Some(dur) = media.duration_sec
+                    && dur > 0.0
+                {
+                    let fps_str = media.fps.map(|f| format!(" · {f} fps")).unwrap_or_default();
+                    pill_badge(
+                        ui,
+                        &format!("{dur:.1}s{fps_str}"),
+                        p.bg_elevated,
+                        p.text_muted,
+                    );
+                }
+            });
+
+            ui.add_space(8.0);
+
+            match media.kind {
+                GeneratedMediaKind::Image => {
+                    if let Some(tex) =
+                        load_media_texture_cached(ui.ctx(), textures, tex_errors, media)
+                    {
+                        let tex_sz = tex.resolution_vec2();
+                        let max_w = (ui.available_width()).clamp(180.0, 520.0);
+                        let max_h = 420.0_f32;
+                        let scale = (max_w / tex_sz.x.max(1.0))
+                            .min(max_h / tex_sz.y.max(1.0))
+                            .min(1.0);
+                        let disp_sz = egui::vec2(tex_sz.x * scale, tex_sz.y * scale);
+                        ui.add(
+                            egui::Image::new(&tex)
+                                .fit_to_exact_size(disp_sz)
+                                .corner_radius(CornerRadius::same(8)),
+                        );
+                    } else if let Some(err) = tex_errors.get(&media.id) {
+                        ui.label(
+                            RichText::new(format!(
+                                "Image saved on disk (preview unavailable: {err})"
+                            ))
+                            .size(11.5)
+                            .color(p.text_muted),
+                        );
+                    } else if let Some(url) = &media.remote_url {
+                        ui.hyperlink_to(
+                            RichText::new(format!("Open generated image URL: {url}"))
+                                .size(12.0)
+                                .color(p.accent),
+                            url,
+                        );
+                    }
+                }
+                GeneratedMediaKind::Video => {
+                    Frame::NONE
+                        .fill(p.bg_code)
+                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 24.0).max(160.0));
+                            ui.horizontal(|ui| {
+                                paint_icon(ui, Icon::Sparkle, 15.0, p.accent);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("MP4 Video Clip Ready")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    let snippet: String = media.prompt.chars().take(120).collect();
+                                    ui.label(
+                                        RichText::new(snippet).size(11.5).color(p.text_secondary),
+                                    );
+                                });
+                            });
+                        });
+                }
+            }
+
+            // Footer action buttons (uniform size & comfortable padding)
+            if let Some(path) = &media.local_path {
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    let open_lbl = match media.kind {
+                        GeneratedMediaKind::Image => "Open Image",
+                        GeneratedMediaKind::Video => "Open Video",
+                    };
+                    if ui
+                        .add(styled_button(
+                            p,
+                            open_lbl,
+                            ButtonTone::Primary,
+                            98.0,
+                            BTN_HEIGHT_SM,
+                        ))
+                        .clicked()
+                    {
+                        *open_media_path = Some(path.clone());
+                    }
+                    if ui
+                        .add(styled_button(
+                            p,
+                            "Save As...",
+                            ButtonTone::Secondary,
+                            98.0,
+                            BTN_HEIGHT_SM,
+                        ))
+                        .clicked()
+                    {
+                        *save_media_src = Some((path.clone(), media.kind));
+                    }
+                    if ui
+                        .add(styled_button(
+                            p,
+                            "Copy Path",
+                            ButtonTone::Secondary,
+                            98.0,
+                            BTN_HEIGHT_SM,
+                        ))
+                        .clicked()
+                    {
+                        *copy_action =
+                            Some((format!("media_{}", media.id), path.display().to_string()));
+                    }
+                });
+            }
+        });
+}
+
+fn load_media_texture_cached(
+    ctx: &egui::Context,
+    textures: &mut HashMap<Uuid, egui::TextureHandle>,
+    tex_errors: &mut HashMap<Uuid, String>,
+    media: &GeneratedMedia,
+) -> Option<egui::TextureHandle> {
+    if let Some(handle) = textures.get(&media.id) {
+        return Some(handle.clone());
+    }
+    if tex_errors.contains_key(&media.id) {
+        return None;
+    }
+    let path = media.local_path.as_ref()?;
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            tex_errors.insert(media.id, e.to_string());
+            return None;
+        }
+    };
+    if meta.len() > 32 * 1024 * 1024 {
+        tex_errors.insert(media.id, "image exceeds 32 MiB preview limit".to_owned());
+        return None;
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            tex_errors.insert(media.id, e.to_string());
+            return None;
+        }
+    };
+    let dyn_img = match image::load_from_memory(&bytes) {
+        Ok(img) => img,
+        Err(e) => {
+            tex_errors.insert(media.id, e.to_string());
+            return None;
+        }
+    };
+    if dyn_img.width() == 0
+        || dyn_img.height() == 0
+        || dyn_img.width() > 4096
+        || dyn_img.height() > 4096
+    {
+        tex_errors.insert(
+            media.id,
+            "image dimensions exceed safe preview bounds".to_owned(),
+        );
+        return None;
+    }
+    let rgba = dyn_img.to_rgba8();
+    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    );
+    if textures.len() >= 16 {
+        textures.clear();
+    }
+    let handle = ctx.load_texture(
+        format!("ncx_gen_media_{}", media.id),
+        color_img,
+        egui::TextureOptions::LINEAR,
+    );
+    textures.insert(media.id, handle.clone());
+    Some(handle)
+}
+
+fn open_local_media_in_os(path: &std::path::Path) {
+    if !path.is_file() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
     }
 }

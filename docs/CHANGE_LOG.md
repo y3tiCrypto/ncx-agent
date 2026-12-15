@@ -8,7 +8,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.1.3` enhancements.
+- Post-`1.2.0` enhancements.
+
+---
+
+## [1.2.0] - 2026-12-15
+
+Minor feature release adding **Auto-Routed Multi-Modal Image & Video Generation** (FLUX.2 Klein 4B, FLUX.1 Schnell, Wan 2.2 T2V A14B) with automatic swap-back to your active chat model, inline image rendering in chat, and live model-catalog awareness.
+
+### Added
+- **NCX Image & Video API Integration (`crates/ncx-core/src/ncx/{client,types}.rs`)**:
+  - Implemented `POST /v1/images/generations` (`generate_image`) and `POST /v1/videos/generations` (`generate_video`) matching the official NCX v4.2.6 API contract, with Privacy Shield headers, zero redirects, bounded payload caps, strict pure-Rust RFC 4648 base64 decoding, magic-byte format detection, and SSRF-hardened same-origin/NCX-only URL fallback.
+- **Automatic Media Routing & Seamless Swap-Back (`crates/ncx-core/src/agent/harness.rs`, `runtime.rs`)**:
+  - When `routing_mode = "auto"`, standalone image/video generation prompts (such as *"Generate me an image of a graphics card"*) automatically route to the best live NCX image (`FLUX.2 Klein 4B` / `FLUX.1 Schnell`) or video (`Wan 2.2 T2V A14B`) model, show a live **`Auto-routing → <Model>`** pill while generating, and immediately restore your active chat model (e.g. `Qwen 4 35B`) once finished.
+  - Exposed native `generate_image` and `generate_video` tools in **Agent** mode for multi-step workflows (with automatic escalation to explicit approval if untrusted external tool output ran earlier in the turn to block prompt-injection wallet drain).
+  - Added `/image <prompt>` and `/video <prompt>` slash commands across all modes, plus direct dispatch when a user explicitly selects FLUX.1 / FLUX.2 / Wan 2.2 in the Model Picker.
+  - Added a compact, canonically sorted `<ncx_live_models>` summary to the system prompt so chat models know the live NCX reasoning, coding, image, and video models without breaking KV-cache stability.
+- **Inline Image & Video Cards in Chat (`crates/ncx-gui/src/views/chat.rs`, `app.rs`)**:
+  - Renders generated PNG/JPEG images directly inline inside the assistant turn using a bounded 16-texture cache (reusing already-locked `image 0.25.10` with zero new dependencies and zero CVEs) with dimension limits (`<= 4096×4096`) and **Open Image / Open Video**, **Save As...**, and **Copy Path** actions.
 
 ---
 
@@ -418,7 +435,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.3...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.3...v1.2.0
 [1.1.3]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.2...v1.1.3
 [1.1.2]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.0...v1.1.1

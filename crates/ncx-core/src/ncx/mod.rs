@@ -4,7 +4,9 @@ pub mod types;
 pub use client::{ConnectionProbe, NcxClient, TlsPqStatus, ensure_pq_tls_provider};
 pub use types::{
     ChatCompletionRequest, ChatMessage, ChatMessageContent, ChatStreamEvent, ContentPart,
-    FunctionCall, FunctionDef, ImageUrlPart, ModelInfo, PlatformStatusResponse, ReceiptLookup,
+    FunctionCall, FunctionDef, ImageGenerationItem, ImageGenerationRequest,
+    ImageGenerationResponse, ImageUrlPart, ModelInfo, PlatformStatusResponse, ReceiptLookup,
     ResponseMeta, StatsMetricsResponse, TokenUsage, ToolCall, ToolDefinition, UsageQuery,
-    UsageReport, compare_models, sort_models,
+    UsageReport, VideoGenerationItem, VideoGenerationRequest, VideoGenerationResponse,
+    compare_models, select_best_image_model, select_best_video_model, sort_models,
 };

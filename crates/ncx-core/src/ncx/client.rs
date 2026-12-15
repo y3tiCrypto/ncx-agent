@@ -14,9 +14,10 @@ use crate::config::{ConnectionProfile, PrivacyShieldMode, ProfileKind};
 use crate::crypto::{normalize_sha256_pin, sha256_hex};
 use crate::error::{NcxError, Result};
 use crate::ncx::types::{
-    ChatCompletionRequest, ChatStreamEvent, FunctionCall, ModelInfo, ModelsListResponse,
-    PlatformStatusResponse, ReceiptLookup, ResponseMeta, StatsMetricsResponse, TokenUsage,
-    ToolCall, UsageQuery, UsageReport,
+    ChatCompletionRequest, ChatStreamEvent, FunctionCall, ImageGenerationRequest,
+    ImageGenerationResponse, ModelInfo, ModelsListResponse, PlatformStatusResponse, ReceiptLookup,
+    ResponseMeta, StatsMetricsResponse, TokenUsage, ToolCall, UsageQuery, UsageReport,
+    VideoGenerationRequest, VideoGenerationResponse,
 };
 use crate::vault::SecretString;
 
@@ -26,6 +27,10 @@ const MAX_JSON_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum custom PEM CA certificate size (1 MiB).
 const MAX_CA_PEM_BYTES: u64 = 1024 * 1024;
+/// Maximum JSON payload for `/v1/images/generations` (48 MiB to allow base64-encoded PNGs up to ~32 MiB raw).
+const MAX_IMAGE_RESPONSE_BYTES: usize = 48 * 1024 * 1024;
+/// Maximum JSON payload for `/v1/videos/generations` (160 MiB to allow base64-encoded MP4 clips).
+const MAX_VIDEO_RESPONSE_BYTES: usize = 160 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsPqStatus {
@@ -624,6 +629,106 @@ impl NcxClient {
             out.push(item.embedding);
         }
         Ok(out)
+    }
+
+    /// Calls `POST {base_url}/images/generations` (e.g. FLUX.2 Klein 4B, FLUX.1 Schnell, Janus Pro 7B).
+    /// Enforces bounded response size, zero redirects, TLS pinning, and Privacy Shield headers.
+    pub async fn generate_image(
+        &self,
+        req: &ImageGenerationRequest,
+        privacy_shield: PrivacyShieldMode,
+        request_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(ImageGenerationResponse, ResponseMeta)> {
+        let url = self.endpoint("images/generations");
+        let headers = self.build_headers(true, Some((privacy_shield, request_id)))?;
+        let resp = self
+            .send_with_retry(cancel, || {
+                self.http
+                    .post(&url)
+                    .headers(headers.clone())
+                    .timeout(Duration::from_secs(240))
+                    .json(req)
+            })
+            .await?;
+        let resp = self.check_status(resp, "/images/generations").await?;
+        let meta = extract_response_meta(resp.headers(), request_id);
+        let bytes = Self::read_bounded_bytes(resp, MAX_IMAGE_RESPONSE_BYTES, cancel).await?;
+        let parsed: ImageGenerationResponse = serde_json::from_slice(&bytes).map_err(|e| {
+            NcxError::InvalidPayload(format!("invalid /images/generations response: {e}"))
+        })?;
+        Ok((parsed, meta))
+    }
+
+    /// Calls `POST {base_url}/videos/generations` (e.g. Wan 2.2 T2V A14B).
+    /// Enforces bounded response size, zero redirects, TLS pinning, and Privacy Shield headers.
+    pub async fn generate_video(
+        &self,
+        req: &VideoGenerationRequest,
+        privacy_shield: PrivacyShieldMode,
+        request_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(VideoGenerationResponse, ResponseMeta)> {
+        let url = self.endpoint("videos/generations");
+        let headers = self.build_headers(true, Some((privacy_shield, request_id)))?;
+        let resp = self
+            .send_with_retry(cancel, || {
+                self.http
+                    .post(&url)
+                    .headers(headers.clone())
+                    .timeout(Duration::from_secs(420))
+                    .json(req)
+            })
+            .await?;
+        let resp = self.check_status(resp, "/videos/generations").await?;
+        let meta = extract_response_meta(resp.headers(), request_id);
+        let bytes = Self::read_bounded_bytes(resp, MAX_VIDEO_RESPONSE_BYTES, cancel).await?;
+        let parsed: VideoGenerationResponse = serde_json::from_slice(&bytes).map_err(|e| {
+            NcxError::InvalidPayload(format!("invalid /videos/generations response: {e}"))
+        })?;
+        Ok((parsed, meta))
+    }
+
+    /// Downloads raw media bytes ONLY from a trusted NCX origin (same origin as the active
+    /// profile, or official `https://*.ncx.one` when using a Cloud profile) to prevent SSRF.
+    pub async fn download_trusted_media_bytes(
+        &self,
+        raw_url: &str,
+        max_bytes: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        let parsed = Url::parse(raw_url.trim())
+            .map_err(|e| NcxError::Security(format!("invalid generated media URL: {e}")))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(NcxError::Security(
+                "generated media URL must not contain embedded credentials".to_owned(),
+            ));
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| NcxError::Security("generated media URL missing host".to_owned()))?
+            .to_ascii_lowercase();
+        let trusted = if self.is_cloud {
+            parsed.scheme() == "https" && (host == "ncx.one" || host.ends_with(".ncx.one"))
+        } else {
+            parsed.origin() == self.base_url.origin()
+        };
+        if !trusted {
+            return Err(NcxError::Security(format!(
+                "blocked fetching generated media from untrusted origin '{}'",
+                parsed.origin().ascii_serialization()
+            )));
+        }
+
+        let resp = self
+            .send_with_retry(cancel, || {
+                self.http
+                    .get(parsed.clone())
+                    .timeout(Duration::from_secs(60))
+            })
+            .await?;
+        let resp = self.check_status(resp, "media download").await?;
+        Self::read_bounded_bytes(resp, max_bytes, cancel).await
     }
 
     /// Fetches account usage metrics from `GET {base_url}/usage`.

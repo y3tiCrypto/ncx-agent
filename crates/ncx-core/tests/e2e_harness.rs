@@ -140,6 +140,9 @@ async fn e2e_multi_turn_tool_approval_checkpoint_and_revert() {
         memory_store: None,
         memory_master_key: None,
         recalled_bundle: ncx_core::RecalledMemoryBundle::default(),
+        available_models: Arc::from(Vec::new()),
+        generated_media_dir: ws.join("generated"),
+        forced_media_kind: None,
     };
 
     let outcome = run_agent_turn(
@@ -304,6 +307,9 @@ async fn e2e_persistent_memory_tools_approval_escalation_and_opt_in_default() {
         memory_store: Some(store.clone()),
         memory_master_key: None,
         recalled_bundle: ncx_core::RecalledMemoryBundle::default(),
+        available_models: Arc::from(Vec::new()),
+        generated_media_dir: ws.join("generated"),
+        forced_media_kind: None,
     };
     let _ = run_agent_turn(
         &client1,
@@ -386,6 +392,9 @@ async fn e2e_persistent_memory_tools_approval_escalation_and_opt_in_default() {
         memory_store: Some(store.clone()),
         memory_master_key: None,
         recalled_bundle: ncx_core::RecalledMemoryBundle::default(),
+        available_models: Arc::from(Vec::new()),
+        generated_media_dir: ws.join("generated"),
+        forced_media_kind: None,
     };
 
     let outcome = run_agent_turn(
@@ -491,4 +500,208 @@ fn e2e_runtime_memory_commands_and_remember_slash_command() {
 
     rt.shutdown();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_auto_routes_image_generation_to_flux_and_restores_qwen() {
+    let ws = std::env::temp_dir().join(format!("ncx-e2e-media-{}", Uuid::new_v4()));
+    fs::create_dir_all(&ws).unwrap();
+
+    // Minimal valid 1x1 PNG encoded as RFC 4648 base64.
+    let tiny_png: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let tiny_png_b64 = ncx_core::tools::encode_base64(tiny_png);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let b64_c = tiny_png_b64.clone();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 32 * 1024];
+        let n = sock.read(&mut buf).await.unwrap();
+        let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+
+        let body = serde_json::json!({
+            "created": 1797368800,
+            "data": [{
+                "b64_json": b64_c,
+                "revised_prompt": "Photorealistic dual-fan graphics card on dark matte surface"
+            }]
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-NCX-Cost-USD: 0.0020\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        req_text
+    });
+
+    let profile = ConnectionProfile {
+        id: Uuid::new_v4(),
+        name: "Mock Media Orchestrator".to_owned(),
+        kind: ProfileKind::OnPrem {
+            base_url: format!("http://{addr}/v1"),
+            custom_ca_pem_path: None,
+            auth_optional: true,
+            tls_pin_sha256: None,
+            allowed_hosts: Vec::new(),
+        },
+    };
+    let client = NcxClient::from_profile(&profile, None).unwrap();
+
+    // Verify untrusted external media URLs are blocked against SSRF.
+    let ssrf = client
+        .download_trusted_media_bytes(
+            "https://evil.example.com/payload.png",
+            1024 * 1024,
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        ssrf.is_err(),
+        "untrusted remote media origin must be blocked"
+    );
+
+    struct RouteRecordingSink {
+        routes: Arc<Mutex<Vec<Option<String>>>>,
+        media_events: Arc<Mutex<usize>>,
+    }
+    impl AgentEventSink for RouteRecordingSink {
+        fn on_stream_delta(&self, _turn_id: Uuid, _content: String, _reasoning: String) {}
+        fn on_tool_update(&self, _turn_id: Uuid, _record: ToolInvocationRecord) {}
+        fn on_approval_required(&self, _request: ApprovalRequest) {}
+        fn on_media_generated(&self, _turn_id: Uuid, _media: ncx_core::GeneratedMedia) {
+            *self.media_events.lock().unwrap() += 1;
+        }
+        fn on_temporary_model_route(&self, routed_model_label: Option<Arc<str>>) {
+            self.routes
+                .lock()
+                .unwrap()
+                .push(routed_model_label.map(|s| s.to_string()));
+        }
+    }
+
+    let routes = Arc::new(Mutex::new(Vec::new()));
+    let media_events = Arc::new(Mutex::new(0usize));
+    let sink: Arc<dyn AgentEventSink> = Arc::new(RouteRecordingSink {
+        routes: Arc::clone(&routes),
+        media_events: Arc::clone(&media_events),
+    });
+
+    let live_models: Arc<[ncx_core::ModelInfo]> = Arc::from(vec![
+        ncx_core::ModelInfo {
+            id: Arc::from("Qwen/Qwen4-35B-A3B"),
+            object: Some("model".to_owned()),
+            created: None,
+            owned_by: Some(Arc::from("ncx-swarm")),
+            name: Some(Arc::from("Qwen 4 35B (A3B MoE)")),
+            available: true,
+            available_workers: Some(7),
+            served_model: Some(Arc::from("qwen4:35b-a3b")),
+            context_window: Some(1_048_576),
+            max_context_length: Some(1_048_576),
+            vram_required_gb: Some(36.0),
+            cost_per_1m_tokens: Some(0.05),
+            supports_system_role: true,
+        },
+        ncx_core::ModelInfo {
+            id: Arc::from("black-forest-labs/FLUX.2-klein-4B"),
+            object: Some("model".to_owned()),
+            created: None,
+            owned_by: Some(Arc::from("ncx-swarm")),
+            name: Some(Arc::from("FLUX.2 Klein 4B")),
+            available: true,
+            available_workers: Some(5),
+            served_model: Some(Arc::from("black-forest-labs/flux.2-klein-4b")),
+            context_window: Some(1024),
+            max_context_length: Some(1024),
+            vram_required_gb: Some(13.0),
+            cost_per_1m_tokens: Some(0.15),
+            supports_system_role: true,
+        },
+    ]);
+
+    let mut conv = Conversation::new();
+    conv.push_user("Generate me an image of a graphics card".to_owned());
+
+    let cfg = AgentTurnConfig {
+        profile_id: profile.id,
+        model_id: Arc::from("Qwen/Qwen4-35B-A3B"),
+        supports_system_role: true,
+        agent_mode: AgentMode::Agent,
+        approval_policy: ApprovalPolicy::AutoReadAskMutate,
+        inference: InferenceDefaults {
+            routing_mode: "auto".to_owned(),
+            ..InferenceDefaults::default()
+        },
+        workspace_path: Some(ws.clone()),
+        loaded_skills: Vec::new(),
+        memory_config: ncx_core::MemoryConfig::default(),
+        memory_store: None,
+        memory_master_key: None,
+        recalled_bundle: ncx_core::RecalledMemoryBundle::default(),
+        available_models: live_models,
+        generated_media_dir: ws.join("generated"),
+        forced_media_kind: None,
+    };
+
+    let outcome = run_agent_turn(
+        &client,
+        &Arc::new(tokio::sync::RwLock::new(McpManager::new(
+            Vec::new(),
+            Arc::new(InMemoryVault::new()),
+        ))),
+        &Arc::new(ApprovalBroker::new()),
+        &Arc::new(Mutex::new(HashSet::new())),
+        &Arc::new(CheckpointStore::new()),
+        &conv,
+        Uuid::new_v4(),
+        &cfg,
+        &CancellationToken::new(),
+        sink,
+    )
+    .await
+    .unwrap();
+
+    let captured_req = server.await.unwrap();
+    assert!(
+        captured_req.starts_with("POST /v1/images/generations"),
+        "expected auto-routed POST /v1/images/generations, got: {captured_req}"
+    );
+    assert!(
+        captured_req.contains("black-forest-labs/FLUX.2-klein-4B"),
+        "expected FLUX.2-klein-4B target model in request"
+    );
+
+    // Temporary model route must set FLUX.2 and then cleanly restore None (back to Qwen 4).
+    let route_seq = routes.lock().unwrap().clone();
+    assert_eq!(
+        route_seq,
+        vec![Some("FLUX.2 Klein 4B".to_owned()), None],
+        "temporary model route must enter FLUX.2 and swap back cleanly"
+    );
+    assert_eq!(*media_events.lock().unwrap(), 1);
+    assert_eq!(outcome.generated_media.len(), 1);
+    assert_eq!(
+        outcome.generated_media[0].kind,
+        ncx_core::GeneratedMediaKind::Image
+    );
+    let saved_path = outcome.generated_media[0]
+        .local_path
+        .as_ref()
+        .expect("generated PNG must be saved to disk");
+    assert!(saved_path.exists());
+    assert_eq!(fs::read(saved_path).unwrap(), tiny_png);
+    assert!(outcome.final_content.contains("FLUX.2 Klein 4B"));
+    assert!(outcome.final_content.contains("Qwen 4 35B"));
+
+    let _ = fs::remove_dir_all(&ws);
 }

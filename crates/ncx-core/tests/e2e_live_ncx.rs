@@ -222,6 +222,9 @@ async fn live_ncx_cloud_e2e_on_qwen4_35b() {
         memory_store: None,
         memory_master_key: None,
         recalled_bundle: ncx_core::RecalledMemoryBundle::default(),
+        available_models: Arc::from(Vec::new()),
+        generated_media_dir: ws.join("generated"),
+        forced_media_kind: None,
     };
 
     let turn_res = run_agent_turn(

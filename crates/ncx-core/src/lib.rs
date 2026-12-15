@@ -22,10 +22,10 @@ pub mod vault;
 pub use agent::{
     AgentEventSink, AgentTurnConfig, ApprovalBroker, AssistantTurn, CheckpointStore, ContextBudget,
     Conversation, ConversationSummary, ConversationTurn, FileChangeStat, FilesChangedSummary,
-    MAX_SUPPORTED_CONTEXT_WINDOW, PromptAttachment, SessionUsageTotals, SlashCommand,
-    ToolInvocationRecord, ToolStatus, estimate_conversation_budget,
-    estimate_conversation_budget_with_memory, normalize_workspace_key, parse_slash_command,
-    run_agent_turn,
+    GeneratedMedia, GeneratedMediaKind, MAX_SUPPORTED_CONTEXT_WINDOW, PromptAttachment,
+    SessionUsageTotals, SlashCommand, ToolInvocationRecord, ToolStatus, detect_direct_media_intent,
+    estimate_conversation_budget, estimate_conversation_budget_with_memory,
+    normalize_workspace_key, parse_slash_command, run_agent_turn,
 };
 pub use config::{
     AgentMode, AppConfig, ApprovalPolicy, CURRENT_SCHEMA_VERSION, ConnectionProfile,
@@ -52,9 +52,12 @@ pub use memory::{
 };
 pub use ncx::{
     ChatCompletionRequest, ChatMessage, ChatMessageContent, ChatStreamEvent, ConnectionProbe,
-    ContentPart, ImageUrlPart, ModelInfo, NcxClient, PlatformStatusResponse, ReceiptLookup,
-    ResponseMeta, StatsMetricsResponse, TlsPqStatus, TokenUsage, ToolCall, ToolDefinition,
-    UsageQuery, UsageReport, compare_models, ensure_pq_tls_provider, sort_models,
+    ContentPart, ImageGenerationItem, ImageGenerationRequest, ImageGenerationResponse,
+    ImageUrlPart, ModelInfo, NcxClient, PlatformStatusResponse, ReceiptLookup, ResponseMeta,
+    StatsMetricsResponse, TlsPqStatus, TokenUsage, ToolCall, ToolDefinition, UsageQuery,
+    UsageReport, VideoGenerationItem, VideoGenerationRequest, VideoGenerationResponse,
+    compare_models, ensure_pq_tls_provider, select_best_image_model, select_best_video_model,
+    sort_models,
 };
 pub use ncx_sandbox::{
     SandboxKind, SandboxStatus, SingleInstanceGuard, SingleInstanceOutcome, active_sandbox_status,

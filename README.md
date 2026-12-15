@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/CHANGE_LOG.md"><img src="https://img.shields.io/badge/Version-v1.1.3-4F7DF3.svg" alt="Version v1.1.3" /></a>
+  <a href="docs/CHANGE_LOG.md"><img src="https://img.shields.io/badge/Version-v1.2.0-4F7DF3.svg" alt="Version v1.2.0" /></a>
   <a href="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml"><img src="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml"><img src="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024%20Edition-orange.svg" alt="Rust 2024" /></a>
@@ -23,7 +23,7 @@
 
 - **Antigravity-Inspired Native UX (`eframe` / `egui` 0.38)**: Single self-contained pure-Rust desktop binary with zero WebView, zero Windows console popup, native OS typography (`Segoe UI` / `SF Pro` / `Inter`), crisp custom vector icons, pure neutral-carbon Dark (Default) & studio white Light palettes, a true bottom-pinned floating composer, collapsible sidebar with Pinned & Projects sections, a floating two-column Settings modal, and a toggleable context inspector.
 - **Dark Mode (Default) & Light Mode**: Custom Antigravity-inspired design token palettes with one-click instant switching and persisted preference.
-- **Live On-the-Fly Model Switching**: Models are dynamically pulled from `GET /v1/models` with live availability, worker counts, context window sizes, and market-indexed `$ / 1M` token pricing. Swap models mid-conversation without losing chat history.
+- **Live On-the-Fly Model Switching & Multi-Modal Auto-Routing**: Models are dynamically pulled from `GET /v1/models` with live availability, worker counts, context window sizes, and market-indexed `$ / 1M` token pricing. Swap models mid-conversation without losing chat history, and generate images (`FLUX.2 Klein 4B` / `FLUX.1 Schnell`) or videos (`Wan 2.2 T2V A14B`) automatically via Auto-Routing (or `/image` & `/video`) with inline chat rendering and instant swap-back to your active chat model.
 - **NCX Cloud & On-Premises Support**:
   - **Cloud Profiles**: Connect to official HTTPS `*.ncx.one` gateways (`api.ncx.one`, `api-lon-01.ncx.one` for 600s deep reasoning, `api-us-01.ncx.one`, `api-sgp-01.ncx.one`, and regional edges) with verified TLS strictly enforced.
   - **On-Prem / LAN Profiles**: Point directly to your local or LAN NCX orchestrator (`http://` or `https://`), with optional authentication, verified custom Root CA / self-signed PEM certificate bundle loading, strict `allowed_hosts` allowlisting, and optional SHA-256 leaf pinning (TLS certificate verification is never disabled).

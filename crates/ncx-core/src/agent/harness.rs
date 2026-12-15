@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,8 @@ use zeroize::Zeroizing;
 
 use crate::agent::checkpoint::{CheckpointStore, FilesChangedSummary};
 use crate::agent::conversation::{
-    Conversation, ConversationTurn, PromptAttachment, ToolInvocationRecord, ToolStatus,
+    Conversation, ConversationTurn, GeneratedMedia, GeneratedMediaKind, PromptAttachment,
+    ToolInvocationRecord, ToolStatus,
 };
 use crate::config::{AgentMode, ApprovalPolicy, InferenceDefaults, MemoryConfig, MemorySavePolicy};
 use crate::error::{NcxError, Result};
@@ -24,8 +25,9 @@ use crate::memory::{
 };
 use crate::ncx::client::NcxClient;
 use crate::ncx::types::{
-    ChatCompletionRequest, ChatMessage, ChatStreamEvent, FunctionCall, ResponseMeta, TokenUsage,
-    ToolCall, ToolDefinition,
+    ChatCompletionRequest, ChatMessage, ChatStreamEvent, FunctionCall, ImageGenerationRequest,
+    ModelInfo, ResponseMeta, TokenUsage, ToolCall, ToolDefinition, VideoGenerationRequest,
+    select_best_image_model, select_best_video_model,
 };
 use crate::security::command_guard::OutputChunkCallback;
 use crate::security::{
@@ -33,7 +35,8 @@ use crate::security::{
 };
 use crate::skills::{SkillSummary, format_skills_for_prompt};
 use crate::tools::{
-    builtin_tool_definitions, execute_builtin_tool_with_hooks, prepare_builtin_approval,
+    builtin_tool_definitions, decode_base64, execute_builtin_tool_with_hooks,
+    prepare_builtin_approval,
 };
 
 /// Coalescing window for streaming token deltas (~60fps frame boundary).
@@ -45,6 +48,8 @@ pub enum SlashCommand {
     Clear,
     Compact,
     SelectModel(String),
+    GenerateImage(String),
+    GenerateVideo(String),
     Remember { global: bool, note: String },
     OpenMemory,
     OpenSkills,
@@ -69,6 +74,8 @@ pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         "/clear" | "/new" => Some(SlashCommand::Clear),
         "/compact" => Some(SlashCommand::Compact),
         "/model" if !arg.is_empty() => Some(SlashCommand::SelectModel(arg.to_owned())),
+        "/image" | "/img" if !arg.is_empty() => Some(SlashCommand::GenerateImage(arg.to_owned())),
+        "/video" if !arg.is_empty() => Some(SlashCommand::GenerateVideo(arg.to_owned())),
         "/remember" if !arg.is_empty() => {
             if let Some(rest) = arg
                 .strip_prefix("--global")
@@ -149,6 +156,8 @@ pub trait AgentEventSink: Send + Sync {
     fn on_tool_update(&self, turn_id: Uuid, record: ToolInvocationRecord);
     fn on_tool_output_delta(&self, _turn_id: Uuid, _call_id: &str, _chunk: &str) {}
     fn on_approval_required(&self, request: ApprovalRequest);
+    fn on_media_generated(&self, _turn_id: Uuid, _media: GeneratedMedia) {}
+    fn on_temporary_model_route(&self, _routed_model_label: Option<Arc<str>>) {}
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +174,10 @@ pub struct AgentTurnConfig {
     pub memory_store: Option<MemoryStore>,
     pub memory_master_key: Option<Zeroizing<[u8; 32]>>,
     pub recalled_bundle: RecalledMemoryBundle,
+    pub available_models: Arc<[ModelInfo]>,
+    pub generated_media_dir: PathBuf,
+    /// Optional explicit media-only route (e.g. triggered by `/image` or `/video` slash commands).
+    pub forced_media_kind: Option<GeneratedMediaKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +185,7 @@ pub struct AgentTurnResult {
     pub final_content: String,
     pub final_reasoning: String,
     pub tool_invocations: Vec<ToolInvocationRecord>,
+    pub generated_media: Vec<GeneratedMedia>,
     pub usage: Option<TokenUsage>,
     pub meta: Option<ResponseMeta>,
     pub interrupted: bool,
@@ -182,6 +196,112 @@ pub struct AgentTurnResult {
     pub recalled_tokens_saved: u64,
     pub memory_pinned_count: usize,
     pub memory_recalled_count: usize,
+}
+
+const DEFAULT_NCX_IMAGE_MODEL: &str = "black-forest-labs/FLUX.2-klein-4B";
+const DEFAULT_NCX_VIDEO_MODEL: &str = "Wan-AI/Wan2.2-T2V-A14B-Diffusers";
+const MAX_GENERATED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_GENERATED_VIDEO_BYTES: usize = 128 * 1024 * 1024;
+
+/// Detects clear standalone user requests to generate an image or video so `routing_mode = "auto"`
+/// can transparently route to NCX's live FLUX / Wan 2.2 diffusion models and swap back immediately
+/// to the user's active chat model. Intentionally returns `None` for SVG/code/edit/question prompts
+/// so multi-step coding tasks stay with the active LLM (which can still invoke `generate_image`).
+pub fn detect_direct_media_intent(prompt: &str) -> Option<GeneratedMediaKind> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.chars().count() > 600 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // Never hijack coding, SVG, HTML, file-editing, or informational questions.
+    const CODE_OR_INFO_EXCLUSIONS: &[&str] = &[
+        "svg",
+        "html",
+        "css",
+        "javascript",
+        "typescript",
+        "python",
+        "rust",
+        "react",
+        "script",
+        "code",
+        "function",
+        "component",
+        "readme",
+        "markdown",
+        "file",
+        "edit ",
+        "update ",
+        "add it to",
+        "embed ",
+        "explain",
+        "how to",
+        "how do i",
+        "what is",
+        "describe ",
+        "analyze ",
+        "compare ",
+        "list ",
+        "url",
+        "base64",
+    ];
+    if CODE_OR_INFO_EXCLUSIONS.iter().any(|kw| lower.contains(kw)) {
+        return None;
+    }
+
+    const CREATE_VERBS: &[&str] = &[
+        "generate",
+        "create",
+        "make",
+        "draw",
+        "render",
+        "paint",
+        "produce",
+        "illustrate",
+        "sketch",
+        "visualize",
+        "show me",
+        "give me",
+        "animate",
+    ];
+    if !CREATE_VERBS.iter().any(|v| lower.contains(v)) {
+        return None;
+    }
+
+    const VIDEO_NOUNS: &[&str] = &[
+        "video",
+        "clip",
+        "animation",
+        "short film",
+        "movie",
+        "footage",
+    ];
+    if VIDEO_NOUNS.iter().any(|n| lower.contains(n)) {
+        return Some(GeneratedMediaKind::Video);
+    }
+
+    const IMAGE_NOUNS: &[&str] = &[
+        "image",
+        "picture",
+        "photo",
+        "photograph",
+        "illustration",
+        "artwork",
+        "wallpaper",
+        "portrait",
+        "logo",
+        "icon",
+        "painting",
+        "poster",
+        "banner",
+        "graphic",
+    ];
+    if IMAGE_NOUNS.iter().any(|n| lower.contains(n)) {
+        return Some(GeneratedMediaKind::Image);
+    }
+
+    None
 }
 
 /// Executes one complete multi-turn agentic loop (streaming LLM + gated tools + MCP + memory).
@@ -198,6 +318,79 @@ pub async fn run_agent_turn(
     cancel: &CancellationToken,
     sink: Arc<dyn AgentEventSink>,
 ) -> Result<AgentTurnResult> {
+    // Check for direct NCX Media Routing BEFORE entering chat completions:
+    // 1) Explicit `/image` or `/video` slash command (`cfg.forced_media_kind`),
+    // 2) User directly selected an NCX diffusion model (FLUX.1 / FLUX.2 / Wan 2.2) in the Model Picker,
+    // 3) Auto-routing (`routing_mode == "auto"`) detected a standalone image/video generation request.
+    let latest_user = conversation.turns.iter().rev().find_map(|t| match t {
+        ConversationTurn::User {
+            content,
+            attachments,
+            ..
+        } => Some((content.as_str(), !attachments.is_empty())),
+        _ => None,
+    });
+    let active_model_info = cfg.available_models.iter().find(|m| m.id == cfg.model_id);
+    let selected_is_image =
+        active_model_info.is_some_and(|m| m.is_image_model() && !m.is_chat_model());
+    let selected_is_video = active_model_info.is_some_and(|m| m.is_video_model());
+
+    let direct_media_plan: Option<(GeneratedMediaKind, Option<String>, bool)> =
+        if let Some(forced) = cfg.forced_media_kind {
+            Some((forced, None, true))
+        } else if selected_is_image {
+            Some((
+                GeneratedMediaKind::Image,
+                Some(cfg.model_id.to_string()),
+                false,
+            ))
+        } else if selected_is_video {
+            Some((
+                GeneratedMediaKind::Video,
+                Some(cfg.model_id.to_string()),
+                false,
+            ))
+        } else if cfg.inference.routing_mode.eq_ignore_ascii_case("auto")
+            && let Some((prompt_text, has_att)) = latest_user
+            && !has_att
+            && let Some(kind) = detect_direct_media_intent(prompt_text)
+        {
+            let has_media_model = match kind {
+                GeneratedMediaKind::Image => {
+                    client.is_cloud()
+                        || select_best_image_model(&cfg.available_models, None).is_some()
+                }
+                GeneratedMediaKind::Video => {
+                    client.is_cloud()
+                        || select_best_video_model(&cfg.available_models, None).is_some()
+                }
+            };
+            if has_media_model {
+                Some((kind, None, true))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    if let Some((media_kind, explicit_model, is_auto_swap)) = direct_media_plan
+        && let Some((user_prompt, _)) = latest_user
+    {
+        return run_direct_media_turn(
+            client,
+            cfg,
+            turn_id,
+            user_prompt,
+            media_kind,
+            explicit_model.as_deref(),
+            is_auto_swap,
+            cancel,
+            sink,
+        )
+        .await;
+    }
+
     let system_prompt = build_system_prompt(cfg);
     let recalled_block = if cfg.memory_config.enabled {
         cfg.recalled_bundle.recalled_block.as_deref()
@@ -247,6 +440,7 @@ pub async fn run_agent_turn(
     let mut total_content = String::with_capacity(2048);
     let mut total_reasoning = String::with_capacity(1024);
     let mut all_tool_records: Vec<ToolInvocationRecord> = Vec::new();
+    let mut generated_media: Vec<GeneratedMedia> = Vec::new();
     let mut touched_files: Vec<String> = Vec::new();
     let mut files_changed = FilesChangedSummary::default();
     let mut cumulative_usage = TokenUsage::default();
@@ -473,6 +667,20 @@ pub async fn run_agent_turn(
                     &mut memories_mutated,
                 )
                 .await
+            } else if is_media_tool(&call.function.name) {
+                execute_media_tool_call(
+                    &call,
+                    cfg,
+                    client,
+                    approvals,
+                    saw_untrusted_tool_output,
+                    turn_id,
+                    cancel,
+                    &sink,
+                    &mut generated_media,
+                    &mut touched_files,
+                )
+                .await
             } else {
                 saw_untrusted_tool_output = true;
                 execute_single_tool_call(
@@ -504,6 +712,7 @@ pub async fn run_agent_turn(
         final_content: total_content,
         final_reasoning: total_reasoning,
         tool_invocations: all_tool_records,
+        generated_media,
         usage: if saw_usage {
             Some(cumulative_usage)
         } else {
@@ -826,6 +1035,645 @@ async fn execute_single_tool_call(
 
 fn is_memory_tool(name: &str) -> bool {
     matches!(name, "memory_search" | "memory_save" | "memory_forget")
+}
+
+fn is_media_tool(name: &str) -> bool {
+    matches!(name, "generate_image" | "generate_video")
+}
+
+struct RouteResetGuard {
+    sink: Arc<dyn AgentEventSink>,
+}
+
+impl Drop for RouteResetGuard {
+    fn drop(&mut self) {
+        self.sink.on_temporary_model_route(None);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_direct_media_turn(
+    client: &NcxClient,
+    cfg: &AgentTurnConfig,
+    turn_id: Uuid,
+    prompt: &str,
+    kind: GeneratedMediaKind,
+    explicit_model: Option<&str>,
+    is_auto_swap: bool,
+    cancel: &CancellationToken,
+    sink: Arc<dyn AgentEventSink>,
+) -> Result<AgentTurnResult> {
+    let start = Instant::now();
+    let (target_model_id, target_display) = resolve_media_model(cfg, kind, explicit_model);
+    let call_id = format!("ncx_media_{}", Uuid::new_v4());
+    let tool_name = match kind {
+        GeneratedMediaKind::Image => "generate_image",
+        GeneratedMediaKind::Video => "generate_video",
+    };
+    let source_label = if is_auto_swap {
+        format!("NCX Auto-Router → {target_display}")
+    } else {
+        format!("NCX Media · {target_display}")
+    };
+
+    let mut record = ToolInvocationRecord {
+        call_id,
+        tool_name: tool_name.to_owned(),
+        source_label,
+        arguments_json: serde_json::json!({
+            "model": target_model_id,
+            "prompt": prompt,
+        })
+        .to_string(),
+        diff_preview: None,
+        output: String::new(),
+        status: ToolStatus::Running,
+        duration_ms: 0,
+    };
+    sink.on_tool_update(turn_id, record.clone());
+
+    let res = execute_ncx_media_generation(
+        client,
+        cfg,
+        turn_id,
+        kind,
+        prompt,
+        Some(&target_model_id),
+        None,
+        None,
+        None,
+        None,
+        None,
+        cancel,
+        &sink,
+    )
+    .await;
+
+    record.duration_ms = start.elapsed().as_millis() as u64;
+    match res {
+        Ok((media, meta)) => {
+            let mut touched_files = Vec::new();
+            let path_display = media
+                .local_path
+                .as_ref()
+                .map(|p| {
+                    let display = cfg
+                        .workspace_path
+                        .as_deref()
+                        .and_then(|ws| p.strip_prefix(ws).ok())
+                        .unwrap_or(p)
+                        .display()
+                        .to_string();
+                    touched_files.push(display.clone());
+                    display
+                })
+                .or_else(|| media.remote_url.clone())
+                .unwrap_or_else(|| "(inline media)".to_owned());
+
+            let active_chat_display = cfg
+                .available_models
+                .iter()
+                .find(|m| m.id == cfg.model_id)
+                .map(|m| m.display_name().to_owned())
+                .unwrap_or_else(|| cfg.model_id.to_string());
+
+            let kind_word = match kind {
+                GeneratedMediaKind::Image => "image",
+                GeneratedMediaKind::Video => "video",
+            };
+            let route_note = if is_auto_swap {
+                format!(
+                    "Generated {kind_word} with **{target_display}** (auto-routed and restored **{active_chat_display}**)."
+                )
+            } else {
+                format!("Generated {kind_word} with **{target_display}**.")
+            };
+            let mut final_content = format!("{route_note}\n\nSaved to `{path_display}`");
+            if let Some(rev) = &media.revised_prompt
+                && !rev.trim().is_empty()
+                && rev.trim() != prompt.trim()
+            {
+                final_content.push_str(&format!("\n\n*Prompt:* {}", rev.trim()));
+            }
+
+            record.output = format!(
+                "Generated {kind_word} via {target_display} ({} bytes) -> {path_display}",
+                media.bytes_len
+            );
+            record.status = ToolStatus::Succeeded;
+            sink.on_tool_update(turn_id, record.clone());
+            sink.on_stream_delta(turn_id, final_content.clone(), String::new());
+
+            Ok(AgentTurnResult {
+                final_content,
+                final_reasoning: String::new(),
+                tool_invocations: vec![record],
+                generated_media: vec![media],
+                usage: None,
+                meta: Some(meta),
+                interrupted: false,
+                touched_files,
+                files_changed: None,
+                memories_mutated: false,
+                folded_tokens_saved: 0,
+                recalled_tokens_saved: 0,
+                memory_pinned_count: 0,
+                memory_recalled_count: 0,
+            })
+        }
+        Err(err) => {
+            record.output = format!("Media generation failed: {err}");
+            record.status = ToolStatus::Failed;
+            sink.on_tool_update(turn_id, record.clone());
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_media_tool_call(
+    call: &ToolCall,
+    cfg: &AgentTurnConfig,
+    client: &NcxClient,
+    approvals: &Arc<ApprovalBroker>,
+    saw_untrusted_tool_output: bool,
+    turn_id: Uuid,
+    cancel: &CancellationToken,
+    sink: &Arc<dyn AgentEventSink>,
+    generated_media: &mut Vec<GeneratedMedia>,
+    touched_files: &mut Vec<String>,
+) -> (ToolInvocationRecord, ChatMessage) {
+    let start = Instant::now();
+    let parsed_args: Value = match serde_json::from_str(&call.function.arguments) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("Invalid JSON arguments for `{}`: {e}", call.function.name);
+            let rec = ToolInvocationRecord {
+                call_id: call.id.clone(),
+                tool_name: call.function.name.clone(),
+                source_label: "NCX Media".to_owned(),
+                arguments_json: call.function.arguments.clone(),
+                diff_preview: None,
+                output: msg.clone(),
+                status: ToolStatus::Failed,
+                duration_ms: 0,
+            };
+            sink.on_tool_update(turn_id, rec.clone());
+            return (
+                rec,
+                ChatMessage::tool_result(call.id.clone(), call.function.name.clone(), msg),
+            );
+        }
+    };
+
+    let kind = if call.function.name == "generate_video" {
+        GeneratedMediaKind::Video
+    } else {
+        GeneratedMediaKind::Image
+    };
+    let prompt = parsed_args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let preferred_model = parsed_args
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let (target_model_id, target_display) =
+        resolve_media_model(cfg, kind, preferred_model.as_deref());
+
+    let mut record = ToolInvocationRecord {
+        call_id: call.id.clone(),
+        tool_name: call.function.name.clone(),
+        source_label: format!("NCX Auto-Router → {target_display}"),
+        arguments_json: call.function.arguments.clone(),
+        diff_preview: None,
+        output: String::new(),
+        status: ToolStatus::PendingApproval,
+        duration_ms: 0,
+    };
+
+    if prompt.is_empty() {
+        record.status = ToolStatus::Failed;
+        record.output = format!("`{}` requires a non-empty `prompt`.", call.function.name);
+        sink.on_tool_update(turn_id, record.clone());
+        return (
+            record.clone(),
+            ChatMessage::tool_result(call.id.clone(), call.function.name.clone(), record.output),
+        );
+    }
+
+    // Security gate: escalate to explicit approval under AskAlways or after untrusted tool output
+    // so prompt injection can never spend user wallet credits generating media.
+    let require_approval =
+        cfg.approval_policy == ApprovalPolicy::AskAlways || saw_untrusted_tool_output;
+    if require_approval {
+        sink.on_tool_update(turn_id, record.clone());
+        let req_id = Uuid::new_v4();
+        let Ok(rx) = approvals.register(req_id) else {
+            record.status = ToolStatus::Failed;
+            record.output = "Internal approval broker error".to_owned();
+            sink.on_tool_update(turn_id, record.clone());
+            return (
+                record.clone(),
+                ChatMessage::tool_result(
+                    call.id.clone(),
+                    call.function.name.clone(),
+                    record.output,
+                ),
+            );
+        };
+        let mut warnings = vec![format!(
+            "Routes metered media generation request to {target_display} and returns to your active model"
+        )];
+        if saw_untrusted_tool_output {
+            warnings.push(
+                "Escalated to explicit approval because untrusted external data ran earlier in this turn."
+                    .to_owned(),
+            );
+        }
+        sink.on_approval_required(ApprovalRequest {
+            id: req_id,
+            tool_name: call.function.name.clone(),
+            source_label: format!("NCX Auto-Router → {target_display}"),
+            summary: format!("Generate {:?} using {}", kind, target_display),
+            risk: if saw_untrusted_tool_output {
+                RiskLevel::HighRisk
+            } else {
+                RiskLevel::Standard
+            },
+            warnings,
+            preview: format!("Model: {target_model_id}\nPrompt: {prompt}"),
+            is_diff: false,
+        });
+
+        let decision = tokio::select! {
+            _ = cancel.cancelled() => {
+                approvals.cancel_pending(req_id);
+                ApprovalDecision::Reject("Cancelled by user".to_owned())
+            }
+            res = rx => res.unwrap_or_else(|_| ApprovalDecision::Reject("Approval prompt closed".to_owned())),
+        };
+        if let ApprovalDecision::Reject(reason) = decision {
+            record.status = ToolStatus::Rejected;
+            record.output = format!("User rejected media generation: {reason}");
+            record.duration_ms = start.elapsed().as_millis() as u64;
+            sink.on_tool_update(turn_id, record.clone());
+            return (
+                record.clone(),
+                ChatMessage::tool_result(
+                    call.id.clone(),
+                    call.function.name.clone(),
+                    record.output,
+                ),
+            );
+        }
+    }
+
+    record.status = ToolStatus::Running;
+    sink.on_tool_update(turn_id, record.clone());
+
+    let size = parsed_args
+        .get("size")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let width = parsed_args
+        .get("width")
+        .and_then(Value::as_u64)
+        .map(|v| (v as u32).clamp(256, 1280));
+    let height = parsed_args
+        .get("height")
+        .and_then(Value::as_u64)
+        .map(|v| (v as u32).clamp(256, 1280));
+    let num_frames = parsed_args
+        .get("num_frames")
+        .and_then(Value::as_u64)
+        .map(|v| (v as u32).clamp(9, 81));
+    let fps = parsed_args
+        .get("fps")
+        .and_then(Value::as_u64)
+        .map(|v| (v as u32).clamp(8, 30));
+
+    let exec = execute_ncx_media_generation(
+        client,
+        cfg,
+        turn_id,
+        kind,
+        &prompt,
+        Some(&target_model_id),
+        size.as_deref(),
+        width,
+        height,
+        num_frames,
+        fps,
+        cancel,
+        sink,
+    )
+    .await;
+
+    record.duration_ms = start.elapsed().as_millis() as u64;
+    match exec {
+        Ok((media, _meta)) => {
+            let path_display = media
+                .local_path
+                .as_ref()
+                .map(|p| {
+                    let display = cfg
+                        .workspace_path
+                        .as_deref()
+                        .and_then(|ws| p.strip_prefix(ws).ok())
+                        .unwrap_or(p)
+                        .display()
+                        .to_string();
+                    if !touched_files.iter().any(|x| x == &display) {
+                        touched_files.push(display.clone());
+                    }
+                    display
+                })
+                .or_else(|| media.remote_url.clone())
+                .unwrap_or_else(|| "(inline media)".to_owned());
+
+            record.output = format!(
+                "Generated {:?} with {} ({} bytes), saved to `{}` and rendered inline in chat.",
+                kind, target_display, media.bytes_len, path_display
+            );
+            record.status = ToolStatus::Succeeded;
+            generated_media.push(media);
+        }
+        Err(e) => {
+            record.output = format!("NCX media generation failed: {e}");
+            record.status = ToolStatus::Failed;
+        }
+    }
+    sink.on_tool_update(turn_id, record.clone());
+    let wrapped = format!(
+        "<tool_output tool=\"{}\" status=\"{:?}\" untrusted_external_data=\"true\">\n{}\n</tool_output>",
+        record.tool_name, record.status, record.output
+    );
+    (
+        record,
+        ChatMessage::tool_result(call.id.clone(), call.function.name.clone(), wrapped),
+    )
+}
+
+fn resolve_media_model(
+    cfg: &AgentTurnConfig,
+    kind: GeneratedMediaKind,
+    preferred: Option<&str>,
+) -> (String, String) {
+    match kind {
+        GeneratedMediaKind::Image => {
+            if let Some(m) = select_best_image_model(&cfg.available_models, preferred) {
+                (m.id.to_string(), m.display_name().to_owned())
+            } else {
+                let id = preferred
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(DEFAULT_NCX_IMAGE_MODEL)
+                    .to_owned();
+                let label = if id.to_ascii_lowercase().contains("flux.1") {
+                    "FLUX.1 Schnell".to_owned()
+                } else {
+                    "FLUX.2 Klein 4B".to_owned()
+                };
+                (id, label)
+            }
+        }
+        GeneratedMediaKind::Video => {
+            if let Some(m) = select_best_video_model(&cfg.available_models, preferred) {
+                (m.id.to_string(), m.display_name().to_owned())
+            } else {
+                let id = preferred
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(DEFAULT_NCX_VIDEO_MODEL)
+                    .to_owned();
+                (id, "Wan 2.2 T2V A14B (Video MoE)".to_owned())
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_ncx_media_generation(
+    client: &NcxClient,
+    cfg: &AgentTurnConfig,
+    turn_id: Uuid,
+    kind: GeneratedMediaKind,
+    prompt: &str,
+    preferred_model: Option<&str>,
+    size: Option<&str>,
+    width: Option<u32>,
+    height: Option<u32>,
+    num_frames: Option<u32>,
+    fps: Option<u32>,
+    cancel: &CancellationToken,
+    sink: &Arc<dyn AgentEventSink>,
+) -> Result<(GeneratedMedia, ResponseMeta)> {
+    let (model_id, display_name) = resolve_media_model(cfg, kind, preferred_model);
+    sink.on_temporary_model_route(Some(Arc::from(display_name.as_str())));
+    let _reset_guard = RouteResetGuard {
+        sink: Arc::clone(sink),
+    };
+
+    let output_dir = cfg
+        .workspace_path
+        .as_ref()
+        .map(|ws| ws.join("generated"))
+        .unwrap_or_else(|| cfg.generated_media_dir.clone());
+    let req_id = format!("ncx-media-{}", Uuid::new_v4());
+
+    match kind {
+        GeneratedMediaKind::Image => {
+            let safe_size = size
+                .map(str::trim)
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "512x512" | "768x768" | "1024x1024" | "1280x720" | "720x1280"
+                    )
+                })
+                .unwrap_or("1024x1024")
+                .to_owned();
+            let req = ImageGenerationRequest {
+                prompt: prompt.to_owned(),
+                model: model_id.clone(),
+                size: Some(safe_size.clone()),
+                n: Some(1),
+                response_format: Some("b64_json".to_owned()),
+            };
+            let (resp, meta) = client
+                .generate_image(&req, cfg.inference.privacy_shield, &req_id, cancel)
+                .await?;
+            let item = resp.data.into_iter().next().ok_or_else(|| {
+                NcxError::InvalidPayload("NCX /images/generations returned empty data[]".to_owned())
+            })?;
+
+            let raw_bytes: Option<Vec<u8>> = if let Some(b64) = item.b64_json.as_deref()
+                && !b64.trim().is_empty()
+            {
+                Some(decode_base64(b64, MAX_GENERATED_IMAGE_BYTES)?)
+            } else if let Some(url) = item.url.as_deref()
+                && !url.trim().is_empty()
+            {
+                client
+                    .download_trusted_media_bytes(url, MAX_GENERATED_IMAGE_BYTES, cancel)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+
+            let (local_path, mime_type, bytes_len) = if let Some(bytes) = raw_bytes {
+                let (ext, mime) = detect_media_format(&bytes, GeneratedMediaKind::Image);
+                let len = bytes.len();
+                let saved = save_generated_media_file(&output_dir, "ncx-image", ext, bytes).await?;
+                (Some(saved), mime.to_owned(), len)
+            } else {
+                (None, "image/png".to_owned(), 0)
+            };
+
+            let (w_opt, h_opt) = parse_size_dims(&safe_size);
+            let media = GeneratedMedia {
+                id: Uuid::new_v4(),
+                kind: GeneratedMediaKind::Image,
+                model_id: Arc::from(display_name),
+                prompt: prompt.to_owned(),
+                revised_prompt: item.revised_prompt,
+                mime_type,
+                local_path,
+                remote_url: item.url,
+                width: w_opt,
+                height: h_opt,
+                duration_sec: None,
+                fps: None,
+                bytes_len,
+            };
+            sink.on_media_generated(turn_id, media.clone());
+            Ok((media, meta))
+        }
+        GeneratedMediaKind::Video => {
+            let w = width.unwrap_or(832);
+            let h = height.unwrap_or(480);
+            let frames = num_frames.unwrap_or(25);
+            let target_fps = fps.unwrap_or(16);
+            let req = VideoGenerationRequest {
+                prompt: prompt.to_owned(),
+                model: model_id.clone(),
+                width: Some(w),
+                height: Some(h),
+                num_frames: Some(frames),
+                fps: Some(target_fps),
+                guidance_scale: Some(5.0),
+                num_inference_steps: Some(20),
+                response_format: Some("b64_json".to_owned()),
+            };
+            let (resp, meta) = client
+                .generate_video(&req, cfg.inference.privacy_shield, &req_id, cancel)
+                .await?;
+            let item = resp.data.into_iter().next().ok_or_else(|| {
+                NcxError::InvalidPayload("NCX /videos/generations returned empty data[]".to_owned())
+            })?;
+
+            let raw_bytes: Option<Vec<u8>> = if let Some(b64) = item.b64_json.as_deref()
+                && !b64.trim().is_empty()
+            {
+                Some(decode_base64(b64, MAX_GENERATED_VIDEO_BYTES)?)
+            } else if let Some(url) = item.url.as_deref()
+                && !url.trim().is_empty()
+            {
+                client
+                    .download_trusted_media_bytes(url, MAX_GENERATED_VIDEO_BYTES, cancel)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+
+            let (local_path, mime_type, bytes_len) = if let Some(bytes) = raw_bytes {
+                let (ext, mime) = detect_media_format(&bytes, GeneratedMediaKind::Video);
+                let len = bytes.len();
+                let saved = save_generated_media_file(&output_dir, "ncx-video", ext, bytes).await?;
+                (
+                    Some(saved),
+                    item.mime_type.unwrap_or_else(|| mime.to_owned()),
+                    len,
+                )
+            } else {
+                (
+                    None,
+                    item.mime_type.unwrap_or_else(|| "video/mp4".to_owned()),
+                    0,
+                )
+            };
+
+            let media = GeneratedMedia {
+                id: Uuid::new_v4(),
+                kind: GeneratedMediaKind::Video,
+                model_id: Arc::from(display_name),
+                prompt: prompt.to_owned(),
+                revised_prompt: item.revised_prompt,
+                mime_type,
+                local_path,
+                remote_url: item.url,
+                width: item.width.or(Some(w)),
+                height: item.height.or(Some(h)),
+                duration_sec: item
+                    .duration_sec
+                    .or_else(|| Some(frames as f64 / target_fps.max(1) as f64)),
+                fps: item.fps.or(Some(target_fps)),
+                bytes_len,
+            };
+            sink.on_media_generated(turn_id, media.clone());
+            Ok((media, meta))
+        }
+    }
+}
+
+fn detect_media_format(bytes: &[u8], kind: GeneratedMediaKind) -> (&'static str, &'static str) {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        ("png", "image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ("jpg", "image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        ("webp", "image/webp")
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        ("mp4", "video/mp4")
+    } else {
+        match kind {
+            GeneratedMediaKind::Image => ("png", "image/png"),
+            GeneratedMediaKind::Video => ("mp4", "video/mp4"),
+        }
+    }
+}
+
+fn parse_size_dims(size: &str) -> (Option<u32>, Option<u32>) {
+    let mut parts = size.split('x');
+    let w = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let h = parts.next().and_then(|s| s.parse::<u32>().ok());
+    (w, h)
+}
+
+async fn save_generated_media_file(
+    output_dir: &Path,
+    prefix: &str,
+    ext: &str,
+    bytes: Vec<u8>,
+) -> Result<PathBuf> {
+    let dir = output_dir.to_path_buf();
+    let ts = jiff::Timestamp::now().as_second();
+    let short_id = &Uuid::new_v4().simple().to_string()[..8];
+    let file_name = format!("{prefix}-{ts}-{short_id}.{ext}");
+    tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(file_name);
+        std::fs::write(&path, bytes)?;
+        Ok(path)
+    })
+    .await
+    .map_err(|e| NcxError::Tool(format!("failed to save generated media file: {e}")))?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1344,6 +2192,51 @@ fn memory_tool_definitions(cfg: &AgentTurnConfig) -> Vec<ToolDefinition> {
     defs
 }
 
+fn media_tool_definitions(cfg: &AgentTurnConfig) -> Vec<ToolDefinition> {
+    let mut defs = Vec::new();
+    let has_img = !cfg.available_models.is_empty()
+        && select_best_image_model(&cfg.available_models, None).is_some();
+    let has_vid = !cfg.available_models.is_empty()
+        && select_best_video_model(&cfg.available_models, None).is_some();
+
+    if has_img {
+        defs.push(ToolDefinition::function(
+            "generate_image",
+            "Generate a high-resolution image via NCX's live diffusion models (FLUX.2 Klein 4B / FLUX.1 Schnell). Automatically routes to the image model, renders the image inline in chat, saves it to disk, and returns control to your active chat model.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "description": "Detailed visual scene description for the image" },
+                    "model": { "type": "string", "description": "Optional NCX image model ID or name (defaults to best live FLUX model)" },
+                    "size": { "type": "string", "enum": ["512x512", "768x768", "1024x1024", "1280x720", "720x1280"], "description": "Output resolution (default 1024x1024)" }
+                },
+                "required": ["prompt"]
+            }),
+        ));
+    }
+
+    if has_vid {
+        defs.push(ToolDefinition::function(
+            "generate_video",
+            "Generate an H.264 MP4 video clip via NCX's live text-to-video model (Wan 2.2 T2V A14B). Automatically routes to the video model, saves the MP4 clip, and returns control to your active chat model.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "description": "Detailed motion & scene description for the video" },
+                    "model": { "type": "string", "description": "Optional NCX video model ID (defaults to Wan 2.2 T2V A14B)" },
+                    "width": { "type": "integer", "description": "Video width in pixels (default 832)" },
+                    "height": { "type": "integer", "description": "Video height in pixels (default 480)" },
+                    "num_frames": { "type": "integer", "description": "Frame count (default 25)" },
+                    "fps": { "type": "integer", "description": "Frames per second (default 16)" }
+                },
+                "required": ["prompt"]
+            }),
+        ));
+    }
+
+    defs
+}
+
 async fn assemble_tools(
     cfg: &AgentTurnConfig,
     mcp: &Arc<tokio::sync::RwLock<McpManager>>,
@@ -1366,6 +2259,7 @@ async fn assemble_tools(
                 Vec::new()
             };
             defs.extend(memory_tool_definitions(cfg));
+            defs.extend(media_tool_definitions(cfg));
             let guard = mcp.read().await;
             defs.extend(guard.openai_tool_definitions());
             defs
@@ -1408,6 +2302,52 @@ fn build_system_prompt(cfg: &AgentTurnConfig) -> String {
         prompt.push_str(&format!("Active Workspace Root: {}\n", ws.display()));
     } else {
         prompt.push_str("Active Workspace Root: (none selected)\n");
+    }
+
+    // Deterministic live NCX model catalog & media capability notice (canonically sorted by ID
+    // so the static system prefix remains 100% KV-cache friendly across turns).
+    if !cfg.available_models.is_empty() {
+        let mut sorted: Vec<&ModelInfo> = cfg.available_models.iter().collect();
+        sorted.sort_by(|a, b| a.id.cmp(&b.id));
+        prompt.push_str(&format!("Active Chat Model: {}\n", cfg.model_id));
+        let has_img = select_best_image_model(&cfg.available_models, None).is_some();
+        let has_vid = select_best_video_model(&cfg.available_models, None).is_some();
+        if cfg.agent_mode == AgentMode::Agent && (has_img || has_vid) {
+            prompt.push_str(
+                "NCX Media Auto-Routing: You have native `generate_image` (FLUX.2/FLUX.1) and/or `generate_video` (Wan 2.2) tools. Whenever the user asks to generate, draw, or render an image or video, ALWAYS call those tools instead of refusing or drawing SVG (unless SVG code was explicitly requested).\n",
+            );
+        }
+        prompt.push_str("<ncx_live_models>\n");
+        for m in sorted {
+            let kind = if m.is_video_model() {
+                "video"
+            } else if m.is_image_model() && !m.is_chat_model() {
+                "image"
+            } else {
+                "chat"
+            };
+            let ctx = m
+                .effective_context_window()
+                .map(|c| format!("{c} ctx"))
+                .unwrap_or_else(|| "n/a".to_owned());
+            let price = m
+                .cost_per_1m_tokens
+                .map(|c| format!("${c:.2}/1M"))
+                .unwrap_or_else(|| "n/a".to_owned());
+            let params = m.param_size_badge().unwrap_or_else(|| "-".to_owned());
+            let workers = m.available_workers.unwrap_or(0);
+            prompt.push_str(&format!(
+                "- {} ({}) | {} | {} | {} | {} | {} nodes\n",
+                m.display_name(),
+                m.id,
+                kind,
+                params,
+                ctx,
+                price,
+                workers
+            ));
+        }
+        prompt.push_str("</ncx_live_models>\n");
     }
 
     if !cfg.loaded_skills.is_empty() {
@@ -1527,7 +2467,50 @@ mod tests {
                 note: "Company is Zioteria LTD".to_owned(),
             })
         );
+        assert_eq!(
+            parse_slash_command("/image futuristic graphics card"),
+            Some(SlashCommand::GenerateImage(
+                "futuristic graphics card".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_slash_command("/video neon rain in tokyo"),
+            Some(SlashCommand::GenerateVideo("neon rain in tokyo".to_owned()))
+        );
         assert_eq!(parse_slash_command("normal prompt"), None);
+    }
+
+    #[test]
+    fn detects_direct_media_intent_and_skips_svg_or_code_requests() {
+        assert_eq!(
+            detect_direct_media_intent("Generate me an image of a graphics card"),
+            Some(GeneratedMediaKind::Image)
+        );
+        assert_eq!(
+            detect_direct_media_intent("Draw a photorealistic picture of a GPU server"),
+            Some(GeneratedMediaKind::Image)
+        );
+        assert_eq!(
+            detect_direct_media_intent("Create a video of neon rain in Tokyo"),
+            Some(GeneratedMediaKind::Video)
+        );
+        // Must NOT hijack SVG, HTML, code, file editing, or informational questions.
+        assert_eq!(
+            detect_direct_media_intent("Hand-craft an SVG illustration of a graphics card"),
+            None
+        );
+        assert_eq!(
+            detect_direct_media_intent("Generate an image of a GPU and embed it in index.html"),
+            None
+        );
+        assert_eq!(
+            detect_direct_media_intent("How do I generate an image in Python?"),
+            None
+        );
+        assert_eq!(
+            detect_direct_media_intent("Compare live NCX reasoning and coding models"),
+            None
+        );
     }
 
     #[test]
