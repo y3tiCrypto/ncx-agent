@@ -346,9 +346,18 @@ pub struct AppConfig {
     /// Names of skills currently enabled for system-prompt injection.
     #[serde(default)]
     pub enabled_skills: Vec<String>,
-    /// Whether the right-hand inspector panel is open.
-    #[serde(default = "default_true")]
+    /// Whether the right-hand inspector panel is open (defaults closed for clean Antigravity startup).
+    #[serde(default)]
     pub show_inspector: bool,
+    /// When false (default), Enter sends and Shift+Enter inserts a newline. When true, Ctrl+Enter sends.
+    #[serde(default)]
+    pub send_with_ctrl_enter: bool,
+    /// Conversation IDs pinned to the top of the sidebar.
+    #[serde(default)]
+    pub pinned_conversations: Vec<Uuid>,
+    /// Recent workspace folders shown under Projects in the sidebar.
+    #[serde(default)]
+    pub recent_workspaces: Vec<PathBuf>,
 }
 
 impl Default for AppConfig {
@@ -367,7 +376,10 @@ impl Default for AppConfig {
             inference: InferenceDefaults::default(),
             trusted_workspace_skills: Vec::new(),
             enabled_skills: Vec::new(),
-            show_inspector: true,
+            show_inspector: false,
+            send_with_ctrl_enter: false,
+            pinned_conversations: Vec::new(),
+            recent_workspaces: Vec::new(),
         }
     }
 }

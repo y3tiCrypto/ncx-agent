@@ -9,7 +9,7 @@ use ncx_core::{
     AppConfig, ApprovalRequest, ConnectionProbe, ConnectionStatusSnapshot, Conversation,
     ConversationSummary, ConversationTurn, CoreEvent, McpServerSnapshot, ModelInfo, NcxRuntime,
     PlatformStatusResponse, ReceiptLookup, SkillSummary, StatsMetricsResponse, ThemeMode,
-    ToastLevel, UiCommand, UsageReport,
+    ToastLevel, UiCommand, UsageQuery, UsageReport,
 };
 
 use crate::theme::{ThemePalette, apply_theme};
@@ -21,7 +21,24 @@ pub enum ActiveTab {
     Skills,
     Mcp,
     Usage,
-    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsTab {
+    General,
+    Connection,
+    Models,
+    Security,
+    Appearance,
+    About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsagePeriodTab {
+    Days7,
+    Days30,
+    Month,
+    Range,
 }
 
 pub struct ToastItem {
@@ -71,7 +88,7 @@ impl Default for NewMcpDraft {
 }
 
 pub struct UsageUiState {
-    pub days_choice: u32,
+    pub period_tab: UsagePeriodTab,
     pub month_input: String,
     pub from_input: String,
     pub to_input: String,
@@ -93,7 +110,7 @@ impl Default for UsageUiState {
         let month_prefix = today.get(..7).unwrap_or("2026-12").to_owned();
         let day_prefix = today.get(..10).unwrap_or("2026-12-14").to_owned();
         Self {
-            days_choice: 30,
+            period_tab: UsagePeriodTab::Days30,
             month_input: month_prefix,
             from_input: day_prefix.clone(),
             to_input: day_prefix,
@@ -119,6 +136,12 @@ pub struct NcxAgentApp {
     pub palette: ThemePalette,
     pub active_tab: ActiveTab,
     pub sidebar_collapsed: bool,
+    pub show_sidebar_search: bool,
+
+    // Antigravity-style floating Settings modal state
+    pub show_settings_modal: bool,
+    pub settings_tab: SettingsTab,
+    pub settings_search: String,
 
     pub has_api_key: bool,
     pub status_snap: ConnectionStatusSnapshot,
@@ -147,6 +170,7 @@ pub struct NcxAgentApp {
     pub new_profile_name: String,
     pub new_profile_url: String,
     pub new_profile_is_on_prem: bool,
+    pub show_add_profile_form: bool,
     pub new_skill: NewSkillDraft,
     pub new_mcp: NewMcpDraft,
     pub usage_ui: UsageUiState,
@@ -177,6 +201,10 @@ impl NcxAgentApp {
             palette,
             active_tab: ActiveTab::Chat,
             sidebar_collapsed: false,
+            show_sidebar_search: false,
+            show_settings_modal: false,
+            settings_tab: SettingsTab::General,
+            settings_search: String::new(),
             has_api_key: false,
             status_snap: ConnectionStatusSnapshot::default(),
             models: Arc::from(Vec::new()),
@@ -200,6 +228,7 @@ impl NcxAgentApp {
             new_profile_name: String::new(),
             new_profile_url: "http://192.168.1.50:8080/v1".to_owned(),
             new_profile_is_on_prem: true,
+            show_add_profile_form: false,
             new_skill: NewSkillDraft::default(),
             new_mcp: NewMcpDraft::default(),
             usage_ui: UsageUiState::default(),
@@ -213,13 +242,44 @@ impl NcxAgentApp {
         }
     }
 
+    pub fn open_settings(&mut self, tab: SettingsTab) {
+        self.settings_tab = tab;
+        self.show_settings_modal = true;
+    }
+
+    pub fn open_usage_and_fetch(&mut self) {
+        self.active_tab = ActiveTab::Usage;
+        if self.usage_ui.report.is_none() && !self.usage_ui.loading_usage {
+            self.usage_ui.loading_usage = true;
+            self.send(UiCommand::FetchUsage(UsageQuery::Days(30)));
+        }
+        if self.usage_ui.stats.is_none() && !self.usage_ui.loading_stats {
+            self.usage_ui.loading_stats = true;
+            self.send(UiCommand::FetchStatsMetrics(
+                self.usage_ui.stats_timespan.clone(),
+            ));
+        }
+        if self.usage_ui.status.is_none() && !self.usage_ui.loading_status {
+            self.usage_ui.loading_status = true;
+            self.send(UiCommand::FetchPlatformStatus);
+        }
+    }
+
+    pub fn select_workspace(&mut self, folder: PathBuf) {
+        self.config.workspace_path = Some(folder.clone());
+        self.config.recent_workspaces.retain(|p| p != &folder);
+        self.config.recent_workspaces.insert(0, folder);
+        self.config.recent_workspaces.truncate(6);
+        self.send(UiCommand::SaveConfig(Box::new(self.config.clone())));
+    }
+
     pub fn push_toast(&mut self, level: ToastLevel, message: impl Into<String>) {
         self.toasts.push(ToastItem {
             level,
             message: message.into(),
             created_at: Instant::now(),
         });
-        if self.toasts.len() > 5 {
+        if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
     }
@@ -234,7 +294,7 @@ impl NcxAgentApp {
         if let Some(m) = self.models.first() {
             return m.display_name().to_owned();
         }
-        "Select Model...".to_owned()
+        "Select Model".to_owned()
     }
 
     pub fn toggle_theme(&mut self, ctx: &egui::Context) {
@@ -256,7 +316,6 @@ impl NcxAgentApp {
             self.status_snap = rt.status_snapshot();
         }
 
-        // Bound per-frame event draining so UI stays 100% responsive under bursts.
         for _ in 0..64 {
             let ev = self.runtime.as_mut().and_then(NcxRuntime::try_recv_event);
             let Some(event) = ev else {
@@ -265,7 +324,6 @@ impl NcxAgentApp {
             self.handle_event(ctx, event);
         }
 
-        // Prune expired toasts (>5s).
         let now = Instant::now();
         self.toasts
             .retain(|t| now.duration_since(t.created_at) < Duration::from_secs(5));
@@ -444,15 +502,13 @@ impl NcxAgentApp {
                 self.usage_ui.loading_status = false;
                 self.usage_ui.status = Some(res);
             }
-            CoreEvent::NavigateToTab(tab) => {
-                self.active_tab = match tab {
-                    "skills" => ActiveTab::Skills,
-                    "mcp" => ActiveTab::Mcp,
-                    "usage" => ActiveTab::Usage,
-                    "settings" => ActiveTab::Settings,
-                    _ => ActiveTab::Chat,
-                };
-            }
+            CoreEvent::NavigateToTab(tab) => match tab {
+                "skills" => self.active_tab = ActiveTab::Skills,
+                "mcp" => self.active_tab = ActiveTab::Mcp,
+                "usage" => self.open_usage_and_fetch(),
+                "settings" => self.open_settings(SettingsTab::General),
+                _ => self.active_tab = ActiveTab::Chat,
+            },
             CoreEvent::Toast { level, message } => {
                 self.push_toast(level, message);
             }
@@ -465,7 +521,8 @@ impl NcxAgentApp {
         }
         let p = &self.palette;
         egui::Area::new(egui::Id::NULL.with("ncx_toasts"))
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 56.0))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 52.0))
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
                     for toast in &self.toasts {
@@ -477,7 +534,7 @@ impl NcxAgentApp {
                         };
                         Frame::NONE
                             .fill(p.bg_elevated)
-                            .stroke(Stroke::new(1.2, stripe))
+                            .stroke(Stroke::new(1.0, stripe))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::symmetric(12, 8))
                             .show(ui, |ui| {
@@ -486,7 +543,7 @@ impl NcxAgentApp {
                                     crate::theme::status_dot(ui, stripe);
                                     ui.label(
                                         RichText::new(&toast.message)
-                                            .size(13.0)
+                                            .size(12.5)
                                             .color(p.text_primary),
                                     );
                                 });
@@ -500,16 +557,19 @@ impl NcxAgentApp {
 impl eframe::App for NcxAgentApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        if self.show_settings_modal && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_settings_modal = false;
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        // Left Navigation & Conversation Sidebar
+        // Left Navigation Rail (Antigravity matte charcoal sidebar)
         let sidebar_frame = Frame::NONE
             .fill(self.palette.bg_sidebar)
             .stroke(Stroke::new(1.0, self.palette.border_subtle))
-            .inner_margin(Margin::same(10));
+            .inner_margin(Margin::symmetric(10, 10));
 
         if self.sidebar_collapsed {
             egui::Panel::left("ncx_sidebar_mini")
@@ -521,25 +581,25 @@ impl eframe::App for NcxAgentApp {
         } else {
             egui::Panel::left("ncx_sidebar")
                 .resizable(true)
-                .default_size(270.0)
-                .min_size(220.0)
-                .max_size(360.0)
+                .default_size(252.0)
+                .min_size(216.0)
+                .max_size(340.0)
                 .frame(sidebar_frame)
                 .show(ui, |ui| {
                     views::sidebar::show_expanded(self, ui);
                 });
         }
 
-        // Right Inspector Panel (shown on Chat tab when toggled on)
+        // Optional Right Contextual Panel (closed by default for uncluttered Antigravity feel)
         if self.active_tab == ActiveTab::Chat && self.config.show_inspector {
             let insp_frame = Frame::NONE
                 .fill(self.palette.bg_sidebar)
                 .stroke(Stroke::new(1.0, self.palette.border_subtle))
-                .inner_margin(Margin::same(12));
+                .inner_margin(Margin::same(14));
             egui::Panel::right("ncx_inspector")
                 .resizable(true)
                 .default_size(280.0)
-                .min_size(220.0)
+                .min_size(230.0)
                 .max_size(380.0)
                 .frame(insp_frame)
                 .show(ui, |ui| {
@@ -547,25 +607,39 @@ impl eframe::App for NcxAgentApp {
                 });
         }
 
-        // Central Main Area
+        // Main Center Workspace
         let main_frame = Frame::NONE
             .fill(self.palette.bg_canvas)
             .inner_margin(Margin::same(0));
         egui::CentralPanel::default()
             .frame(main_frame)
             .show(ui, |ui| {
-                // Top Bar
-                views::show_top_bar(self, &ctx, ui);
+                // Minimal Antigravity Top Breadcrumb Header
+                egui::Panel::top("ncx_top_breadcrumb")
+                    .exact_size(44.0)
+                    .frame(
+                        Frame::NONE
+                            .fill(self.palette.bg_canvas)
+                            .stroke(Stroke::new(1.0, self.palette.border_subtle))
+                            .inner_margin(Margin::symmetric(16, 0)),
+                    )
+                    .show(ui, |ui| {
+                        views::show_top_bar(self, &ctx, ui);
+                    });
 
-                // Main tab content
+                // Central View Content
                 match self.active_tab {
                     ActiveTab::Chat => views::chat::show(self, ui),
                     ActiveTab::Skills => views::skills::show(self, ui),
                     ActiveTab::Mcp => views::mcp::show(self, ui),
                     ActiveTab::Usage => views::usage::show(self, ui),
-                    ActiveTab::Settings => views::settings::show(self, &ctx, ui),
                 }
             });
+
+        // Antigravity-style Two-Column Floating Settings Modal Overlay
+        if self.show_settings_modal {
+            views::settings::show_modal(self, &ctx);
+        }
 
         self.render_toasts(&ctx);
     }

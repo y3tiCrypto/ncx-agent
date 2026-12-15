@@ -7,490 +7,177 @@ use ncx_core::{
     UiCommand,
 };
 
-use crate::app::{ActiveTab, NcxAgentApp};
+use crate::app::{ActiveTab, NcxAgentApp, SettingsTab};
+use crate::icons::{Icon, draw_icon_in_rect, paint_icon};
 use crate::theme::{
-    elevated_card_frame, format_ctx_short, format_tokens_short, pill_badge, render_diff_block,
-    status_dot,
+    format_ctx_short, format_tokens_short, pill_badge, render_diff_block, status_dot,
 };
+
+const CHAT_MAX_WIDTH: f32 = 780.0;
 
 pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
     let p = app.palette;
 
-    // Reserve space cleanly at bottom for Approval Banner (if any) + Floating Composer Card.
-    let approval_height = if app.pending_approvals.is_empty() {
-        0.0
-    } else {
-        220.0
-    };
-    let composer_height = 148.0;
-    let timeline_height =
-        (ui.available_height() - composer_height - approval_height - 16.0).max(160.0);
+    // 1. TRUE BOTTOM-PINNED COMPOSER + APPROVAL DOCK (seamless Antigravity floating dock)
+    egui::Panel::bottom("ncx_composer_dock")
+        .show_separator_line(false)
+        .frame(
+            Frame::NONE
+                .fill(p.bg_canvas)
+                .inner_margin(Margin::symmetric(20, 14)),
+        )
+        .show(ui, |ui| {
+            let col_w = ui.available_width().min(CHAT_MAX_WIDTH);
+            let side_pad = ((ui.available_width() - col_w) * 0.5).max(0.0);
 
+            ui.horizontal(|ui| {
+                if side_pad > 0.0 {
+                    ui.add_space(side_pad);
+                }
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+                    render_pending_approval_card(app, ui);
+                    render_floating_composer(app, ui, col_w);
+                });
+            });
+        });
+
+    // 2. CENTERED BORDERLESS READING TIMELINE (fills all remaining vertical space above composer!)
     let mut receipt_to_lookup: Option<String> = None;
     let mut starter_prompt: Option<String> = None;
+    let mut open_conn_settings = false;
 
-    // Scrollable Conversation Timeline
-    egui::ScrollArea::vertical()
-        .id_salt("chat_timeline")
-        .max_height(timeline_height)
-        .stick_to_bottom(app.auto_scroll_chat)
+    egui::CentralPanel::default()
+        .frame(Frame::NONE.fill(p.bg_canvas).inner_margin(Margin::same(0)))
         .show(ui, |ui| {
-            Frame::NONE
-                .inner_margin(Margin::symmetric(24, 16))
+            egui::ScrollArea::vertical()
+                .id_salt("chat_timeline")
+                .stick_to_bottom(app.auto_scroll_chat)
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
+                    let avail = ui.available_width();
+                    let col_w = (avail - 40.0).clamp(360.0, CHAT_MAX_WIDTH);
+                    let side_pad = ((avail - col_w) * 0.5).max(16.0);
 
-                    if app.active_conversation.turns.is_empty() {
-                        render_empty_hero(app, ui, &mut starter_prompt);
-                    } else {
-                        for turn in &app.active_conversation.turns {
-                            match turn {
-                                ConversationTurn::User {
-                                    content,
-                                    timestamp_utc,
-                                    ..
-                                } => {
-                                    Frame::NONE
-                                        .fill(p.bg_user_bubble)
-                                        .stroke(Stroke::new(1.0, p.border_subtle))
-                                        .corner_radius(CornerRadius::same(12))
-                                        .inner_margin(Margin::same(14))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new("You")
-                                                        .size(12.5)
-                                                        .strong()
-                                                        .color(p.accent),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
-                                                        ui.label(
-                                                            RichText::new(timestamp_utc)
-                                                                .size(11.0)
-                                                                .color(p.text_muted),
-                                                        );
-                                                    },
-                                                );
-                                            });
-                                            ui.add_space(4.0);
-                                            ui.label(
-                                                RichText::new(content)
-                                                    .size(14.0)
-                                                    .color(p.text_primary),
-                                            );
-                                        });
-                                    ui.add_space(10.0);
-                                }
-                                ConversationTurn::Assistant(a) => {
-                                    Frame::NONE
-                                        .fill(p.bg_surface)
-                                        .stroke(Stroke::new(1.0, p.border_subtle))
-                                        .corner_radius(CornerRadius::same(12))
-                                        .inner_margin(Margin::same(14))
-                                        .show(ui, |ui| {
-                                            // Header: NCX-Agent + exact model pill used for this turn
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new("NCX-Agent")
-                                                        .size(12.5)
-                                                        .strong()
-                                                        .color(p.text_primary),
-                                                );
-                                                pill_badge(
-                                                    ui,
-                                                    a.model_id.as_ref(),
-                                                    p.accent_soft,
-                                                    p.accent,
-                                                );
-                                                if a.interrupted {
-                                                    pill_badge(
-                                                        ui,
-                                                        "Stopped",
-                                                        p.bg_elevated,
-                                                        p.warning,
-                                                    );
-                                                }
-                                            });
-                                            ui.add_space(6.0);
+                    ui.add_space(20.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(side_pad);
+                        ui.vertical(|ui| {
+                            ui.set_width(col_w);
 
-                                            // Collapsible Reasoning / Thought Process block
-                                            if !a.reasoning.is_empty() {
-                                                egui::CollapsingHeader::new(
-                                                    RichText::new("Thought Process")
-                                                        .size(12.5)
-                                                        .strong()
-                                                        .color(p.text_secondary),
-                                                )
-                                                .id_salt(("reason", a.id))
-                                                .default_open(false)
-                                                .show(ui, |ui| {
-                                                    Frame::NONE
-                                                        .fill(p.bg_code)
-                                                        .corner_radius(CornerRadius::same(8))
-                                                        .inner_margin(Margin::same(10))
-                                                        .show(ui, |ui| {
-                                                            ui.label(
-                                                                RichText::new(&a.reasoning)
-                                                                    .size(12.5)
-                                                                    .color(p.text_secondary),
-                                                            );
-                                                        });
-                                                });
-                                                ui.add_space(6.0);
-                                            }
-
-                                            // Tool Invocation Cards
-                                            for inv in &a.tool_invocations {
-                                                let (status_str, status_col) = match inv.status {
-                                                    ToolStatus::PendingApproval => {
-                                                        ("Awaiting Approval", p.warning)
-                                                    }
-                                                    ToolStatus::Running => ("Running...", p.accent),
-                                                    ToolStatus::Succeeded => ("Done", p.success),
-                                                    ToolStatus::Rejected => ("Rejected", p.warning),
-                                                    ToolStatus::Failed => ("Failed", p.danger),
-                                                };
-                                                Frame::NONE
-                                                    .fill(p.bg_elevated)
-                                                    .stroke(Stroke::new(1.0, p.border_subtle))
-                                                    .corner_radius(CornerRadius::same(8))
-                                                    .inner_margin(Margin::same(10))
-                                                    .show(ui, |ui| {
-                                                        ui.horizontal(|ui| {
-                                                            status_dot(ui, status_col);
-                                                            ui.label(
-                                                                RichText::new(&inv.tool_name)
-                                                                    .monospace()
-                                                                    .strong()
-                                                                    .size(12.5)
-                                                                    .color(p.text_primary),
-                                                            );
-                                                            pill_badge(
-                                                                ui,
-                                                                &inv.source_label,
-                                                                p.bg_surface,
-                                                                p.text_muted,
-                                                            );
-                                                            pill_badge(
-                                                                ui,
-                                                                status_str,
-                                                                p.bg_surface,
-                                                                status_col,
-                                                            );
-                                                            if inv.duration_ms > 0 {
-                                                                ui.label(
-                                                                    RichText::new(format!(
-                                                                        "{}ms",
-                                                                        inv.duration_ms
-                                                                    ))
-                                                                    .size(11.0)
-                                                                    .color(p.text_muted),
-                                                                );
-                                                            }
-                                                        });
-
-                                                        if let Some(diff) = &inv.diff_preview
-                                                            && !diff.is_empty()
-                                                        {
-                                                            ui.add_space(4.0);
-                                                            render_diff_block(ui, &p, diff);
-                                                        }
-
-                                                        if !inv.output.is_empty() {
-                                                            egui::CollapsingHeader::new(
-                                                                RichText::new("Tool Output")
-                                                                    .size(11.5)
-                                                                    .color(p.text_muted),
-                                                            )
-                                                            .id_salt(("tool_out", a.id, &inv.call_id))
-                                                            .default_open(false)
-                                                            .show(ui, |ui| {
-                                                                Frame::NONE
-                                                                    .fill(p.bg_code)
-                                                                    .corner_radius(CornerRadius::same(6))
-                                                                    .inner_margin(Margin::same(8))
-                                                                    .show(ui, |ui| {
-                                                                        let preview: String = inv
-                                                                            .output
-                                                                            .chars()
-                                                                            .take(4000)
-                                                                            .collect();
-                                                                        ui.label(
-                                                                            RichText::new(preview)
-                                                                                .monospace()
-                                                                                .size(11.5)
-                                                                                .color(p.text_secondary),
-                                                                        );
-                                                                    });
-                                                            });
-                                                        }
-                                                    });
-                                                ui.add_space(6.0);
-                                            }
-
-                                            // Streaming Markdown Body (zero network fetch!)
-                                            if !a.content.is_empty() {
-                                                ui.push_id(("md", a.id), |ui| {
-                                                    CommonMarkViewer::new().show(
-                                                        ui,
-                                                        &mut app.markdown_cache,
-                                                        &a.content,
-                                                    );
-                                                });
-                                            } else if app.status_snap.is_streaming {
-                                                ui.label(
-                                                    RichText::new("Thinking & streaming from NCX...")
-                                                        .italics()
-                                                        .color(p.text_muted),
-                                                );
-                                            }
-
-                                            // Footer: Token & Cost Receipt Strip
-                                            if a.usage.is_some() || a.meta.is_some() {
-                                                ui.add_space(6.0);
-                                                ui.horizontal_wrapped(|ui| {
-                                                    if let Some(u) = &a.usage {
-                                                        ui.label(
-                                                            RichText::new(format!(
-                                                                "Tokens: {} in / {} out ({} total)",
-                                                                format_tokens_short(u.prompt_tokens),
-                                                                format_tokens_short(
-                                                                    u.completion_tokens
-                                                                ),
-                                                                format_tokens_short(u.total_tokens),
-                                                            ))
-                                                            .size(11.0)
-                                                            .color(p.text_muted),
-                                                        );
-                                                    }
-                                                    let cost = a
-                                                        .usage
-                                                        .as_ref()
-                                                        .and_then(|u| u.cost_usd)
-                                                        .or_else(|| {
-                                                            a.meta.as_ref().and_then(|m| m.cost_usd)
-                                                        });
-                                                    if let Some(c) = cost {
-                                                        pill_badge(
-                                                            ui,
-                                                            &format!("${c:.4}"),
-                                                            p.bg_elevated,
-                                                            p.success,
-                                                        );
-                                                    }
-                                                    if let Some(meta) = &a.meta
-                                                        && !meta.request_id.is_empty()
-                                                        && ui
-                                                            .small_button(format!(
-                                                                "Verify Receipt ({})",
-                                                                meta.request_id
-                                                                    .chars()
-                                                                    .take(18)
-                                                                    .collect::<String>()
-                                                            ))
-                                                            .on_hover_text(
-                                                                "Verify exact billing status via GET /v1/usage?request_id=...",
-                                                            )
-                                                            .clicked()
-                                                    {
-                                                        receipt_to_lookup =
-                                                            Some(meta.request_id.clone());
-                                                    }
-                                                });
-                                            }
-                                        });
-                                    ui.add_space(10.0);
-                                }
-                                ConversationTurn::SystemNotice { content, .. } => {
-                                    Frame::NONE
-                                        .fill(p.bg_elevated)
-                                        .stroke(Stroke::new(1.0, p.border_subtle))
-                                        .corner_radius(CornerRadius::same(8))
-                                        .inner_margin(Margin::symmetric(12, 8))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(content)
-                                                    .size(12.5)
-                                                    .color(p.text_secondary),
-                                            );
-                                        });
-                                    ui.add_space(8.0);
-                                }
+                            if app.active_conversation.turns.is_empty() {
+                                render_empty_hero(
+                                    app,
+                                    ui,
+                                    col_w,
+                                    &mut starter_prompt,
+                                    &mut open_conn_settings,
+                                );
+                            } else {
+                                render_turns(app, ui, &mut receipt_to_lookup);
                             }
-                        }
-                    }
+                        });
+                    });
+                    ui.add_space(24.0);
                 });
         });
 
     app.auto_scroll_chat = false;
 
+    if open_conn_settings {
+        app.open_settings(SettingsTab::Connection);
+    }
     if let Some(req_id) = receipt_to_lookup {
         app.usage_ui.receipt_input = req_id.clone();
         app.usage_ui.loading_receipt = true;
         app.active_tab = ActiveTab::Usage;
         app.send(UiCommand::LookupReceipt(req_id));
     }
-
     if let Some(prompt) = starter_prompt {
-        app.active_conversation.push_user(prompt.clone());
+        if !prompt.starts_with('/') {
+            app.active_conversation.push_user(prompt.clone());
+        }
+        app.auto_scroll_chat = true;
         app.send(UiCommand::SendPrompt(prompt));
     }
 
-    // Interactive Security Approval Banner (renders above composer whenever a tool needs approval)
-    if let Some(req) = app.pending_approvals.first().cloned() {
-        let border_col = match req.risk {
-            RiskLevel::HighRisk => p.danger,
-            RiskLevel::Standard => p.warning,
-            RiskLevel::ReadOnly => p.accent,
-        };
-        Frame::NONE
-            .inner_margin(Margin::symmetric(20, 4))
-            .show(ui, |ui| {
-                Frame::NONE
-                    .fill(p.bg_elevated)
-                    .stroke(Stroke::new(1.5, border_col))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            pill_badge(ui, req.risk.label(), p.bg_surface, border_col);
-                            ui.label(
-                                RichText::new(&req.summary)
-                                    .strong()
-                                    .size(13.5)
-                                    .color(p.text_primary),
-                            );
-                            pill_badge(ui, &req.source_label, p.bg_surface, p.text_secondary);
-                        });
-
-                        for w in &req.warnings {
-                            ui.label(
-                                RichText::new(format!("Warning: {w}"))
-                                    .size(12.0)
-                                    .color(p.danger),
-                            );
-                        }
-
-                        ui.add_space(4.0);
-                        if req.is_diff {
-                            render_diff_block(ui, &p, &req.preview);
-                        } else {
-                            Frame::NONE
-                                .fill(p.bg_code)
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::same(8))
-                                .show(ui, |ui| {
-                                    egui::ScrollArea::vertical()
-                                        .max_height(80.0)
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(&req.preview)
-                                                    .monospace()
-                                                    .size(12.0)
-                                                    .color(p.text_primary),
-                                            );
-                                        });
-                                });
-                        }
-
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            let approve_btn = egui::Button::new(
-                                RichText::new("Approve Once").strong().color(Color32::WHITE),
-                            )
-                            .fill(p.success);
-                            if ui.add(approve_btn).clicked() {
-                                app.pending_approvals.remove(0);
-                                app.send(UiCommand::ResolveApproval {
-                                    request_id: req.id,
-                                    decision: ApprovalDecision::ApproveOnce,
-                                });
-                            }
-
-                            if req.risk != RiskLevel::HighRisk
-                                && req.tool_name != "run_command"
-                                && ui.button("Allow Tool for Session").clicked()
-                            {
-                                app.pending_approvals.remove(0);
-                                app.send(UiCommand::ResolveApproval {
-                                    request_id: req.id,
-                                    decision: ApprovalDecision::ApproveSession,
-                                });
-                            }
-
-                            let reject_btn = egui::Button::new(
-                                RichText::new("Reject").strong().color(Color32::WHITE),
-                            )
-                            .fill(p.danger);
-                            if ui.add(reject_btn).clicked() {
-                                app.pending_approvals.remove(0);
-                                app.send(UiCommand::ResolveApproval {
-                                    request_id: req.id,
-                                    decision: ApprovalDecision::Reject(
-                                        "Denied by user in UI".to_owned(),
-                                    ),
-                                });
-                            }
-                        });
-                    });
-            });
-    }
-
-    // Floating Antigravity Composer Card
-    render_composer(app, ui);
+    render_model_picker_modal(app, ui.ctx());
 }
 
-fn render_empty_hero(app: &NcxAgentApp, ui: &mut Ui, starter_prompt: &mut Option<String>) {
+fn render_empty_hero(
+    app: &NcxAgentApp,
+    ui: &mut Ui,
+    col_w: f32,
+    starter_prompt: &mut Option<String>,
+    open_conn_settings: &mut bool,
+) {
     let p = app.palette;
-    ui.add_space(28.0);
+    ui.add_space(56.0);
     ui.vertical_centered(|ui| {
         if let Some(tex) = &app.app_icon_tex {
-            ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(64.0, 64.0)));
-            ui.add_space(8.0);
+            ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(52.0, 52.0)));
+            ui.add_space(12.0);
         }
         ui.label(
-            RichText::new("NCX-Agent")
-                .size(26.0)
+            RichText::new("What would you like to build?")
+                .size(22.0)
                 .strong()
                 .color(p.text_primary),
         );
         ui.add_space(4.0);
         ui.label(
-            RichText::new(
-                "Pure-Rust AI Agent Harness • NCX Cloud & On-Prem • Skills • MCP • Zero-Trust Approvals",
-            )
-            .size(13.5)
-            .color(p.text_secondary),
+            RichText::new("Pure-Rust AI Agent Harness connected directly to NuCompute Exchange")
+                .size(13.0)
+                .color(p.text_muted),
         );
-        ui.add_space(16.0);
+        ui.add_space(20.0);
 
         if !app.has_api_key && app.status_snap.is_cloud {
             Frame::NONE
-                .fill(p.bg_elevated)
-                .stroke(Stroke::new(1.0, p.warning))
+                .fill(p.bg_surface)
+                .stroke(Stroke::new(1.0, p.border_strong))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "No NCX API key stored yet for your active Cloud profile. Open Settings to save your key in the OS Credential Manager (or switch to an On-Prem profile).",
-                        )
-                        .size(12.5)
-                        .color(p.warning),
-                    );
+                    ui.set_max_width(col_w);
+                    ui.horizontal(|ui| {
+                        status_dot(ui, p.warning);
+                        ui.label(
+                            RichText::new(
+                                "Connect an NCX API key in OS Credential Manager (or switch to On-Prem).",
+                            )
+                            .size(12.5)
+                            .color(p.text_secondary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let btn = egui::Button::new(
+                                RichText::new("Configure").size(12.0).color(p.text_primary),
+                            )
+                            .fill(p.bg_active_row)
+                            .corner_radius(CornerRadius::same(7));
+                            if ui.add(btn).clicked() {
+                                *open_conn_settings = true;
+                            }
+                        });
+                    });
                 });
-            ui.add_space(12.0);
+            ui.add_space(16.0);
         }
 
+        // Clean horizontal subtle starter chips
         ui.horizontal_wrapped(|ui| {
             for prompt in [
-                "Inspect this workspace and summarize the architecture",
-                "/plan Outline safe refactoring steps for this repo",
-                "Explain how NCX speculative decoding and num_ctx scaling work",
+                "Inspect this workspace and map the architecture",
+                "/plan Outline safe refactoring steps",
+                "Compare live NCX reasoning and coding models",
             ] {
-                if ui.button(prompt).clicked() {
+                let chip = egui::Button::new(
+                    RichText::new(prompt).size(12.5).color(p.text_secondary),
+                )
+                .fill(p.bg_surface)
+                .stroke(Stroke::new(1.0, p.border_subtle))
+                .corner_radius(CornerRadius::same(18));
+                if ui.add(chip).clicked() {
                     *starter_prompt = Some(prompt.to_owned());
                 }
             }
@@ -498,76 +185,541 @@ fn render_empty_hero(app: &NcxAgentApp, ui: &mut Ui, starter_prompt: &mut Option
     });
 }
 
-fn render_composer(app: &mut NcxAgentApp, ui: &mut Ui) {
+fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Option<String>) {
+    let p = app.palette;
+    let is_streaming = app.status_snap.is_streaming;
+
+    for turn in &app.active_conversation.turns {
+        match turn {
+            ConversationTurn::User { content, .. } => {
+                // Antigravity subtle rounded user prompt card (no bright blue tint)
+                Frame::NONE
+                    .fill(p.bg_user_bubble)
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 28.0).max(120.0));
+                        ui.label(RichText::new(content).size(13.5).color(p.text_primary));
+                    });
+                ui.add_space(16.0);
+            }
+            ConversationTurn::Assistant(a) => {
+                // Antigravity borderless assistant flow directly on deep canvas!
+                if !a.reasoning.is_empty() {
+                    egui::CollapsingHeader::new(
+                        RichText::new("Thought Process")
+                            .size(12.0)
+                            .color(p.text_muted),
+                    )
+                    .id_salt(("reason", a.id))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        Frame::NONE
+                            .fill(p.bg_surface)
+                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&a.reasoning)
+                                        .size(12.5)
+                                        .color(p.text_secondary),
+                                );
+                            });
+                    });
+                    ui.add_space(6.0);
+                }
+
+                // Compact hairline tool cards
+                for inv in &a.tool_invocations {
+                    let (status_str, status_col) = match inv.status {
+                        ToolStatus::PendingApproval => ("Approval Needed", p.warning),
+                        ToolStatus::Running => ("Running", p.accent),
+                        ToolStatus::Succeeded => ("Completed", p.success),
+                        ToolStatus::Rejected => ("Rejected", p.warning),
+                        ToolStatus::Failed => ("Failed", p.danger),
+                    };
+                    Frame::NONE
+                        .fill(p.bg_surface)
+                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 24.0).max(120.0));
+                            ui.horizontal(|ui| {
+                                status_dot(ui, status_col);
+                                ui.label(
+                                    RichText::new(&inv.tool_name)
+                                        .monospace()
+                                        .size(12.5)
+                                        .color(p.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(&inv.source_label)
+                                        .size(11.5)
+                                        .color(p.text_muted),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if inv.duration_ms > 0 {
+                                            ui.label(
+                                                RichText::new(format!("{}ms", inv.duration_ms))
+                                                    .size(11.0)
+                                                    .color(p.text_muted),
+                                            );
+                                        }
+                                        ui.label(
+                                            RichText::new(status_str).size(11.5).color(status_col),
+                                        );
+                                    },
+                                );
+                            });
+
+                            if let Some(diff) = &inv.diff_preview
+                                && !diff.is_empty()
+                            {
+                                ui.add_space(6.0);
+                                render_diff_block(ui, &p, diff);
+                            }
+
+                            if !inv.output.is_empty() {
+                                egui::CollapsingHeader::new(
+                                    RichText::new("Output").size(11.5).color(p.text_muted),
+                                )
+                                .id_salt(("tool_out", a.id, &inv.call_id))
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    Frame::NONE
+                                        .fill(p.bg_code)
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::same(8))
+                                        .show(ui, |ui| {
+                                            let preview: String =
+                                                inv.output.chars().take(4000).collect();
+                                            ui.label(
+                                                RichText::new(preview)
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(p.text_secondary),
+                                            );
+                                        });
+                                });
+                            }
+                        });
+                    ui.add_space(8.0);
+                }
+
+                // Assistant Markdown directly on canvas
+                if !a.content.is_empty() {
+                    ui.push_id(("md", a.id), |ui| {
+                        CommonMarkViewer::new().show(ui, &mut app.markdown_cache, &a.content);
+                    });
+                } else if is_streaming {
+                    ui.horizontal(|ui| {
+                        status_dot(ui, p.accent);
+                        ui.label(
+                            RichText::new("Streaming response from NCX...")
+                                .size(12.5)
+                                .color(p.text_muted),
+                        );
+                    });
+                }
+
+                // Quiet Antigravity metadata footer line
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let short_model = a.model_id.rsplit('/').next().unwrap_or(&a.model_id);
+                    ui.label(RichText::new(short_model).size(11.0).color(p.text_muted));
+                    if a.interrupted {
+                        ui.label(RichText::new("· Stopped").size(11.0).color(p.warning));
+                    }
+                    if let Some(u) = &a.usage {
+                        ui.label(
+                            RichText::new(format!("· {} tok", format_tokens_short(u.total_tokens)))
+                                .size(11.0)
+                                .color(p.text_muted),
+                        );
+                    }
+                    let cost = a
+                        .usage
+                        .as_ref()
+                        .and_then(|u| u.cost_usd)
+                        .or_else(|| a.meta.as_ref().and_then(|m| m.cost_usd));
+                    if let Some(c) = cost {
+                        ui.label(
+                            RichText::new(format!("· ${c:.4}"))
+                                .size(11.0)
+                                .color(p.success),
+                        );
+                    }
+                    if let Some(meta) = &a.meta
+                        && !meta.request_id.is_empty()
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("· Receipt").size(11.0).color(p.text_muted),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Verify billing via GET /v1/usage?request_id=...")
+                            .clicked()
+                    {
+                        *receipt_to_lookup = Some(meta.request_id.clone());
+                    }
+                });
+                ui.add_space(18.0);
+            }
+            ConversationTurn::SystemNotice { content, .. } => {
+                Frame::NONE
+                    .fill(p.bg_surface)
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(content).size(12.0).color(p.text_secondary));
+                    });
+                ui.add_space(10.0);
+            }
+        }
+    }
+}
+
+fn render_pending_approval_card(app: &mut NcxAgentApp, ui: &mut Ui) {
+    let Some(req) = app.pending_approvals.first().cloned() else {
+        return;
+    };
+    let p = app.palette;
+    let border_col = match req.risk {
+        RiskLevel::HighRisk => p.danger,
+        RiskLevel::Standard => p.warning,
+        RiskLevel::ReadOnly => p.accent,
+    };
+
+    Frame::NONE
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.2, border_col))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 24.0).max(160.0));
+            ui.horizontal(|ui| {
+                pill_badge(ui, req.risk.label(), p.bg_elevated, border_col);
+                ui.label(
+                    RichText::new(&req.summary)
+                        .strong()
+                        .size(13.0)
+                        .color(p.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(&req.source_label)
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                });
+            });
+
+            for w in &req.warnings {
+                ui.label(
+                    RichText::new(format!("Warning: {w}"))
+                        .size(12.0)
+                        .color(p.danger),
+                );
+            }
+
+            ui.add_space(6.0);
+            if req.is_diff {
+                render_diff_block(ui, &p, &req.preview);
+            } else {
+                Frame::NONE
+                    .fill(p.bg_code)
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(88.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&req.preview)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(p.text_primary),
+                                );
+                            });
+                    });
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let approve_btn = egui::Button::new(
+                    RichText::new("Approve Once")
+                        .size(12.5)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(p.accent)
+                .corner_radius(CornerRadius::same(8));
+                if ui.add(approve_btn).clicked() {
+                    app.pending_approvals.remove(0);
+                    app.send(UiCommand::ResolveApproval {
+                        request_id: req.id,
+                        decision: ApprovalDecision::ApproveOnce,
+                    });
+                }
+
+                if req.risk != RiskLevel::HighRisk && req.tool_name != "run_command" {
+                    let sess_btn = egui::Button::new(
+                        RichText::new("Allow for Session")
+                            .size(12.5)
+                            .color(p.text_primary),
+                    )
+                    .fill(p.bg_elevated)
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(CornerRadius::same(8));
+                    if ui.add(sess_btn).clicked() {
+                        app.pending_approvals.remove(0);
+                        app.send(UiCommand::ResolveApproval {
+                            request_id: req.id,
+                            decision: ApprovalDecision::ApproveSession,
+                        });
+                    }
+                }
+
+                let reject_btn =
+                    egui::Button::new(RichText::new("Reject").size(12.5).color(p.danger))
+                        .fill(p.bg_elevated)
+                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .corner_radius(CornerRadius::same(8));
+                if ui.add(reject_btn).clicked() {
+                    app.pending_approvals.remove(0);
+                    app.send(UiCommand::ResolveApproval {
+                        request_id: req.id,
+                        decision: ApprovalDecision::Reject("Denied by user".to_owned()),
+                    });
+                }
+            });
+        });
+
+    ui.add_space(8.0);
+}
+
+fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
     let p = app.palette;
     let is_streaming = app.status_snap.is_streaming;
 
     Frame::NONE
-        .inner_margin(Margin::symmetric(20, 8))
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.0, p.border_strong))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
-            elevated_card_frame(&p).show(ui, |ui| {
-                // Slash command quick hint when user types `/`
-                if app.composer_text.starts_with('/') {
-                    ui.label(
-                        RichText::new(
-                            "Slash commands: /agent • /plan • /chat • /model <name> • /compact • /clear • /skills • /mcp • /stats",
-                        )
-                        .size(11.5)
-                        .color(p.accent),
+            ui.set_width((col_w - 28.0).max(200.0));
+
+            if app.composer_text.starts_with('/') {
+                ui.label(
+                    RichText::new(
+                        "/agent  /plan  /chat  /model <name>  /compact  /clear  /skills  /mcp  /stats",
+                    )
+                    .size(11.5)
+                    .color(p.accent),
+                );
+                ui.add_space(2.0);
+            }
+
+            let send_hotkey = ui.input(|i| {
+                if app.config.send_with_ctrl_enter {
+                    i.key_pressed(egui::Key::Enter) && (i.modifiers.ctrl || i.modifiers.command)
+                } else {
+                    i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                }
+            });
+
+            let hint = if app.config.send_with_ctrl_enter {
+                "Ask anything, / for actions (Ctrl+Enter to send)"
+            } else {
+                "Ask anything, / for actions"
+            };
+
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut app.composer_text)
+                    .hint_text(hint)
+                    .desired_rows(2)
+                    .desired_width(ui.available_width())
+                    .frame(Frame::NONE),
+            );
+
+            let mut trigger_send = false;
+            if resp.has_focus() && send_hotkey && !is_streaming {
+                if !app.config.send_with_ctrl_enter {
+                    while app.composer_text.ends_with('\n') || app.composer_text.ends_with('\r') {
+                        app.composer_text.pop();
+                    }
+                }
+                if !app.composer_text.trim().is_empty() {
+                    trigger_send = true;
+                }
+            }
+
+            ui.add_space(8.0);
+
+            // Antigravity Bottom Composer Control Strip:
+            // Left: [+]  [✦ Model Name ⌄]   |   Right: [Think ⌄]  [Mode ⌄]  [(↑) Send / (■ Stop)]
+            ui.horizontal(|ui| {
+                // Quick '+' workspace folder button
+                let (plus_rect, plus_resp) =
+                    ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+                if plus_resp.hovered() {
+                    ui.painter().rect_filled(plus_rect, 13.0, p.bg_hover);
+                }
+                draw_icon_in_rect(
+                    ui.painter(),
+                    egui::Rect::from_center_size(plus_rect.center(), egui::vec2(13.0, 13.0)),
+                    Icon::Plus,
+                    p.text_secondary,
+                );
+                if plus_resp
+                    .on_hover_text("Open workspace project folder")
+                    .clicked()
+                    && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                {
+                    app.select_workspace(folder);
+                }
+
+                // Clean Antigravity Model Picker Pill (`✦ Model Name ⌄` — pure vector icons, ZERO `▯`!)
+                let model_text = app.selected_model_display();
+                let model_resp = Frame::NONE
+                    .fill(if app.show_model_picker {
+                        p.bg_active_row
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            paint_icon(ui, Icon::Sparkle, 13.0, p.accent);
+                            ui.label(
+                                RichText::new(&model_text)
+                                    .size(12.5)
+                                    .color(p.text_primary),
+                            );
+                            paint_icon(ui, Icon::ChevronDown, 11.0, p.text_muted);
+                        });
+                    })
+                    .response;
+                let model_click = ui.interact(
+                    model_resp.rect,
+                    ui.make_persistent_id("composer_model_pill"),
+                    egui::Sense::click(),
+                );
+                if model_click.hovered() && !app.show_model_picker {
+                    ui.painter().rect_stroke(
+                        model_resp.rect,
+                        8.0,
+                        Stroke::new(1.0, p.border_subtle),
+                        egui::StrokeKind::Inside,
                     );
                 }
-
-                let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-
-                let text_edit = egui::TextEdit::multiline(&mut app.composer_text)
-                    .hint_text("Ask NCX-Agent anything, or type / for commands... (Enter to send, Shift+Enter for newline)")
-                    .desired_rows(3)
-                    .desired_width(ui.available_width())
-                    .frame(Frame::NONE);
-                let resp = ui.add(text_edit);
-
-                let mut trigger_send = false;
-                if resp.has_focus() && enter_pressed && !is_streaming {
-                    // Trim the newline inserted by Enter.
-                    if app.composer_text.ends_with('\n') {
-                        app.composer_text.pop();
-                    }
-                    if app.composer_text.ends_with('\r') {
-                        app.composer_text.pop();
-                    }
-                    if !app.composer_text.trim().is_empty() {
-                        trigger_send = true;
-                    }
+                if model_click
+                    .on_hover_text("Switch NCX model on the fly")
+                    .clicked()
+                {
+                    app.show_model_picker = !app.show_model_picker;
                 }
 
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                // Bottom Control Strip: Live Model Picker • Reasoning • Agent Mode • Send/Stop
-                ui.horizontal(|ui| {
-                    // On-the-Fly Model Picker Pill (Antigravity-style!)
-                    let model_label = format!("Model: {} ▾", app.selected_model_display());
-                    let model_btn = egui::Button::new(
-                        RichText::new(model_label)
-                            .size(12.5)
-                            .strong()
-                            .color(p.accent),
-                    )
-                    .fill(p.accent_soft)
-                    .corner_radius(CornerRadius::same(14));
-                    if ui.add(model_btn).clicked() {
-                        app.show_model_picker = !app.show_model_picker;
+                // Right-aligned controls: Send/Stop circle + Mode + Think
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if is_streaming {
+                        // Antigravity signature red Stop pill with square icon
+                        let (stop_rect, stop_resp) =
+                            ui.allocate_exact_size(egui::vec2(68.0, 28.0), egui::Sense::click());
+                        ui.painter()
+                            .rect_filled(stop_rect, CornerRadius::same(14), p.danger);
+                        draw_icon_in_rect(
+                            ui.painter(),
+                            egui::Rect::from_center_size(
+                                egui::pos2(stop_rect.left() + 18.0, stop_rect.center().y),
+                                egui::vec2(10.0, 10.0),
+                            ),
+                            Icon::StopSquare,
+                            Color32::WHITE,
+                        );
+                        ui.painter().text(
+                            egui::pos2(stop_rect.left() + 30.0, stop_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "Stop",
+                            egui::FontId::proportional(12.5),
+                            Color32::WHITE,
+                        );
+                        if stop_resp.on_hover_text("Stop streaming").clicked() {
+                            app.send(UiCommand::CancelActiveTurn);
+                        }
+                    } else {
+                        // Antigravity signature circular electric-blue Up-Arrow Send button!
+                        let can_send = !app.composer_text.trim().is_empty();
+                        let (btn_rect, send_resp) =
+                            ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+                        let circle_fill = if can_send {
+                            p.accent
+                        } else {
+                            p.bg_active_row
+                        };
+                        ui.painter()
+                            .circle_filled(btn_rect.center(), 14.0, circle_fill);
+                        draw_icon_in_rect(
+                            ui.painter(),
+                            egui::Rect::from_center_size(btn_rect.center(), egui::vec2(13.0, 13.0)),
+                            Icon::ArrowUp,
+                            if can_send {
+                                Color32::WHITE
+                            } else {
+                                p.text_muted
+                            },
+                        );
+                        if send_resp.on_hover_text("Send message").clicked() && can_send {
+                            trigger_send = true;
+                        }
                     }
 
-                    // Reasoning Effort Selector
-                    let mut reasoning_changed = false;
-                    egui::ComboBox::from_id_salt("composer_reasoning")
-                        .selected_text(format!(
-                            "Think: {}",
-                            app.config.inference.reasoning_effort.label()
-                        ))
-                        .width(115.0)
+                    // Agent Mode compact selector
+                    let mut mode_changed = false;
+                    egui::ComboBox::from_id_salt("composer_mode_clean")
+                        .selected_text(
+                            RichText::new(app.config.agent_mode.label())
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        )
+                        .width(108.0)
+                        .show_ui(ui, |ui| {
+                            for mode in [AgentMode::Agent, AgentMode::Plan, AgentMode::Chat] {
+                                if ui
+                                    .selectable_value(&mut app.config.agent_mode, mode, mode.label())
+                                    .changed()
+                                {
+                                    mode_changed = true;
+                                }
+                            }
+                        });
+                    if mode_changed {
+                        app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
+                    }
+
+                    // Reasoning effort compact selector
+                    let mut think_changed = false;
+                    egui::ComboBox::from_id_salt("composer_think_clean")
+                        .selected_text(
+                            RichText::new(format!(
+                                "Think: {}",
+                                app.config.inference.reasoning_effort.label()
+                            ))
+                            .size(12.0)
+                            .color(p.text_secondary),
+                        )
+                        .width(102.0)
                         .show_ui(ui, |ui| {
                             for effort in [
                                 ReasoningEffort::Auto,
@@ -584,100 +736,76 @@ fn render_composer(app: &mut NcxAgentApp, ui: &mut Ui) {
                                     )
                                     .changed()
                                 {
-                                    reasoning_changed = true;
+                                    think_changed = true;
                                 }
                             }
                         });
-                    if reasoning_changed {
+                    if think_changed {
                         app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
                     }
-
-                    // Agent Mode Selector
-                    let mut mode_changed = false;
-                    egui::ComboBox::from_id_salt("composer_mode")
-                        .selected_text(app.config.agent_mode.label())
-                        .width(130.0)
-                        .show_ui(ui, |ui| {
-                            for mode in [AgentMode::Agent, AgentMode::Plan, AgentMode::Chat] {
-                                if ui
-                                    .selectable_value(&mut app.config.agent_mode, mode, mode.label())
-                                    .changed()
-                                {
-                                    mode_changed = true;
-                                }
-                            }
-                        });
-                    if mode_changed {
-                        app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
-                    }
-
-                    // Right-aligned Send / Stop button
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if is_streaming {
-                            let stop_btn = egui::Button::new(
-                                RichText::new("Stop").strong().color(Color32::WHITE),
-                            )
-                            .fill(p.danger)
-                            .corner_radius(CornerRadius::same(14));
-                            if ui.add(stop_btn).clicked() {
-                                app.send(UiCommand::CancelActiveTurn);
-                            }
-                        } else {
-                            let send_btn = egui::Button::new(
-                                RichText::new("Send").strong().color(Color32::WHITE),
-                            )
-                            .fill(p.accent)
-                            .corner_radius(CornerRadius::same(14));
-                            if ui.add(send_btn).clicked() && !app.composer_text.trim().is_empty() {
-                                trigger_send = true;
-                            }
-                        }
-                    });
                 });
+            });
 
-                if trigger_send {
-                    let prompt = std::mem::take(&mut app.composer_text);
-                    let trimmed = prompt.trim().to_owned();
-                    if !trimmed.is_empty() {
-                        if !trimmed.starts_with('/') {
-                            app.active_conversation.push_user(trimmed.clone());
-                            app.auto_scroll_chat = true;
-                        }
-                        app.send(UiCommand::SendPrompt(trimmed));
+            if trigger_send {
+                let prompt = std::mem::take(&mut app.composer_text);
+                let trimmed = prompt.trim().to_owned();
+                if !trimmed.is_empty() {
+                    if !trimmed.starts_with('/') {
+                        app.active_conversation.push_user(trimmed.clone());
+                        app.auto_scroll_chat = true;
                     }
+                    app.send(UiCommand::SendPrompt(trimmed));
+                }
+            }
+        });
+}
+
+fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
+    if !app.show_model_picker {
+        return;
+    }
+    let p = app.palette;
+    let mut open = app.show_model_picker;
+    let mut chosen_model: Option<Arc<str>> = None;
+    let mut trigger_refresh = false;
+
+    egui::Window::new("Select NCX Model")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_size([540.0, 440.0])
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                Frame::NONE
+                    .fill(p.bg_code)
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            paint_icon(ui, Icon::Search, 13.0, p.text_muted);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut app.model_search)
+                                    .hint_text("Search live NCX models...")
+                                    .frame(Frame::NONE)
+                                    .desired_width(ui.available_width() - 96.0),
+                            );
+                        });
+                    });
+                if ui.button("Refresh").clicked() {
+                    trigger_refresh = true;
                 }
             });
-        });
+            ui.add_space(8.0);
 
-    // Floating Searchable Model Picker Window (On-the-Fly Model Switching!)
-    if app.show_model_picker {
-        let mut open = app.show_model_picker;
-        let mut chosen_model: Option<Arc<str>> = None;
-        let mut trigger_refresh = false;
-
-        egui::Window::new("Select NCX Model (Live Catalog)")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_size([520.0, 420.0])
-            .show(ui.ctx(), |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.model_search)
-                            .hint_text("Search live NCX models (e.g. Qwen, DeepSeek, Nemotron, Tinfield)...")
-                            .desired_width(ui.available_width() - 84.0),
-                    );
-                    if ui.button("Refresh").clicked() {
-                        trigger_refresh = true;
-                    }
-                });
-                ui.add_space(6.0);
-
-                let q = app.model_search.to_ascii_lowercase();
-                egui::ScrollArea::vertical().show(ui, |ui| {
+            let q = app.model_search.to_ascii_lowercase();
+            egui::ScrollArea::vertical()
+                .id_salt("model_picker_scroll")
+                .show(ui, |ui| {
                     if app.models.is_empty() {
                         ui.label(
-                            RichText::new("No models loaded yet. Click Refresh or check your NCX profile.")
+                            RichText::new("No models loaded yet. Click Refresh or check NCX Connection settings.")
                                 .color(p.text_muted),
                         );
                     }
@@ -694,19 +822,24 @@ fn render_composer(app: &mut NcxAgentApp, ui: &mut Ui) {
                             .as_ref()
                             .is_some_and(|id| id == &model.id);
 
-                        Frame::NONE
+                        let row = Frame::NONE
                             .fill(if is_selected {
-                                p.accent_soft
+                                p.accent_card_bg
                             } else {
-                                p.bg_surface
+                                p.bg_elevated
                             })
                             .stroke(Stroke::new(
                                 1.0,
-                                if is_selected { p.accent } else { p.border_subtle },
+                                if is_selected {
+                                    p.accent_card_border
+                                } else {
+                                    p.border_subtle
+                                },
                             ))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(10))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 9))
                             .show(ui, |ui| {
+                                ui.set_width((ui.available_width() - 24.0).max(160.0));
                                 ui.horizontal(|ui| {
                                     status_dot(
                                         ui,
@@ -716,19 +849,12 @@ fn render_composer(app: &mut NcxAgentApp, ui: &mut Ui) {
                                             p.danger
                                         },
                                     );
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(model.display_name())
-                                                    .strong()
-                                                    .color(p.text_primary),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
-                                        chosen_model = Some(Arc::clone(&model.id));
-                                    }
+                                    ui.label(
+                                        RichText::new(model.display_name())
+                                            .size(13.5)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -736,24 +862,24 @@ fn render_composer(app: &mut NcxAgentApp, ui: &mut Ui) {
                                                 pill_badge(
                                                     ui,
                                                     &format!("${cost:.2}/1M"),
-                                                    p.bg_elevated,
+                                                    p.bg_code,
                                                     p.success,
                                                 );
                                             }
-                                            if let Some(ctx) = model.effective_context_window() {
+                                            if let Some(c) = model.effective_context_window() {
                                                 pill_badge(
                                                     ui,
-                                                    &format_ctx_short(ctx),
-                                                    p.bg_elevated,
+                                                    &format_ctx_short(c),
+                                                    p.bg_code,
                                                     p.text_secondary,
                                                 );
                                             }
                                             if let Some(w) = model.available_workers {
                                                 pill_badge(
                                                     ui,
-                                                    &format!("{w} workers"),
-                                                    p.bg_elevated,
-                                                    p.accent,
+                                                    &format!("{w} nodes"),
+                                                    p.bg_code,
+                                                    p.text_muted,
                                                 );
                                             }
                                         },
@@ -765,20 +891,31 @@ fn render_composer(app: &mut NcxAgentApp, ui: &mut Ui) {
                                         .size(11.0)
                                         .color(p.text_muted),
                                 );
-                            });
-                        ui.add_space(4.0);
+                            })
+                            .response;
+
+                        if ui
+                            .interact(
+                                row.rect,
+                                ui.make_persistent_id(("mdl_row", model.id.as_ref())),
+                                egui::Sense::click(),
+                            )
+                            .clicked()
+                        {
+                            chosen_model = Some(Arc::clone(&model.id));
+                        }
+                        ui.add_space(5.0);
                     }
                 });
-            });
+        });
 
-        app.show_model_picker = open;
-        if trigger_refresh {
-            app.send(UiCommand::RefreshModels);
-        }
-        if let Some(model_id) = chosen_model {
-            app.config.selected_model_id = Some(model_id);
-            app.show_model_picker = false;
-            app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
-        }
+    app.show_model_picker = open;
+    if trigger_refresh {
+        app.send(UiCommand::RefreshModels);
+    }
+    if let Some(model_id) = chosen_model {
+        app.config.selected_model_id = Some(model_id);
+        app.show_model_picker = false;
+        app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
     }
 }

@@ -6,91 +6,183 @@ pub mod sidebar;
 pub mod skills;
 pub mod usage;
 
-use egui::{Frame, Margin, RichText, Stroke, Ui};
+use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::{PrivacyShieldMode, ThemeMode, UiCommand};
 
-use crate::app::{ActiveTab, NcxAgentApp};
-use crate::theme::pill_badge;
+use crate::app::{ActiveTab, NcxAgentApp, SettingsTab};
+use crate::icons::{Icon, icon_button, paint_icon};
+use crate::theme::status_dot;
 
 pub fn show_top_bar(app: &mut NcxAgentApp, ctx: &egui::Context, ui: &mut Ui) {
     let p = app.palette;
-    Frame::NONE
-        .fill(p.bg_surface)
-        .stroke(Stroke::new(1.0, p.border_subtle))
-        .inner_margin(Margin::symmetric(16, 10))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let heading = match app.active_tab {
-                    ActiveTab::Chat => app.active_conversation.title.as_str(),
-                    ActiveTab::Skills => "Skills Manager (SKILL.md)",
-                    ActiveTab::Mcp => "MCP Servers (JSON-RPC 2.0)",
-                    ActiveTab::Usage => "NCX Usage, Billing Receipts & Telemetry",
-                    ActiveTab::Settings => "Settings & NCX Connection Profiles",
-                };
-                ui.label(
-                    RichText::new(heading)
-                        .size(15.5)
-                        .strong()
-                        .color(p.text_primary),
-                );
 
-                if app.active_tab == ActiveTab::Chat
-                    && let Some(ws) = &app.config.workspace_path
-                {
-                    let name = ws
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("workspace");
-                    pill_badge(
-                        ui,
-                        &format!("Folder: {name}"),
-                        p.bg_elevated,
-                        p.text_secondary,
+    ui.centered_and_justified(|ui| {
+        ui.horizontal(|ui| {
+            // Left: Antigravity-style clean breadcrumb `Workspace / Title`
+            match app.active_tab {
+                ActiveTab::Chat => {
+                    if let Some(ws) = &app.config.workspace_path {
+                        let name = ws
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Workspace");
+                        ui.label(RichText::new(name).size(13.0).color(p.text_muted));
+                        ui.label(RichText::new("/").size(13.0).color(p.text_muted));
+                    }
+                    ui.label(
+                        RichText::new(&app.active_conversation.title)
+                            .size(13.0)
+                            .color(p.text_primary),
                     );
                 }
+                ActiveTab::Usage => {
+                    ui.label(RichText::new("NCX").size(13.0).color(p.text_muted));
+                    ui.label(RichText::new("/").size(13.0).color(p.text_muted));
+                    ui.label(
+                        RichText::new("Usage, Billing & Telemetry")
+                            .size(13.0)
+                            .color(p.text_primary),
+                    );
+                }
+                ActiveTab::Skills => {
+                    ui.label(RichText::new("Extensions").size(13.0).color(p.text_muted));
+                    ui.label(RichText::new("/").size(13.0).color(p.text_muted));
+                    ui.label(
+                        RichText::new("Skills (SKILL.md)")
+                            .size(13.0)
+                            .color(p.text_primary),
+                    );
+                }
+                ActiveTab::Mcp => {
+                    ui.label(RichText::new("Extensions").size(13.0).color(p.text_muted));
+                    ui.label(RichText::new("/").size(13.0).color(p.text_muted));
+                    ui.label(
+                        RichText::new("MCP Servers")
+                            .size(13.0)
+                            .color(p.text_primary),
+                    );
+                }
+            }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Inspector toggle on Chat tab
-                    if app.active_tab == ActiveTab::Chat {
-                        let label = if app.config.show_inspector {
-                            "Hide Panel"
+            // Right: Clean subtle icon & status controls
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Right Inspector Toggle (on Chat tab)
+                if app.active_tab == ActiveTab::Chat {
+                    let tip = if app.config.show_inspector {
+                        "Hide context inspector"
+                    } else {
+                        "Show context inspector"
+                    };
+                    if icon_button(
+                        ui,
+                        Icon::PanelRight,
+                        15.0,
+                        if app.config.show_inspector {
+                            p.text_primary
                         } else {
-                            "Inspector"
-                        };
-                        if ui.button(label).clicked() {
-                            app.config.show_inspector = !app.config.show_inspector;
-                            app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
-                        }
-                    }
-
-                    // Instant Dark / Light Mode Toggle
-                    let theme_btn = match app.config.theme {
-                        ThemeMode::Dark => "Light Mode",
-                        ThemeMode::Light => "Dark Mode",
-                    };
-                    if ui.button(theme_btn).clicked() {
-                        app.toggle_theme(ctx);
-                    }
-
-                    // Privacy Shield live indicator
-                    let (shield_label, shield_fg) = match app.config.inference.privacy_shield {
-                        PrivacyShieldMode::Redact => ("Shield: Redact", p.success),
-                        PrivacyShieldMode::Strict => ("Shield: Strict", p.accent),
-                        PrivacyShieldMode::Off => ("Shield: OFF", p.danger),
-                    };
-                    pill_badge(ui, shield_label, p.bg_elevated, shield_fg);
-
-                    // Compact button on Chat tab
-                    if app.active_tab == ActiveTab::Chat
-                        && app.active_conversation.turns.len() > 4
-                        && ui
-                            .button("Compact")
-                            .on_hover_text("Compact older turns to reclaim RAM and LLM context")
-                            .clicked()
+                            p.text_secondary
+                        },
+                        p.bg_hover,
+                        tip,
+                    )
+                    .clicked()
                     {
-                        app.send(UiCommand::CompactConversation);
+                        app.config.show_inspector = !app.config.show_inspector;
+                        app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
                     }
-                });
+                }
+
+                // Instant Dark / Light Theme Icon Button
+                let (theme_icon, theme_tip) = match app.config.theme {
+                    ThemeMode::Dark => (Icon::Sun, "Switch to Light Mode"),
+                    ThemeMode::Light => (Icon::Moon, "Switch to Dark Mode"),
+                };
+                if icon_button(
+                    ui,
+                    theme_icon,
+                    15.0,
+                    p.text_secondary,
+                    p.bg_hover,
+                    theme_tip,
+                )
+                .clicked()
+                {
+                    app.toggle_theme(ctx);
+                }
+
+                // Compact Privacy Shield Indicator (opens Security Settings on click)
+                let (shield_col, shield_text) = match app.config.inference.privacy_shield {
+                    PrivacyShieldMode::Redact => (p.success, "Shield: Redact"),
+                    PrivacyShieldMode::Strict => (p.accent, "Shield: Strict"),
+                    PrivacyShieldMode::Off => (p.danger, "Shield: OFF"),
+                };
+                let shield_resp = Frame::NONE
+                    .fill(p.bg_elevated)
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(9, 4))
+                    .show(ui, |ui| {
+                        // Inside an RTL row, placing label before icon keeps the pill shrink-wrapped
+                        // while rendering `[Shield] Shield: Redact` visually left-to-right.
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(
+                                RichText::new(shield_text)
+                                    .size(11.5)
+                                    .color(p.text_secondary),
+                            );
+                            paint_icon(ui, Icon::Shield, 12.0, shield_col);
+                        });
+                    })
+                    .response;
+                if ui
+                    .interact(
+                        shield_resp.rect,
+                        ui.make_persistent_id("top_shield_btn"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_text("Configure NCX Privacy Shield")
+                    .clicked()
+                {
+                    app.open_settings(SettingsTab::Security);
+                }
+
+                // Compact Live NCX Connection Pill (Cloud vs On-Prem)
+                let conn_dot = if app.has_api_key || !app.status_snap.is_cloud {
+                    p.success
+                } else {
+                    p.warning
+                };
+                let conn_text = if app.status_snap.is_cloud {
+                    format!("Cloud: {}", app.status_snap.profile_name)
+                } else {
+                    format!("On-Prem: {}", app.status_snap.profile_name)
+                };
+                let conn_resp = Frame::NONE
+                    .fill(p.bg_elevated)
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(9, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new(conn_text).size(11.5).color(p.text_secondary));
+                            status_dot(ui, conn_dot);
+                        });
+                    })
+                    .response;
+                if ui
+                    .interact(
+                        conn_resp.rect,
+                        ui.make_persistent_id("top_conn_btn"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_text("Configure NCX Cloud / On-Prem Connection")
+                    .clicked()
+                {
+                    app.open_settings(SettingsTab::Connection);
+                }
             });
         });
+    });
 }

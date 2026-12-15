@@ -1,562 +1,1400 @@
-use egui::{Color32, Frame, Margin, RichText, Ui};
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::config::{CLOUD_GATEWAY_PRESETS, ROUTING_MODES};
 use ncx_core::{
-    ApprovalPolicy, ConnectionProfile, PrivacyShieldMode, ProfileKind, SecretString, ThemeMode,
-    UiCommand,
+    AgentMode, ApprovalPolicy, ConnectionProfile, PrivacyShieldMode, ProfileKind, ReasoningEffort,
+    SecretString, ThemeMode, UiCommand,
 };
 use uuid::Uuid;
 
-use crate::app::NcxAgentApp;
-use crate::theme::{card_frame, pill_badge, status_dot};
+use crate::app::{NcxAgentApp, SettingsTab};
+use crate::icons::{Icon, icon_button, paint_icon};
+use crate::theme::{
+    hairline_divider, pill_badge, segmented_control, selectable_option_card, sidebar_nav_row,
+    status_dot,
+};
 
-pub fn show(app: &mut NcxAgentApp, ctx: &egui::Context, ui: &mut Ui) {
+struct SettingsNavEntry {
+    tab: SettingsTab,
+    icon: Icon,
+    label: &'static str,
+    keywords: &'static str,
+}
+
+const SETTINGS_NAV: &[SettingsNavEntry] = &[
+    SettingsNavEntry {
+        tab: SettingsTab::General,
+        icon: Icon::Sliders,
+        label: "General",
+        keywords: "general mode agent plan chat approval permissions enter ctrl send input",
+    },
+    SettingsNavEntry {
+        tab: SettingsTab::Connection,
+        icon: Icon::Cloud,
+        label: "NCX Connection",
+        keywords: "connection cloud on-prem lan profile url gateway api key vault keychain tls pem test",
+    },
+    SettingsNavEntry {
+        tab: SettingsTab::Models,
+        icon: Icon::Sparkle,
+        label: "Models & Inference",
+        keywords: "models inference reasoning effort thinking routing keep alive vram ctx context temperature tokens steps",
+    },
+    SettingsNavEntry {
+        tab: SettingsTab::Security,
+        icon: Icon::Shield,
+        label: "Security & Privacy",
+        keywords: "security privacy shield redact strict approval policy command timeout zero trust sandbox",
+    },
+    SettingsNavEntry {
+        tab: SettingsTab::Appearance,
+        icon: Icon::Sun,
+        label: "Appearance",
+        keywords: "appearance theme dark light mode color",
+    },
+    SettingsNavEntry {
+        tab: SettingsTab::About,
+        icon: Icon::Info,
+        label: "About",
+        keywords: "about version semver audit changelog rust license",
+    },
+];
+
+pub fn show_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
     let p = app.palette;
+    let screen = ctx.content_rect();
+    let mut close_requested = false;
 
-    Frame::NONE
-        .inner_margin(Margin::same(20))
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("settings_scroll")
+    // 1. Dimmed full-viewport backdrop catching outside clicks
+    let backdrop_col = if p.is_dark {
+        Color32::from_black_alpha(155)
+    } else {
+        Color32::from_black_alpha(75)
+    };
+    egui::Area::new(egui::Id::NULL.with("ncx_settings_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter().rect_filled(rect, 0.0, backdrop_col);
+            if resp.clicked() {
+                close_requested = true;
+            }
+        });
+
+    // 2. Centered Antigravity-style Two-Column Floating Settings Modal
+    let modal_w = (screen.width() - 64.0).clamp(620.0, 900.0);
+    let modal_h = (screen.height() - 64.0).clamp(440.0, 640.0);
+    let modal_pos = egui::pos2(
+        screen.center().x - modal_w * 0.5,
+        screen.center().y - modal_h * 0.5,
+    );
+
+    let mut config_dirty = false;
+
+    egui::Area::new(egui::Id::NULL.with("ncx_settings_modal"))
+        .order(egui::Order::Middle)
+        .fixed_pos(modal_pos)
+        .show(ctx, |ui| {
+            Frame::NONE
+                .fill(p.bg_surface)
+                .stroke(Stroke::new(1.0, p.border_strong))
+                .corner_radius(CornerRadius::same(14))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 12],
+                    blur: 32,
+                    spread: 2,
+                    color: Color32::from_black_alpha(if p.is_dark { 160 } else { 45 }),
+                })
+                .inner_margin(Margin::same(0))
                 .show(ui, |ui| {
-                    let mut config_dirty = false;
+                    ui.set_min_size(egui::vec2(modal_w, modal_h));
+                    ui.set_max_size(egui::vec2(modal_w, modal_h));
 
-                    // 1. Appearance (Dark Default / Light Mode)
-                    card_frame(&p).show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Appearance")
-                                .size(15.0)
-                                .strong()
-                                .color(p.text_primary),
-                        );
-                        ui.horizontal(|ui| {
-                            if ui
-                                .radio_value(&mut app.config.theme, ThemeMode::Dark, "Dark Mode (Default)")
-                                .changed()
-                            {
-                                app.applied_theme = ThemeMode::Dark;
-                                app.palette = crate::theme::apply_theme(ctx, ThemeMode::Dark);
-                                config_dirty = true;
-                            }
-                            if ui
-                                .radio_value(&mut app.config.theme, ThemeMode::Light, "Light Mode")
-                                .changed()
-                            {
-                                app.applied_theme = ThemeMode::Light;
-                                app.palette = crate::theme::apply_theme(ctx, ThemeMode::Light);
-                                config_dirty = true;
-                            }
-                        });
-                    });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
-                    ui.add_space(10.0);
-
-                    // 2. NCX Connection Profiles (Cloud & On-Prem)
-                    card_frame(&p).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("NCX Connection Profiles (Cloud & On-Prem)")
-                                    .size(15.0)
-                                    .strong()
-                                    .color(p.text_primary),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let test_btn = egui::Button::new(
-                                        RichText::new(if app.testing_connection {
-                                            "Testing..."
-                                        } else {
-                                            "Test Connection"
-                                        })
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                    )
-                                    .fill(p.accent);
-                                    if ui.add(test_btn).clicked() && !app.testing_connection {
-                                        app.testing_connection = true;
-                                        app.send(UiCommand::TestConnection);
-                                    }
-                                },
-                            );
-                        });
-
-                        if let Some(probe) = &app.connection_probe {
-                            match probe {
-                                Ok(ok) => {
-                                    ui.horizontal(|ui| {
-                                        status_dot(ui, p.success);
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Connected to {} — {} models loaded in {}ms{}",
-                                                ok.endpoint_url,
-                                                ok.model_count,
-                                                ok.latency_ms,
-                                                ok.status_message
-                                                    .as_deref()
-                                                    .map(|s| format!(" ({s})"))
-                                                    .unwrap_or_default()
-                                            ))
-                                            .color(p.success),
-                                        );
-                                    });
-                                }
-                                Err(err) => {
-                                    ui.label(RichText::new(format!("Connection failed: {err}")).color(p.danger));
-                                }
-                            }
-                        }
-
-                        ui.add_space(6.0);
-
-                        // Active Profile Selector
-                        let mut switch_to = None;
-                        ui.horizontal(|ui| {
-                            ui.label("Active Profile:");
-                            let active_name = app
-                                .config
-                                .active_profile()
-                                .map(|pr| pr.name.clone())
-                                .unwrap_or_else(|| "Select...".to_owned());
-                            egui::ComboBox::from_id_salt("settings_profile_combo")
-                                .selected_text(active_name)
-                                .width(260.0)
-                                .show_ui(ui, |ui| {
-                                    for prof in &app.config.profiles {
-                                        let sel = prof.id == app.config.active_profile_id;
-                                        let label = format!(
-                                            "{} [{}]",
-                                            prof.name,
-                                            if prof.is_cloud() { "Cloud" } else { "On-Prem" }
-                                        );
-                                        if ui.selectable_label(sel, label).clicked() {
-                                            switch_to = Some(prof.id);
-                                        }
-                                    }
+                        // LEFT NAVIGATION RAIL (204px) — explicit vertical layout inside Frame!
+                        let rail_w = 204.0;
+                        Frame::NONE
+                            .fill(p.bg_sidebar)
+                            .corner_radius(CornerRadius {
+                                nw: 14,
+                                sw: 14,
+                                ne: 0,
+                                se: 0,
+                            })
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(rail_w - 24.0);
+                                    ui.set_height(modal_h - 24.0);
+                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                                    render_settings_sidebar(app, ui);
                                 });
-                            if app.config.profiles.len() > 1 && ui.button("Delete Profile").clicked() {
-                                let del_id = app.config.active_profile_id;
-                                app.config.profiles.retain(|pr| pr.id != del_id);
-                                app.config.sanitize();
-                                config_dirty = true;
-                            }
-                        });
-                        if let Some(pid) = switch_to {
-                            app.send(UiCommand::SwitchProfile(pid));
-                        }
-
-                        ui.add_space(6.0);
-
-                        // Active Profile Details Editor
-                        let active_id = app.config.active_profile_id;
-                        if let Some(prof) = app.config.active_profile_mut() {
-                            ui.horizontal(|ui| {
-                                ui.label("Profile Name:");
-                                if ui.text_edit_singleline(&mut prof.name).changed() {
-                                    config_dirty = true;
-                                }
                             });
 
-                            match &mut prof.kind {
-                                ProfileKind::Cloud { gateway_url } => {
+                        // Vertical 1px divider between rail and content
+                        let (div_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(1.0, modal_h), egui::Sense::hover());
+                        ui.painter().line_segment(
+                            [div_rect.center_top(), div_rect.center_bottom()],
+                            Stroke::new(1.0, p.border_subtle),
+                        );
+
+                        // RIGHT CONTENT PANE — explicit vertical layout inside Frame!
+                        let right_w = (modal_w - rail_w - 1.0).max(320.0);
+                        Frame::NONE
+                            .fill(p.bg_surface)
+                            .corner_radius(CornerRadius {
+                                nw: 0,
+                                sw: 0,
+                                ne: 14,
+                                se: 14,
+                            })
+                            .inner_margin(Margin::symmetric(28, 22))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(right_w - 56.0);
+                                    ui.set_height(modal_h - 44.0);
+                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+
+                                    // Header row: Tab Title + Subtitle + Close X button
+                                    let (title, subtitle) = tab_header(app.settings_tab);
                                     ui.horizontal(|ui| {
-                                        ui.label("Regional Gateway (HTTPS *.ncx.one):");
-                                        egui::ComboBox::from_id_salt("cloud_gw_preset")
-                                            .selected_text(gateway_url.as_str())
-                                            .width(340.0)
-                                            .show_ui(ui, |ui| {
-                                                for (label, url) in CLOUD_GATEWAY_PRESETS {
-                                                    if ui
-                                                        .selectable_label(
-                                                            gateway_url == url,
-                                                            format!("{label} — {url}"),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        *gateway_url = (*url).to_owned();
-                                                        config_dirty = true;
-                                                    }
-                                                }
-                                            });
-                                    });
-                                    ui.label(
-                                        RichText::new(
-                                            "Cloud profiles strictly enforce HTTPS and verified certificates to official *.ncx.one endpoints.",
-                                        )
-                                        .size(11.5)
-                                        .color(p.text_muted),
-                                    );
-                                }
-                                ProfileKind::OnPrem {
-                                    base_url,
-                                    custom_ca_pem_path,
-                                    allow_insecure_tls,
-                                    auth_optional,
-                                } => {
-                                    ui.horizontal(|ui| {
-                                        ui.label("On-Prem Orchestrator URL:");
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(base_url)
-                                                    .desired_width(340.0),
-                                            )
-                                            .changed()
-                                        {
-                                            config_dirty = true;
-                                        }
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label("Custom Root CA (PEM):");
-                                        let ca_label = custom_ca_pem_path
-                                            .as_ref()
-                                            .map(|pb| pb.display().to_string())
-                                            .unwrap_or_else(|| "(System Trust Store)".to_owned());
-                                        ui.label(RichText::new(ca_label).monospace().size(11.5));
-                                        if ui.button("Select PEM...").clicked()
-                                            && let Some(file) = rfd::FileDialog::new()
-                                                .add_filter("PEM Certificate", &["pem", "crt", "cer"])
-                                                .pick_file()
-                                        {
-                                            *custom_ca_pem_path = Some(file);
-                                            config_dirty = true;
-                                        }
-                                        if custom_ca_pem_path.is_some()
-                                            && ui.button("Clear").clicked()
-                                        {
-                                            *custom_ca_pem_path = None;
-                                            config_dirty = true;
-                                        }
-                                    });
-                                    if ui
-                                        .checkbox(
-                                            auth_optional,
-                                            "Allow unauthenticated LAN requests when no API key is stored",
-                                        )
-                                        .changed()
-                                    {
-                                        config_dirty = true;
-                                    }
-                                    if ui
-                                        .checkbox(
-                                            allow_insecure_tls,
-                                            "Allow self-signed TLS certificates (On-Prem LAN only — prefer Custom Root CA)",
-                                        )
-                                        .changed()
-                                    {
-                                        config_dirty = true;
-                                    }
-                                    if *allow_insecure_tls {
-                                        ui.label(
-                                            RichText::new(
-                                                "Warning: TLS certificate verification is disabled for this On-Prem profile. Only use on a trusted isolated LAN.",
-                                            )
-                                            .size(11.5)
-                                            .color(p.warning),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-
-                        ui.separator();
-
-                        // OS Credential Manager API Key Entry
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("API Key (OS Credential Manager):").strong());
-                            pill_badge(
-                                ui,
-                                if app.has_api_key {
-                                    "Stored Securely in OS Vault"
-                                } else {
-                                    "Not Set"
-                                },
-                                p.bg_elevated,
-                                if app.has_api_key { p.success } else { p.warning },
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut app.api_key_input)
-                                    .password(true)
-                                    .hint_text("sk-mf-... or sk-ncx-... (never written to config.json)")
-                                    .desired_width(340.0),
-                            );
-                            if ui.button("Save Key to Vault").clicked()
-                                && !app.api_key_input.trim().is_empty()
-                            {
-                                let key = SecretString::new(std::mem::take(&mut app.api_key_input));
-                                app.send(UiCommand::SetProfileApiKey {
-                                    profile_id: active_id,
-                                    api_key: key,
-                                });
-                            }
-                            if app.has_api_key && ui.button("Remove Key").clicked() {
-                                app.send(UiCommand::ClearProfileApiKey(active_id));
-                            }
-                        });
-
-                        ui.separator();
-
-                        // Add New Profile Mini-Form
-                        egui::CollapsingHeader::new("+ Add New Cloud or On-Prem Profile").show(
-                            ui,
-                            |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.radio_value(
-                                        &mut app.new_profile_is_on_prem,
-                                        true,
-                                        "On-Prem / LAN Orchestrator",
-                                    );
-                                    ui.radio_value(
-                                        &mut app.new_profile_is_on_prem,
-                                        false,
-                                        "NCX Cloud Gateway",
-                                    );
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Name:");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut app.new_profile_name)
-                                            .hint_text("e.g. Lab DGX Spark Cluster"),
-                                    );
-                                    ui.label("URL:");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut app.new_profile_url)
-                                            .desired_width(260.0),
-                                    );
-                                    if ui.button("Create & Activate").clicked()
-                                        && !app.new_profile_name.trim().is_empty()
-                                    {
-                                        let id = Uuid::new_v4();
-                                        let kind = if app.new_profile_is_on_prem {
-                                            ProfileKind::OnPrem {
-                                                base_url: app.new_profile_url.trim().to_owned(),
-                                                custom_ca_pem_path: None,
-                                                allow_insecure_tls: false,
-                                                auth_optional: true,
-                                            }
-                                        } else {
-                                            ProfileKind::Cloud {
-                                                gateway_url: if app
-                                                    .new_profile_url
-                                                    .contains("ncx.one")
-                                                {
-                                                    app.new_profile_url.trim().to_owned()
-                                                } else {
-                                                    "https://api.ncx.one/v1".to_owned()
-                                                },
-                                            }
-                                        };
-                                        app.config.profiles.push(ConnectionProfile {
-                                            id,
-                                            name: std::mem::take(&mut app.new_profile_name),
-                                            kind,
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.label(
+                                                RichText::new(title)
+                                                    .size(18.0)
+                                                    .strong()
+                                                    .color(p.text_primary),
+                                            );
+                                            ui.label(
+                                                RichText::new(subtitle)
+                                                    .size(12.5)
+                                                    .color(p.text_secondary),
+                                            );
                                         });
-                                        app.config.active_profile_id = id;
-                                        config_dirty = true;
-                                    }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::TOP),
+                                            |ui| {
+                                                if icon_button(
+                                                    ui,
+                                                    Icon::Close,
+                                                    14.0,
+                                                    p.text_secondary,
+                                                    p.bg_hover,
+                                                    "Close Settings (Esc)",
+                                                )
+                                                .clicked()
+                                                {
+                                                    close_requested = true;
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    ui.add_space(16.0);
+
+                                    // Scrollable Settings Body
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("settings_body", app.settings_tab))
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            let body_w = ui.available_width();
+                                            ui.set_width(body_w);
+                                            match app.settings_tab {
+                                                SettingsTab::General => {
+                                                    render_general_tab(app, ui, &mut config_dirty);
+                                                }
+                                                SettingsTab::Connection => {
+                                                    render_connection_tab(
+                                                        app,
+                                                        ui,
+                                                        &mut config_dirty,
+                                                    );
+                                                }
+                                                SettingsTab::Models => {
+                                                    render_models_tab(app, ui, &mut config_dirty);
+                                                }
+                                                SettingsTab::Security => {
+                                                    render_security_tab(app, ui, &mut config_dirty);
+                                                }
+                                                SettingsTab::Appearance => {
+                                                    render_appearance_tab(
+                                                        app,
+                                                        ctx,
+                                                        ui,
+                                                        &mut config_dirty,
+                                                    );
+                                                }
+                                                SettingsTab::About => {
+                                                    render_about_tab(app, ui);
+                                                }
+                                            }
+                                            ui.add_space(12.0);
+                                        });
                                 });
-                            },
-                        );
+                            });
                     });
+                });
+        });
 
-                    ui.add_space(10.0);
+    if config_dirty {
+        app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
+    }
+    if close_requested {
+        app.show_settings_modal = false;
+    }
+}
 
-                    // 3. NCX Inference & Privacy Shield Controls
-                    card_frame(&p).show(ui, |ui| {
+fn tab_header(tab: SettingsTab) -> (&'static str, &'static str) {
+    match tab {
+        SettingsTab::General => (
+            "General",
+            "Configure default agent workflow, tool permissions, and composer shortcuts.",
+        ),
+        SettingsTab::Connection => (
+            "NCX Connection",
+            "Switch between NCX Cloud gateways and On-Prem / LAN orchestrators with OS vault keys.",
+        ),
+        SettingsTab::Models => (
+            "Models & Inference",
+            "Tune NCX reasoning effort, routing engine, VRAM residency, and context limits.",
+        ),
+        SettingsTab::Security => (
+            "Security & Privacy",
+            "Control X-NCX-Privacy-Shield scrubbing, execution guardrails, and command timeouts.",
+        ),
+        SettingsTab::Appearance => (
+            "Appearance",
+            "Choose between Antigravity neutral-carbon Dark (Default) and crisp Light mode.",
+        ),
+        SettingsTab::About => (
+            "About NCX-Agent",
+            "Pure-Rust AI Agent Harness built directly for NuCompute Exchange.",
+        ),
+    }
+}
+
+fn render_settings_sidebar(app: &mut NcxAgentApp, ui: &mut Ui) {
+    let p = app.palette;
+
+    // Search Settings input pill (Antigravity Settings left rail)
+    Frame::NONE
+        .fill(p.bg_elevated)
+        .stroke(Stroke::new(1.0, p.border_subtle))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                paint_icon(ui, Icon::Search, 12.0, p.text_muted);
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.settings_search)
+                        .hint_text("Search settings")
+                        .frame(Frame::NONE)
+                        .desired_width(ui.available_width()),
+                );
+            });
+        });
+
+    ui.add_space(12.0);
+    ui.label(RichText::new("Settings").size(11.5).color(p.text_muted));
+    ui.add_space(4.0);
+
+    let q = app.settings_search.trim().to_ascii_lowercase();
+    let mut first_match = None;
+    let mut current_matches = false;
+
+    for entry in SETTINGS_NAV {
+        let matches = q.is_empty()
+            || entry.label.to_ascii_lowercase().contains(&q)
+            || entry.keywords.contains(&q);
+        if !matches {
+            continue;
+        }
+        if first_match.is_none() {
+            first_match = Some(entry.tab);
+        }
+        if entry.tab == app.settings_tab {
+            current_matches = true;
+        }
+        if sidebar_nav_row(
+            ui,
+            &p,
+            entry.icon,
+            entry.label,
+            app.settings_tab == entry.tab,
+            None,
+        ) {
+            app.settings_tab = entry.tab;
+        }
+    }
+
+    if !q.is_empty()
+        && !current_matches
+        && let Some(tab) = first_match
+    {
+        app.settings_tab = tab;
+    }
+
+    // Bottom pinned profile summary inside modal rail
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+        let dot = if app.has_api_key || !app.status_snap.is_cloud {
+            p.success
+        } else {
+            p.warning
+        };
+        Frame::NONE
+            .fill(p.bg_surface)
+            .stroke(Stroke::new(1.0, p.border_subtle))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width((ui.available_width() - 20.0).max(80.0));
+                ui.horizontal(|ui| {
+                    status_dot(ui, dot);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
                         ui.label(
-                            RichText::new("NCX Inference & Privacy Shield")
-                                .size(15.0)
+                            RichText::new(app.status_snap.profile_name.as_ref())
+                                .size(12.0)
                                 .strong()
                                 .color(p.text_primary),
                         );
-                        ui.add_space(4.0);
-
-                        ui.horizontal(|ui| {
-                            ui.label("X-NCX-Privacy-Shield:");
-                            egui::ComboBox::from_id_salt("settings_privacy_shield")
-                                .selected_text(app.config.inference.privacy_shield.label())
-                                .width(260.0)
-                                .show_ui(ui, |ui| {
-                                    for mode in [
-                                        PrivacyShieldMode::Redact,
-                                        PrivacyShieldMode::Strict,
-                                        PrivacyShieldMode::Off,
-                                    ] {
-                                        if ui
-                                            .selectable_value(
-                                                &mut app.config.inference.privacy_shield,
-                                                mode,
-                                                mode.label(),
-                                            )
-                                            .changed()
-                                        {
-                                            config_dirty = true;
-                                        }
-                                    }
-                                });
-                        });
-                        if app.config.inference.privacy_shield == PrivacyShieldMode::Off {
-                            ui.label(
-                                RichText::new(
-                                    "Warning: Privacy Shield is OFF — raw prompts will bypass automatic PII & credential scrubbing on the NCX gateway.",
-                                )
-                                .size(11.5)
-                                .color(p.danger),
-                            );
-                        }
-
-                        ui.horizontal(|ui| {
-                            ui.label("Routing Mode:");
-                            egui::ComboBox::from_id_salt("settings_routing_mode")
-                                .selected_text(&app.config.inference.routing_mode)
-                                .width(200.0)
-                                .show_ui(ui, |ui| {
-                                    for rm in ROUTING_MODES {
-                                        if ui
-                                            .selectable_label(
-                                                app.config.inference.routing_mode == *rm,
-                                                *rm,
-                                            )
-                                            .clicked()
-                                        {
-                                            app.config.inference.routing_mode = (*rm).to_owned();
-                                            config_dirty = true;
-                                        }
-                                    }
-                                });
-                            ui.label("VRAM Keep-Alive:");
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut app.config.inference.keep_alive)
-                                        .desired_width(70.0),
-                                )
-                                .changed()
-                            {
-                                config_dirty = true;
-                            }
-                        });
-
-                        ui.horizontal(|ui| {
-                            ui.label("Context Window (num_ctx):");
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut app.config.inference.num_ctx, 4096..=131_072)
-                                        .step_by(4096.0),
-                                )
-                                .changed()
-                            {
-                                config_dirty = true;
-                            }
-                        });
-
-                        ui.horizontal(|ui| {
-                            ui.label("Temperature:");
-                            if ui
-                                .add(egui::Slider::new(
-                                    &mut app.config.inference.temperature,
-                                    0.0..=2.0,
-                                ))
-                                .changed()
-                            {
-                                config_dirty = true;
-                            }
-                            ui.label("Max Tokens:");
-                            if ui
-                                .add(egui::Slider::new(
-                                    &mut app.config.inference.max_tokens,
-                                    256..=32_768,
-                                ))
-                                .changed()
-                            {
-                                config_dirty = true;
-                            }
-                        });
-
-                        ui.horizontal(|ui| {
-                            ui.label("Max Agent Steps / Turn:");
-                            if ui
-                                .add(egui::Slider::new(
-                                    &mut app.config.inference.max_agent_steps,
-                                    1..=30,
-                                ))
-                                .changed()
-                            {
-                                config_dirty = true;
-                            }
-                            ui.label("Command Timeout (s):");
-                            if ui
-                                .add(egui::Slider::new(
-                                    &mut app.config.inference.command_timeout_secs,
-                                    5..=300,
-                                ))
-                                .changed()
-                            {
-                                config_dirty = true;
-                            }
-                        });
-                    });
-
-                    ui.add_space(10.0);
-
-                    // 4. Security & Tool Approval Policy
-                    card_frame(&p).show(ui, |ui| {
                         ui.label(
-                            RichText::new("Security & Tool Execution Policy")
-                                .size(15.0)
-                                .strong()
-                                .color(p.text_primary),
-                        );
-                        ui.horizontal(|ui| {
-                            for pol in [
-                                ApprovalPolicy::AutoReadAskMutate,
-                                ApprovalPolicy::AskAlways,
-                            ] {
-                                if ui
-                                    .radio_value(
-                                        &mut app.config.approval_policy,
-                                        pol,
-                                        pol.label(),
-                                    )
-                                    .changed()
-                                {
-                                    config_dirty = true;
-                                }
-                            }
-                        });
-                        ui.label(
-                            RichText::new(
-                                "High-risk shell commands and writes to sensitive paths (.git/.env/keys) ALWAYS require explicit one-time user approval.",
-                            )
-                            .size(11.5)
-                            .color(p.text_muted),
-                        );
-                    });
-
-                    if config_dirty {
-                        app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
-                    }
-
-                    ui.add_space(10.0);
-
-                    // 5. About & Version Control Info
-                    card_frame(&p).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("NCX-Agent v{}", ncx_core::APP_VERSION))
-                                    .size(14.0)
-                                    .strong()
-                                    .color(p.text_primary),
-                            );
-                            pill_badge(ui, "Pure Rust • Zero Unsafe", p.accent_soft, p.accent);
-                        });
-                        ui.label(
-                            RichText::new(
-                                "Semantic Versioning (SemVer 2.0) • Changelog: docs/CHANGE_LOG.md • Security Audit: docs/SECURITY_AUDIT.md",
-                            )
-                            .size(11.5)
+                            RichText::new(if app.status_snap.is_cloud {
+                                "NCX Cloud"
+                            } else {
+                                "On-Prem / LAN"
+                            })
+                            .size(11.0)
                             .color(p.text_muted),
                         );
                     });
                 });
+            });
+    });
+}
+
+fn grouped_settings_box(
+    ui: &mut Ui,
+    p: &crate::theme::ThemePalette,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let w = ui.available_width();
+    Frame::NONE
+        .fill(p.bg_canvas)
+        .stroke(Stroke::new(1.0, p.border_subtle))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width((w - 32.0).max(160.0));
+            add_contents(ui);
         });
+}
+
+fn setting_row(
+    ui: &mut Ui,
+    p: &crate::theme::ThemePalette,
+    title: &str,
+    description: &str,
+    right_control: impl FnOnce(&mut Ui),
+) {
+    ui.horizontal(|ui| {
+        let left_w = (ui.available_width() * 0.54).max(160.0);
+        ui.vertical(|ui| {
+            ui.set_max_width(left_w);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(
+                RichText::new(title)
+                    .size(13.0)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.label(
+                RichText::new(description)
+                    .size(11.5)
+                    .color(p.text_secondary),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            right_control(ui);
+        });
+    });
+}
+
+fn render_general_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool) {
+    let p = app.palette;
+
+    ui.label(
+        RichText::new("Agent Mode")
+            .size(13.0)
+            .strong()
+            .color(p.text_primary),
+    );
+    ui.add_space(6.0);
+
+    // Side-by-side selectable cards matching Antigravity's General -> Interface Layout cards
+    let gap = 12.0;
+    let card_w = ((ui.available_width() - gap * 2.0) / 3.0).max(140.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        if selectable_option_card(
+            ui,
+            &p,
+            card_w,
+            app.config.agent_mode == AgentMode::Agent,
+            Icon::Code,
+            "Agent",
+            "Full workspace tools, file diffs, shell commands, and MCP execution.",
+        ) {
+            app.config.agent_mode = AgentMode::Agent;
+            *config_dirty = true;
+        }
+        if selectable_option_card(
+            ui,
+            &p,
+            card_w,
+            app.config.agent_mode == AgentMode::Plan,
+            Icon::Layers,
+            "Plan (Read-Only)",
+            "Inspects files and maps out architecture without mutating workspace files.",
+        ) {
+            app.config.agent_mode = AgentMode::Plan;
+            *config_dirty = true;
+        }
+        if selectable_option_card(
+            ui,
+            &p,
+            card_w,
+            app.config.agent_mode == AgentMode::Chat,
+            Icon::Sparkle,
+            "Direct Chat",
+            "Pure NCX LLM conversation without filesystem or shell tool bindings.",
+        ) {
+            app.config.agent_mode = AgentMode::Chat;
+            *config_dirty = true;
+        }
+    });
+
+    ui.add_space(18.0);
+    ui.label(
+        RichText::new("Permissions")
+            .size(13.0)
+            .strong()
+            .color(p.text_primary),
+    );
+    ui.add_space(6.0);
+
+    grouped_settings_box(ui, &p, |ui| {
+        setting_row(
+            ui,
+            &p,
+            "Tool Approval Policy",
+            "Controls whether read-only workspace tools run automatically before prompting.",
+            |ui| {
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.approval_policy,
+                    &[
+                        (ApprovalPolicy::AutoReadAskMutate, "Auto-Read"),
+                        (ApprovalPolicy::AskAlways, "Ask Always"),
+                    ],
+                ) {
+                    *config_dirty = true;
+                }
+            },
+        );
+    });
+
+    ui.add_space(18.0);
+    ui.label(
+        RichText::new("Input Box")
+            .size(13.0)
+            .strong()
+            .color(p.text_primary),
+    );
+    ui.add_space(6.0);
+
+    grouped_settings_box(ui, &p, |ui| {
+        setting_row(
+            ui,
+            &p,
+            "Send message",
+            "Choose which key combination submits a prompt in the chat composer.",
+            |ui| {
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.send_with_ctrl_enter,
+                    &[(false, "Enter"), (true, "Ctrl+Enter")],
+                ) {
+                    *config_dirty = true;
+                }
+            },
+        );
+        ui.add_space(8.0);
+        hairline_divider(ui, &p);
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            &p,
+            "Context Inspector Panel",
+            "Show the right-hand session telemetry and workspace files panel in Chat.",
+            |ui| {
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.show_inspector,
+                    &[(false, "Hidden"), (true, "Visible")],
+                ) {
+                    *config_dirty = true;
+                }
+            },
+        );
+    });
+}
+
+fn render_connection_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool) {
+    let p = app.palette;
+
+    // Top Deployment Mode Cards (Cloud vs On-Prem quick switch or indicator)
+    let is_active_cloud = app.config.active_profile().is_some_and(|pr| pr.is_cloud());
+    let first_cloud_id = app
+        .config
+        .profiles
+        .iter()
+        .find(|pr| pr.is_cloud())
+        .map(|pr| pr.id);
+    let first_onprem_id = app
+        .config
+        .profiles
+        .iter()
+        .find(|pr| !pr.is_cloud())
+        .map(|pr| pr.id);
+
+    let gap = 12.0;
+    let half_w = ((ui.available_width() - gap) * 0.5).max(180.0);
+    let mut switch_profile_to: Option<Uuid> = None;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        if selectable_option_card(
+            ui,
+            &p,
+            half_w,
+            is_active_cloud,
+            Icon::Cloud,
+            "NCX Cloud",
+            "Official HTTPS *.ncx.one regional gateways with verified TLS and metered billing.",
+        ) && !is_active_cloud
+            && let Some(id) = first_cloud_id
+        {
+            switch_profile_to = Some(id);
+        }
+        if selectable_option_card(
+            ui,
+            &p,
+            half_w,
+            !is_active_cloud,
+            Icon::Server,
+            "On-Prem / LAN Orchestrator",
+            "Point directly to a local or private-network NCX orchestrator with optional Custom CA.",
+        ) && is_active_cloud
+            && let Some(id) = first_onprem_id
+        {
+            switch_profile_to = Some(id);
+        }
+    });
+
+    ui.add_space(16.0);
+
+    // Active Profile Header + Test Connection + Add Profile toggle
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Active Profile")
+                .size(13.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let test_btn = egui::Button::new(
+                RichText::new(if app.testing_connection {
+                    "Testing..."
+                } else {
+                    "Test Connection"
+                })
+                .size(12.0)
+                .strong()
+                .color(Color32::WHITE),
+            )
+            .fill(p.accent)
+            .corner_radius(CornerRadius::same(7));
+            if ui.add(test_btn).clicked() && !app.testing_connection {
+                app.testing_connection = true;
+                app.send(UiCommand::TestConnection);
+            }
+
+            let add_btn = egui::Button::new(
+                RichText::new(if app.show_add_profile_form {
+                    "Close Form"
+                } else {
+                    "+ New Profile"
+                })
+                .size(12.0)
+                .color(p.text_primary),
+            )
+            .fill(p.bg_elevated)
+            .stroke(Stroke::new(1.0, p.border_subtle))
+            .corner_radius(CornerRadius::same(7));
+            if ui.add(add_btn).clicked() {
+                app.show_add_profile_form = !app.show_add_profile_form;
+            }
+        });
+    });
+
+    // Connection Probe Inline Result
+    if let Some(probe) = &app.connection_probe {
+        ui.add_space(6.0);
+        match probe {
+            Ok(ok) => {
+                Frame::NONE
+                    .fill(p.bg_canvas)
+                    .stroke(Stroke::new(1.0, p.success))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            status_dot(ui, p.success);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Connected to {} — {} models loaded in {}ms{}",
+                                    ok.endpoint_url,
+                                    ok.model_count,
+                                    ok.latency_ms,
+                                    ok.status_message
+                                        .as_deref()
+                                        .map(|s| format!(" ({s})"))
+                                        .unwrap_or_default()
+                                ))
+                                .size(12.0)
+                                .color(p.success),
+                            );
+                        });
+                    });
+            }
+            Err(err) => {
+                Frame::NONE
+                    .fill(p.bg_canvas)
+                    .stroke(Stroke::new(1.0, p.danger))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("Connection failed: {err}"))
+                                .size(12.0)
+                                .color(p.danger),
+                        );
+                    });
+            }
+        }
+    }
+
+    ui.add_space(8.0);
+
+    // Optional Add New Profile Drawer
+    if app.show_add_profile_form {
+        grouped_settings_box(ui, &p, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Create Connection Profile")
+                        .size(13.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    segmented_control(
+                        ui,
+                        &p,
+                        &mut app.new_profile_is_on_prem,
+                        &[(false, "NCX Cloud"), (true, "On-Prem / LAN")],
+                    );
+                });
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Name").size(12.0).color(p.text_secondary));
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.new_profile_name)
+                        .hint_text("e.g. Lab GPU Cluster")
+                        .desired_width(180.0),
+                );
+                ui.label(RichText::new("URL").size(12.0).color(p.text_secondary));
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.new_profile_url)
+                        .desired_width((ui.available_width() - 135.0).max(160.0)),
+                );
+                let create_btn = egui::Button::new(
+                    RichText::new("Create")
+                        .size(12.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(p.accent)
+                .corner_radius(CornerRadius::same(7));
+                if ui.add(create_btn).clicked() && !app.new_profile_name.trim().is_empty() {
+                    let id = Uuid::new_v4();
+                    let kind = if app.new_profile_is_on_prem {
+                        ProfileKind::OnPrem {
+                            base_url: app.new_profile_url.trim().to_owned(),
+                            custom_ca_pem_path: None,
+                            allow_insecure_tls: false,
+                            auth_optional: true,
+                        }
+                    } else {
+                        ProfileKind::Cloud {
+                            gateway_url: if app.new_profile_url.contains("ncx.one") {
+                                app.new_profile_url.trim().to_owned()
+                            } else {
+                                "https://api.ncx.one/v1".to_owned()
+                            },
+                        }
+                    };
+                    app.config.profiles.push(ConnectionProfile {
+                        id,
+                        name: std::mem::take(&mut app.new_profile_name),
+                        kind,
+                    });
+                    app.config.active_profile_id = id;
+                    app.show_add_profile_form = false;
+                    *config_dirty = true;
+                }
+            });
+        });
+        ui.add_space(10.0);
+    }
+
+    // Active Profile Details Card
+    grouped_settings_box(ui, &p, |ui| {
+        let active_name = app
+            .config
+            .active_profile()
+            .map(|pr| pr.name.clone())
+            .unwrap_or_else(|| "Select...".to_owned());
+
+        setting_row(
+            ui,
+            &p,
+            "Selected Profile",
+            "Choose which saved NCX endpoint is active across Chat and Usage.",
+            |ui| {
+                if app.config.profiles.len() > 1 {
+                    let del_btn =
+                        egui::Button::new(RichText::new("Delete").size(12.0).color(p.danger))
+                            .fill(p.bg_elevated)
+                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .corner_radius(CornerRadius::same(7));
+                    if ui.add(del_btn).clicked() {
+                        let del_id = app.config.active_profile_id;
+                        app.config.profiles.retain(|pr| pr.id != del_id);
+                        app.config.sanitize();
+                        *config_dirty = true;
+                    }
+                }
+                egui::ComboBox::from_id_salt("settings_profile_combo")
+                    .selected_text(active_name)
+                    .width(210.0)
+                    .show_ui(ui, |ui| {
+                        for prof in &app.config.profiles {
+                            let sel = prof.id == app.config.active_profile_id;
+                            let label = format!(
+                                "{} ({})",
+                                prof.name,
+                                if prof.is_cloud() { "Cloud" } else { "On-Prem" }
+                            );
+                            if ui.selectable_label(sel, label).clicked() {
+                                switch_profile_to = Some(prof.id);
+                            }
+                        }
+                    });
+            },
+        );
+
+        ui.add_space(8.0);
+        hairline_divider(ui, &p);
+        ui.add_space(8.0);
+
+        let active_id = app.config.active_profile_id;
+        if let Some(prof) = app.config.active_profile_mut() {
+            setting_row(
+                ui,
+                &p,
+                "Profile Label",
+                "Friendly name displayed in the top bar and sidebar.",
+                |ui| {
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut prof.name).desired_width(230.0))
+                        .changed()
+                    {
+                        *config_dirty = true;
+                    }
+                },
+            );
+
+            ui.add_space(8.0);
+            hairline_divider(ui, &p);
+            ui.add_space(8.0);
+
+            match &mut prof.kind {
+                ProfileKind::Cloud { gateway_url } => {
+                    setting_row(
+                        ui,
+                        &p,
+                        "Regional Gateway",
+                        "Strict HTTPS certificate verification against official *.ncx.one hosts.",
+                        |ui| {
+                            egui::ComboBox::from_id_salt("cloud_gw_preset")
+                                .selected_text(gateway_url.as_str())
+                                .width(260.0)
+                                .show_ui(ui, |ui| {
+                                    for (label, url) in CLOUD_GATEWAY_PRESETS {
+                                        if ui
+                                            .selectable_label(
+                                                gateway_url == url,
+                                                format!("{label} ({url})"),
+                                            )
+                                            .clicked()
+                                        {
+                                            *gateway_url = (*url).to_owned();
+                                            *config_dirty = true;
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                }
+                ProfileKind::OnPrem {
+                    base_url,
+                    custom_ca_pem_path,
+                    allow_insecure_tls,
+                    auth_optional,
+                } => {
+                    setting_row(
+                        ui,
+                        &p,
+                        "Orchestrator Base URL",
+                        "Local or LAN NCX OpenAI-compatible base endpoint (e.g. http://192.168.1.50:8080/v1).",
+                        |ui| {
+                            if ui
+                                .add(egui::TextEdit::singleline(base_url).desired_width(260.0))
+                                .changed()
+                            {
+                                *config_dirty = true;
+                            }
+                        },
+                    );
+                    ui.add_space(8.0);
+                    hairline_divider(ui, &p);
+                    ui.add_space(8.0);
+                    setting_row(
+                        ui,
+                        &p,
+                        "Custom Root CA (PEM)",
+                        &custom_ca_pem_path
+                            .as_ref()
+                            .map(|pb| pb.display().to_string())
+                            .unwrap_or_else(|| "Using OS System Trust Store".to_owned()),
+                        |ui| {
+                            if custom_ca_pem_path.is_some() && ui.button("Clear").clicked() {
+                                *custom_ca_pem_path = None;
+                                *config_dirty = true;
+                            }
+                            if ui.button("Select PEM...").clicked()
+                                && let Some(file) = rfd::FileDialog::new()
+                                    .add_filter("PEM Certificate", &["pem", "crt", "cer"])
+                                    .pick_file()
+                            {
+                                *custom_ca_pem_path = Some(file);
+                                *config_dirty = true;
+                            }
+                        },
+                    );
+                    ui.add_space(8.0);
+                    if ui
+                        .checkbox(
+                            auth_optional,
+                            "Allow unauthenticated LAN requests when no API key is stored",
+                        )
+                        .changed()
+                    {
+                        *config_dirty = true;
+                    }
+                    if ui
+                        .checkbox(
+                            allow_insecure_tls,
+                            "Allow self-signed TLS certificates (isolated LAN only)",
+                        )
+                        .changed()
+                    {
+                        *config_dirty = true;
+                    }
+                    if *allow_insecure_tls {
+                        ui.label(
+                            RichText::new(
+                                "Warning: TLS certificate verification is disabled for this On-Prem profile.",
+                            )
+                            .size(11.5)
+                            .color(p.warning),
+                        );
+                    }
+                }
+            }
+        }
+
+        ui.add_space(8.0);
+        hairline_divider(ui, &p);
+        ui.add_space(8.0);
+
+        // OS Credential Vault API Key row
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("API Key (OS Credential Manager)")
+                    .size(13.0)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            pill_badge(
+                ui,
+                if app.has_api_key {
+                    "Stored in OS Vault"
+                } else {
+                    "Not Set"
+                },
+                p.bg_elevated,
+                if app.has_api_key {
+                    p.success
+                } else {
+                    p.warning
+                },
+            );
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let input_w =
+                (ui.available_width() - if app.has_api_key { 215.0 } else { 125.0 }).max(180.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut app.api_key_input)
+                    .password(true)
+                    .hint_text("sk-mf-... or sk-ncx-... (never written to config.json)")
+                    .desired_width(input_w),
+            );
+            let save_btn = egui::Button::new(
+                RichText::new("Save to Vault")
+                    .size(12.0)
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(p.accent)
+            .corner_radius(CornerRadius::same(7));
+            if ui.add(save_btn).clicked() && !app.api_key_input.trim().is_empty() {
+                let key = SecretString::new(std::mem::take(&mut app.api_key_input));
+                app.send(UiCommand::SetProfileApiKey {
+                    profile_id: active_id,
+                    api_key: key,
+                });
+            }
+            if app.has_api_key {
+                let rm_btn = egui::Button::new(RichText::new("Remove").size(12.0).color(p.danger))
+                    .fill(p.bg_elevated)
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(CornerRadius::same(7));
+                if ui.add(rm_btn).clicked() {
+                    app.send(UiCommand::ClearProfileApiKey(active_id));
+                }
+            }
+        });
+    });
+
+    if let Some(pid) = switch_profile_to {
+        app.send(UiCommand::SwitchProfile(pid));
+    }
+}
+
+fn render_models_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool) {
+    let p = app.palette;
+
+    grouped_settings_box(ui, &p, |ui| {
+        setting_row(
+            ui,
+            &p,
+            "Reasoning Effort",
+            "Controls thinking depth sent to NCX reasoning models (Auto / Off / Low / Medium / High).",
+            |ui| {
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.inference.reasoning_effort,
+                    &[
+                        (ReasoningEffort::Auto, "Auto"),
+                        (ReasoningEffort::None, "Off"),
+                        (ReasoningEffort::Low, "Low"),
+                        (ReasoningEffort::Medium, "Med"),
+                        (ReasoningEffort::High, "High"),
+                    ],
+                ) {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "NCX Routing Mode",
+            "Select automatic routing, speculative decoding, consensus, or pipeline sharding.",
+            |ui| {
+                egui::ComboBox::from_id_salt("settings_routing_mode")
+                    .selected_text(&app.config.inference.routing_mode)
+                    .width(190.0)
+                    .show_ui(ui, |ui| {
+                        for rm in ROUTING_MODES {
+                            if ui
+                                .selectable_label(app.config.inference.routing_mode == *rm, *rm)
+                                .clicked()
+                            {
+                                app.config.inference.routing_mode = (*rm).to_owned();
+                                *config_dirty = true;
+                            }
+                        }
+                    });
+            },
+        );
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "VRAM Keep-Alive",
+            "Residency pinning on NCX inference workers (e.g. -1, 15m, 1h).",
+            |ui| {
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut app.config.inference.keep_alive)
+                            .desired_width(90.0),
+                    )
+                    .changed()
+                {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Context Window (num_ctx)",
+            "Requested token window allocated on the NCX worker (4,096 to 131,072).",
+            |ui| {
+                if ui
+                    .add(
+                        egui::Slider::new(&mut app.config.inference.num_ctx, 4096..=131_072)
+                            .step_by(4096.0),
+                    )
+                    .changed()
+                {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Temperature",
+            "Lower values favor deterministic coding edits; higher values increase creativity.",
+            |ui| {
+                if ui
+                    .add(egui::Slider::new(
+                        &mut app.config.inference.temperature,
+                        0.0..=2.0,
+                    ))
+                    .changed()
+                {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Max Output Tokens",
+            "Upper limit on completion tokens per model turn.",
+            |ui| {
+                if ui
+                    .add(egui::Slider::new(
+                        &mut app.config.inference.max_tokens,
+                        256..=32_768,
+                    ))
+                    .changed()
+                {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Max Agent Steps / Turn",
+            "Hard cap on autonomous tool-call loops per user prompt to prevent runaway runs.",
+            |ui| {
+                if ui
+                    .add(egui::Slider::new(
+                        &mut app.config.inference.max_agent_steps,
+                        1..=30,
+                    ))
+                    .changed()
+                {
+                    *config_dirty = true;
+                }
+            },
+        );
+    });
+}
+
+fn render_security_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool) {
+    let p = app.palette;
+
+    grouped_settings_box(ui, &p, |ui| {
+        setting_row(
+            ui,
+            &p,
+            "X-NCX-Privacy-Shield",
+            "Gateway-level PII, secret, and prompt-injection protection applied before inference.",
+            |ui| {
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.inference.privacy_shield,
+                    &[
+                        (PrivacyShieldMode::Redact, "Redact"),
+                        (PrivacyShieldMode::Strict, "Strict"),
+                        (PrivacyShieldMode::Off, "Off"),
+                    ],
+                ) {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        if app.config.inference.privacy_shield == PrivacyShieldMode::Off {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Warning: Privacy Shield is OFF. Raw prompts will bypass automatic PII and credential scrubbing.",
+                )
+                .size(11.5)
+                .color(p.danger),
+            );
+        }
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Tool Approval Policy",
+            "High-risk shell commands and writes to .git / .env / keys ALWAYS require explicit approval.",
+            |ui| {
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.approval_policy,
+                    &[
+                        (ApprovalPolicy::AutoReadAskMutate, "Auto-Read"),
+                        (ApprovalPolicy::AskAlways, "Ask Always"),
+                    ],
+                ) {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "Shell Command Timeout (s)",
+            "Maximum duration allowed for an approved run_command invocation before termination.",
+            |ui| {
+                if ui
+                    .add(egui::Slider::new(
+                        &mut app.config.inference.command_timeout_secs,
+                        5..=300,
+                    ))
+                    .changed()
+                {
+                    *config_dirty = true;
+                }
+            },
+        );
+    });
+
+    ui.add_space(14.0);
+    grouped_settings_box(ui, &p, |ui| {
+        ui.label(
+            RichText::new("Zero-Trust Guardrails Enforced in Rust")
+                .size(12.5)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(6.0);
+        for bullet in [
+            "API keys and MCP secrets are stored strictly in the OS Credential Manager and zeroized on drop.",
+            "Workspace file tools canonicalize every path to block symlink escapes and traversal outside the opened folder.",
+            "Workspace SKILL.md files and MCP servers require explicit Trust before execution or prompt injection.",
+            "HTTP clients disable automatic redirects to prevent Bearer token leakage.",
+        ] {
+            ui.label(
+                RichText::new(format!("•  {bullet}"))
+                    .size(12.0)
+                    .color(p.text_secondary),
+            );
+        }
+    });
+}
+
+fn render_appearance_tab(
+    app: &mut NcxAgentApp,
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    config_dirty: &mut bool,
+) {
+    let p = app.palette;
+
+    let gap = 14.0;
+    let half_w = ((ui.available_width() - gap) * 0.5).max(180.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        if selectable_option_card(
+            ui,
+            &p,
+            half_w,
+            app.config.theme == ThemeMode::Dark,
+            Icon::Moon,
+            "Dark Mode (Default)",
+            "Pure neutral carbon canvas (#0A0A0C) with matte charcoal rails and quiet hairline depth.",
+        ) {
+            app.config.theme = ThemeMode::Dark;
+            app.applied_theme = ThemeMode::Dark;
+            app.palette = crate::theme::apply_theme(ctx, ThemeMode::Dark);
+            *config_dirty = true;
+        }
+        if selectable_option_card(
+            ui,
+            &p,
+            half_w,
+            app.config.theme == ThemeMode::Light,
+            Icon::Sun,
+            "Light Mode",
+            "Crisp studio white workspace with subtle zinc dividers and high-contrast typography.",
+        ) {
+            app.config.theme = ThemeMode::Light;
+            app.applied_theme = ThemeMode::Light;
+            app.palette = crate::theme::apply_theme(ctx, ThemeMode::Light);
+            *config_dirty = true;
+        }
+    });
+}
+
+fn render_about_tab(app: &NcxAgentApp, ui: &mut Ui) {
+    let p = app.palette;
+
+    grouped_settings_box(ui, &p, |ui| {
+        ui.horizontal(|ui| {
+            if let Some(tex) = &app.app_icon_tex {
+                ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(44.0, 44.0)));
+                ui.add_space(10.0);
+            }
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("NCX-Agent v{}", ncx_core::APP_VERSION))
+                            .size(16.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    pill_badge(ui, "Pure Rust", p.accent_card_bg, p.accent);
+                    pill_badge(ui, "#![forbid(unsafe_code)]", p.bg_elevated, p.success);
+                });
+                ui.label(
+                    RichText::new(
+                        "Native Antigravity-inspired AI Agent Harness for NuCompute Exchange (NCX API v4.2.5).",
+                    )
+                    .size(12.5)
+                    .color(p.text_secondary),
+                );
+            });
+        });
+
+        ui.add_space(12.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        for (k, v) in [
+            ("Release Model", "Semantic Versioning (SemVer 2.0)"),
+            (
+                "Memory Safety",
+                "100% safe Rust — zero WebView, bounded streaming buffers",
+            ),
+            (
+                "CVE Audit",
+                "Verified zero-CVE & zero-warning via cargo-audit",
+            ),
+            (
+                "Documentation",
+                "docs/GETTING_STARTED.md, docs/CHANGE_LOG.md, docs/SECURITY_AUDIT.md",
+            ),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(k).size(12.0).strong().color(p.text_secondary));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(v).size(12.0).color(p.text_muted));
+                });
+            });
+            ui.add_space(4.0);
+        }
+    });
 }

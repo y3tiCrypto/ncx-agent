@@ -1,487 +1,881 @@
-use egui::{Color32, Frame, Margin, RichText, Ui};
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 use ncx_core::{UiCommand, UsageQuery};
 
-use crate::app::NcxAgentApp;
-use crate::theme::{card_frame, format_tokens_short, pill_badge, status_dot};
+use crate::app::{NcxAgentApp, SettingsTab, UsagePeriodTab};
+use crate::icons::{Icon, icon_button, paint_icon};
+use crate::theme::{
+    ThemePalette, format_tokens_short, full_width_card, hairline_divider, pill_badge,
+    segmented_control, status_dot,
+};
+
+const PAGE_MAX_WIDTH: f32 = 960.0;
 
 pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
     let p = app.palette;
+    let mut open_conn_settings = false;
 
-    Frame::NONE.inner_margin(Margin::same(20)).show(ui, |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("usage_dashboard_scroll")
-            .show(ui, |ui| {
-                // Section 1: Account Usage Metering (GET /v1/usage)
-                card_frame(&p).show(ui, |ui| {
+    egui::ScrollArea::vertical()
+        .id_salt("usage_dashboard_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let avail = ui.available_width();
+            let col_w = (avail - 48.0).clamp(480.0, PAGE_MAX_WIDTH);
+            let side_pad = ((avail - col_w) * 0.5).max(16.0);
+
+            ui.add_space(20.0);
+            ui.horizontal(|ui| {
+                ui.add_space(side_pad);
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+
+                    // Page Header Row
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("NCX Account Usage & Metering (GET /v1/usage)")
-                                .size(15.0)
-                                .strong()
-                                .color(p.text_primary),
-                        );
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new("Usage, Billing & Fleet Telemetry")
+                                    .size(20.0)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Live account metering, billing receipt verification, and NCX GPU network health.",
+                                )
+                                .size(12.5)
+                                .color(p.text_secondary),
+                            );
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Fetch 30 UTC Days").clicked() {
-                                app.usage_ui.days_choice = 30;
-                                app.usage_ui.loading_usage = true;
-                                app.send(UiCommand::FetchUsage(UsageQuery::Days(30)));
-                            }
-                            if ui.button("Fetch 7 UTC Days").clicked() {
-                                app.usage_ui.days_choice = 7;
-                                app.usage_ui.loading_usage = true;
-                                app.send(UiCommand::FetchUsage(UsageQuery::Days(7)));
+                            if icon_button(
+                                ui,
+                                Icon::Refresh,
+                                14.0,
+                                p.text_secondary,
+                                p.bg_hover,
+                                "Refresh usage, fleet telemetry & platform status",
+                            )
+                            .clicked()
+                            {
+                                trigger_usage_query(app);
+                                app.usage_ui.loading_stats = true;
+                                app.send(UiCommand::FetchStatsMetrics(
+                                    app.usage_ui.stats_timespan.clone(),
+                                ));
+                                app.usage_ui.loading_status = true;
+                                app.send(UiCommand::FetchPlatformStatus);
                             }
                         });
                     });
 
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Exact UTC Month (YYYY-MM):");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut app.usage_ui.month_input)
-                                .desired_width(90.0),
-                        );
-                        if ui.button("Reconcile Month").clicked() {
-                            app.usage_ui.loading_usage = true;
-                            app.send(UiCommand::FetchUsage(UsageQuery::Month(
-                                app.usage_ui.month_input.trim().to_owned(),
-                            )));
-                        }
+                    ui.add_space(16.0);
 
-                        ui.separator();
-                        ui.label("Range:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut app.usage_ui.from_input)
-                                .desired_width(96.0),
-                        );
-                        ui.label("→");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut app.usage_ui.to_input)
-                                .desired_width(96.0),
-                        );
-                        if ui.button("Query Range").clicked() {
-                            app.usage_ui.loading_usage = true;
-                            app.send(UiCommand::FetchUsage(UsageQuery::Range {
-                                from: app.usage_ui.from_input.trim().to_owned(),
-                                to: app.usage_ui.to_input.trim().to_owned(),
-                            }));
-                        }
-                    });
+                    // 1. Account Usage & Metering (GET /v1/usage)
+                    render_account_usage_card(app, ui, &p, &mut open_conn_settings);
+                    ui.add_space(14.0);
 
-                    ui.add_space(8.0);
-                    if app.usage_ui.loading_usage {
-                        ui.label(
-                            RichText::new("Fetching live usage from NCX API...").color(p.accent),
-                        );
-                    } else if let Some(res) = &app.usage_ui.report {
-                        match res {
-                            Ok(rep) => {
-                                ui.horizontal_wrapped(|ui| {
-                                    kpi_tile(ui, &p, "Period", &rep.period_label, p.accent);
-                                    kpi_tile(
-                                        ui,
-                                        &p,
-                                        "Wallet Balance",
-                                        &rep.balance_usd
-                                            .map(|v| format!("${v:.2}"))
-                                            .unwrap_or_else(|| "-".to_owned()),
-                                        p.success,
-                                    );
-                                    kpi_tile(
-                                        ui,
-                                        &p,
-                                        "Total Tokens",
-                                        &rep.total_tokens
-                                            .map(format_tokens_short)
-                                            .unwrap_or_else(|| "-".to_owned()),
-                                        p.text_primary,
-                                    );
-                                    kpi_tile(
-                                        ui,
-                                        &p,
-                                        "Period Spend",
-                                        &rep.total_cost_usd
-                                            .map(|v| format!("${v:.4}"))
-                                            .unwrap_or_else(|| "-".to_owned()),
-                                        p.warning,
-                                    );
-                                    kpi_tile(
-                                        ui,
-                                        &p,
-                                        "Rig Scope",
-                                        rep.rig_scope.as_deref().unwrap_or("-"),
-                                        p.accent,
-                                    );
-                                });
+                    // 2. Single-Call Billing Receipt Verifier
+                    render_receipt_card(app, ui, &p);
+                    ui.add_space(14.0);
 
-                                if !rep.daily_rows.is_empty() {
-                                    ui.add_space(8.0);
-                                    egui::Grid::new("usage_daily_grid")
-                                        .striped(true)
-                                        .spacing([20.0, 4.0])
-                                        .show(ui, |ui| {
-                                            ui.strong("UTC Date");
-                                            ui.strong("Tokens");
-                                            ui.strong("Spend (USD)");
-                                            ui.strong("Requests");
-                                            ui.end_row();
-                                            for row in &rep.daily_rows {
-                                                ui.label(&row.date);
-                                                ui.label(format_tokens_short(row.tokens));
-                                                ui.label(format!("${:.4}", row.cost_usd));
-                                                ui.label(row.requests.to_string());
-                                                ui.end_row();
-                                            }
-                                        });
-                                }
+                    // 3. NCX Fleet Telemetry & Live GPU Distribution (GET /v1/stats/metrics)
+                    render_fleet_telemetry_card(app, ui, &p);
+                    ui.add_space(14.0);
 
-                                ui.add_space(6.0);
-                                egui::CollapsingHeader::new("Raw /v1/usage JSON Response").show(
-                                    ui,
-                                    |ui| {
-                                        let pretty = serde_json::to_string_pretty(&rep.raw)
-                                            .unwrap_or_default();
-                                        ui.label(
-                                            RichText::new(pretty)
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(p.text_secondary),
-                                        );
-                                    },
-                                );
-                            }
-                            Err(err) => {
-                                ui.label(RichText::new(err).color(p.warning));
-                            }
-                        }
-                    } else {
-                        ui.label(
-                            RichText::new(
-                                "Click a period button above to pull live usage from NCX API.",
-                            )
-                            .color(p.text_muted),
-                        );
-                    }
+                    // 4. Platform Operational Status (GET /api/v1/status)
+                    render_platform_status_card(app, ui, &p);
+                    ui.add_space(14.0);
+
+                    // 5. Active Conversation Local Ledger
+                    render_local_ledger_card(app, ui, &p);
+                    ui.add_space(28.0);
                 });
+            });
+        });
 
-                ui.add_space(10.0);
+    if open_conn_settings {
+        app.open_settings(SettingsTab::Connection);
+    }
+}
 
-                // Section 2: Per-Call Billing Receipt Verifier (GET /v1/usage?request_id=...)
-                card_frame(&p).show(ui, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "Single-Call Billing Receipt Verifier (GET /v1/usage?request_id=...)",
-                        )
+fn trigger_usage_query(app: &mut NcxAgentApp) {
+    app.usage_ui.loading_usage = true;
+    let q = match app.usage_ui.period_tab {
+        UsagePeriodTab::Days7 => UsageQuery::Days(7),
+        UsagePeriodTab::Days30 => UsageQuery::Days(30),
+        UsagePeriodTab::Month => UsageQuery::Month(app.usage_ui.month_input.trim().to_owned()),
+        UsagePeriodTab::Range => UsageQuery::Range {
+            from: app.usage_ui.from_input.trim().to_owned(),
+            to: app.usage_ui.to_input.trim().to_owned(),
+        },
+    };
+    app.send(UiCommand::FetchUsage(q));
+}
+
+fn render_account_usage_card(
+    app: &mut NcxAgentApp,
+    ui: &mut Ui,
+    p: &ThemePalette,
+    open_conn_settings: &mut bool,
+) {
+    full_width_card(ui, p, |ui| {
+        ui.horizontal(|ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                paint_icon(ui, Icon::Chart, 15.0, p.accent);
+                ui.label(
+                    RichText::new("Account Usage & Metering")
                         .size(14.5)
                         .strong()
                         .color(p.text_primary),
+                );
+                pill_badge(ui, "GET /v1/usage", p.bg_elevated, p.text_muted);
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if segmented_control(
+                    ui,
+                    p,
+                    &mut app.usage_ui.period_tab,
+                    &[
+                        (UsagePeriodTab::Days7, "7d"),
+                        (UsagePeriodTab::Days30, "30d"),
+                        (UsagePeriodTab::Month, "UTC Month"),
+                        (UsagePeriodTab::Range, "Range"),
+                    ],
+                ) && matches!(
+                    app.usage_ui.period_tab,
+                    UsagePeriodTab::Days7 | UsagePeriodTab::Days30
+                ) {
+                    trigger_usage_query(app);
+                }
+            });
+        });
+
+        // Secondary parameter bar only when Month or Custom Range is active
+        match app.usage_ui.period_tab {
+            UsagePeriodTab::Month => {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("UTC Month (YYYY-MM):")
+                            .size(12.0)
+                            .color(p.text_secondary),
                     );
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut app.usage_ui.receipt_input)
-                                .hint_text(
-                                    "Enter X-Request-Id, chatcmpl-swarm-..., or receipt_hash",
-                                )
-                                .desired_width(360.0),
-                        );
-                        let verify_btn = egui::Button::new(
-                            RichText::new("Verify Receipt")
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(p.accent);
-                        if ui.add(verify_btn).clicked()
-                            && !app.usage_ui.receipt_input.trim().is_empty()
-                        {
-                            app.usage_ui.loading_receipt = true;
-                            app.send(UiCommand::LookupReceipt(
-                                app.usage_ui.receipt_input.trim().to_owned(),
-                            ));
-                        }
-                    });
-                    if app.usage_ui.loading_receipt {
-                        ui.label(RichText::new("Verifying receipt...").color(p.accent));
-                    } else if let Some(res) = &app.usage_ui.receipt {
-                        match res {
-                            Ok(rec) => {
-                                ui.horizontal_wrapped(|ui| {
-                                    pill_badge(
-                                        ui,
-                                        if rec.billed {
-                                            "BILLED"
-                                        } else {
-                                            "NOT BILLED ($0.00)"
-                                        },
-                                        p.bg_elevated,
-                                        if rec.billed { p.success } else { p.warning },
-                                    );
-                                    if let Some(m) = &rec.model {
-                                        ui.label(format!("Model: {m}"));
-                                    }
-                                    if let Some(t) = rec.total_tokens {
-                                        ui.label(format!("Tokens: {t}"));
-                                    }
-                                    if let Some(c) = rec.cost_usd {
-                                        ui.label(format!("Cost: ${c:.4}"));
-                                    }
-                                });
-                            }
-                            Err(e) => {
-                                ui.label(RichText::new(e).color(p.danger));
-                            }
-                        }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.usage_ui.month_input)
+                            .desired_width(100.0),
+                    );
+                    let btn = egui::Button::new(
+                        RichText::new("Reconcile Month")
+                            .size(12.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.accent)
+                    .corner_radius(CornerRadius::same(7));
+                    if ui.add(btn).clicked() {
+                        trigger_usage_query(app);
                     }
                 });
-
+            }
+            UsagePeriodTab::Range => {
                 ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("From").size(12.0).color(p.text_secondary));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.usage_ui.from_input)
+                            .desired_width(105.0),
+                    );
+                    ui.label(RichText::new("to").size(12.0).color(p.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.usage_ui.to_input).desired_width(105.0),
+                    );
+                    let btn = egui::Button::new(
+                        RichText::new("Query Range")
+                            .size(12.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.accent)
+                    .corner_radius(CornerRadius::same(7));
+                    if ui.add(btn).clicked() {
+                        trigger_usage_query(app);
+                    }
+                });
+            }
+            _ => {}
+        }
 
-                // Section 3: Ecosystem Telemetry Charts (GET /v1/stats/metrics)
-                card_frame(&p).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("NCX Fleet Telemetry & Graphs (GET /v1/stats/metrics)")
-                                .size(14.5)
-                                .strong()
-                                .color(p.text_primary),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            for ts in ["30d", "7d", "24h"] {
-                                if ui.button(ts).clicked() {
-                                    app.usage_ui.stats_timespan = ts.to_owned();
-                                    app.usage_ui.loading_stats = true;
-                                    app.send(UiCommand::FetchStatsMetrics(ts.to_owned()));
-                                }
-                            }
-                        });
-                    });
+        ui.add_space(12.0);
 
-                    if app.usage_ui.loading_stats {
-                        ui.label(RichText::new("Loading telemetry metrics...").color(p.accent));
-                    } else if let Some(res) = &app.usage_ui.stats {
-                        match res {
-                            Ok(metrics) => {
-                                let s = &metrics.summary;
-                                ui.horizontal_wrapped(|ui| {
-                                    kpi_tile(
-                                        ui,
-                                        &p,
-                                        "Online Nodes",
-                                        &format!("{}/{}", s.online_nodes, s.total_compute_nodes),
-                                        p.success,
-                                    );
-                                    kpi_tile(
-                                        ui,
-                                        &p,
-                                        "Active Units",
-                                        &s.total_active_units.to_string(),
-                                        p.accent,
-                                    );
-                                    kpi_tile(
-                                        ui,
-                                        &p,
-                                        "TFLOPS Capacity",
-                                        &format!("{:.1}", s.total_tflops_capacity),
-                                        p.text_primary,
-                                    );
-                                    kpi_tile(
-                                        ui,
-                                        &p,
-                                        "24h Inferences",
-                                        &s.total_inferences_24h.to_string(),
-                                        p.accent,
-                                    );
-                                    kpi_tile(
-                                        ui,
-                                        &p,
-                                        "Avg GPU Temp",
-                                        &format!("{:.1}°C", s.avg_gpu_temperature_c),
-                                        p.warning,
-                                    );
-                                    kpi_tile(
-                                        ui,
-                                        &p,
-                                        "Avg Power",
-                                        &format!("{:.0}W", s.avg_power_draw_w),
-                                        p.text_secondary,
-                                    );
-                                });
+        if app.usage_ui.loading_usage {
+            ui.label(RichText::new("Fetching live account usage from NCX...").color(p.accent));
+        } else if let Some(res) = &app.usage_ui.report {
+            match res {
+                Ok(rep) => {
+                    let balance = rep
+                        .balance_usd
+                        .map(|v| format!("${v:.2}"))
+                        .unwrap_or_else(|| "-".to_owned());
+                    let tokens = rep
+                        .total_tokens
+                        .map(format_tokens_short)
+                        .unwrap_or_else(|| "-".to_owned());
+                    let spend = rep
+                        .total_cost_usd
+                        .map(|v| format!("${v:.4}"))
+                        .unwrap_or_else(|| "-".to_owned());
+                    let scope = rep.rig_scope.as_deref().unwrap_or("-");
 
-                                for (key, chart) in &metrics.charts {
-                                    if chart.datasets.is_empty() {
-                                        continue;
-                                    }
-                                    ui.add_space(8.0);
+                    kpi_row(
+                        ui,
+                        p,
+                        &[
+                            ("Period", &rep.period_label, p.accent),
+                            ("Wallet Balance", &balance, p.success),
+                            ("Total Tokens", &tokens, p.text_primary),
+                            ("Period Spend", &spend, p.warning),
+                            ("Rig Scope", scope, p.text_secondary),
+                        ],
+                    );
+
+                    if !rep.daily_rows.is_empty() {
+                        ui.add_space(12.0);
+                        hairline_divider(ui, p);
+                        ui.add_space(8.0);
+                        egui::Grid::new("usage_daily_grid")
+                            .striped(true)
+                            .min_col_width(120.0)
+                            .spacing([24.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("UTC Date")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(p.text_muted),
+                                );
+                                ui.label(
+                                    RichText::new("Tokens")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(p.text_muted),
+                                );
+                                ui.label(
+                                    RichText::new("Spend (USD)")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(p.text_muted),
+                                );
+                                ui.label(
+                                    RichText::new("Requests")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(p.text_muted),
+                                );
+                                ui.end_row();
+
+                                for row in &rep.daily_rows {
                                     ui.label(
-                                        RichText::new(&chart.title)
-                                            .strong()
+                                        RichText::new(&row.date)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(p.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new(format_tokens_short(row.tokens))
+                                            .size(12.0)
+                                            .color(p.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("${:.4}", row.cost_usd))
+                                            .size(12.0)
                                             .color(p.text_secondary),
                                     );
+                                    ui.label(
+                                        RichText::new(row.requests.to_string())
+                                            .size(12.0)
+                                            .color(p.text_secondary),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    }
+
+                    ui.add_space(10.0);
+                    egui::CollapsingHeader::new(
+                        RichText::new("Inspect Raw /v1/usage JSON")
+                            .size(12.0)
+                            .color(p.text_muted),
+                    )
+                    .id_salt("usage_raw_json")
+                    .show(ui, |ui| {
+                        let pretty = serde_json::to_string_pretty(&rep.raw).unwrap_or_default();
+                        Frame::NONE
+                            .fill(p.bg_code)
+                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(pretty)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(p.text_secondary),
+                                );
+                            });
+                    });
+                }
+                Err(err) => {
+                    Frame::NONE
+                        .fill(p.bg_canvas)
+                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                status_dot(ui, p.warning);
+                                ui.label(RichText::new(err).size(12.5).color(p.text_secondary));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let cfg_btn = egui::Button::new(
+                                            RichText::new("Configure API Key")
+                                                .size(12.0)
+                                                .color(p.text_primary),
+                                        )
+                                        .fill(p.bg_active_row)
+                                        .corner_radius(CornerRadius::same(7));
+                                        if ui.add(cfg_btn).clicked() {
+                                            *open_conn_settings = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+            }
+        } else {
+            ui.label(
+                RichText::new("Select a period above to fetch account metering from NCX.")
+                    .size(12.5)
+                    .color(p.text_muted),
+            );
+        }
+    });
+}
+
+fn render_receipt_card(app: &mut NcxAgentApp, ui: &mut Ui, p: &ThemePalette) {
+    full_width_card(ui, p, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Single-Call Billing Receipt Verifier")
+                    .size(14.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            pill_badge(
+                ui,
+                "GET /v1/usage?request_id=...",
+                p.bg_elevated,
+                p.text_muted,
+            );
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let input_w = (ui.available_width() - 132.0).max(200.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut app.usage_ui.receipt_input)
+                    .hint_text("Paste X-Request-Id, chatcmpl-swarm-..., or receipt_hash")
+                    .desired_width(input_w),
+            );
+            let verify_btn = egui::Button::new(
+                RichText::new("Verify Receipt")
+                    .size(12.0)
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(p.accent)
+            .corner_radius(CornerRadius::same(7));
+            if ui.add(verify_btn).clicked() && !app.usage_ui.receipt_input.trim().is_empty() {
+                app.usage_ui.loading_receipt = true;
+                app.send(UiCommand::LookupReceipt(
+                    app.usage_ui.receipt_input.trim().to_owned(),
+                ));
+            }
+        });
+
+        if app.usage_ui.loading_receipt {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Verifying cryptographic receipt...").color(p.accent));
+        } else if let Some(res) = &app.usage_ui.receipt {
+            ui.add_space(8.0);
+            match res {
+                Ok(rec) => {
+                    ui.horizontal_wrapped(|ui| {
+                        pill_badge(
+                            ui,
+                            if rec.billed {
+                                "BILLED"
+                            } else {
+                                "NOT BILLED ($0.00)"
+                            },
+                            p.bg_elevated,
+                            if rec.billed { p.success } else { p.warning },
+                        );
+                        if let Some(m) = &rec.model {
+                            ui.label(
+                                RichText::new(format!("Model: {m}"))
+                                    .size(12.5)
+                                    .color(p.text_primary),
+                            );
+                        }
+                        if let Some(t) = rec.total_tokens {
+                            ui.label(
+                                RichText::new(format!("Tokens: {}", format_tokens_short(t)))
+                                    .size(12.5)
+                                    .color(p.text_secondary),
+                            );
+                        }
+                        if let Some(c) = rec.cost_usd {
+                            ui.label(
+                                RichText::new(format!("Cost: ${c:.4}"))
+                                    .size(12.5)
+                                    .color(p.success),
+                            );
+                        }
+                    });
+                }
+                Err(e) => {
+                    ui.label(RichText::new(e).size(12.0).color(p.danger));
+                }
+            }
+        }
+    });
+}
+
+fn render_fleet_telemetry_card(app: &mut NcxAgentApp, ui: &mut Ui, p: &ThemePalette) {
+    full_width_card(ui, p, |ui| {
+        ui.horizontal(|ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                paint_icon(ui, Icon::Server, 15.0, p.accent);
+                ui.label(
+                    RichText::new("NCX Fleet Telemetry & GPU Network")
+                        .size(14.5)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                pill_badge(ui, "GET /v1/stats/metrics", p.bg_elevated, p.text_muted);
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut ts_idx: u8 = match app.usage_ui.stats_timespan.as_str() {
+                    "24h" => 0,
+                    "30d" => 2,
+                    _ => 1,
+                };
+                if segmented_control(ui, p, &mut ts_idx, &[(0, "24h"), (1, "7d"), (2, "30d")]) {
+                    let ts = match ts_idx {
+                        0 => "24h",
+                        2 => "30d",
+                        _ => "7d",
+                    };
+                    app.usage_ui.stats_timespan = ts.to_owned();
+                    app.usage_ui.loading_stats = true;
+                    app.send(UiCommand::FetchStatsMetrics(ts.to_owned()));
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        if app.usage_ui.loading_stats {
+            ui.label(RichText::new("Loading live NCX fleet telemetry...").color(p.accent));
+        } else if let Some(res) = &app.usage_ui.stats {
+            match res {
+                Ok(metrics) => {
+                    let s = &metrics.summary;
+                    let nodes_str = format!("{}/{}", s.online_nodes, s.total_compute_nodes);
+                    let units_str = s.total_active_units.to_string();
+                    let tflops_str = format!("{:.1}", s.total_tflops_capacity);
+                    let inf_str = s.total_inferences_24h.to_string();
+                    let temp_str = format!("{:.1}°C", s.avg_gpu_temperature_c);
+                    let pwr_str = format!("{:.0}W", s.avg_power_draw_w);
+
+                    kpi_row(
+                        ui,
+                        p,
+                        &[
+                            ("Online Nodes", &nodes_str, p.success),
+                            ("Active Units", &units_str, p.accent),
+                            ("TFLOPS", &tflops_str, p.text_primary),
+                            ("24h Inferences", &inf_str, p.accent),
+                            ("Avg GPU Temp", &temp_str, p.warning),
+                            ("Avg Power", &pwr_str, p.text_secondary),
+                        ],
+                    );
+
+                    // Render live horizontal bar charts for distribution series (e.g. gpu_brand_distribution)
+                    for chart in metrics.charts.values() {
+                        if !chart.series.is_empty() && !chart.labels.is_empty() {
+                            ui.add_space(14.0);
+                            hairline_divider(ui, p);
+                            ui.add_space(10.0);
+                            render_distribution_bars(
+                                ui,
+                                p,
+                                &chart.title,
+                                &chart.labels,
+                                &chart.series,
+                            );
+                        }
+                    }
+
+                    // Render time-series line charts cleanly
+                    let palette_colors = [
+                        p.accent,
+                        p.success,
+                        p.warning,
+                        Color32::from_rgb(56, 189, 248),
+                    ];
+                    for (key, chart) in &metrics.charts {
+                        if chart.datasets.is_empty() {
+                            continue;
+                        }
+                        let has_signal = chart
+                            .datasets
+                            .iter()
+                            .any(|ds| ds.data.iter().any(|&v| v.abs() > f64::EPSILON));
+
+                        ui.add_space(14.0);
+                        hairline_divider(ui, p);
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&chart.title)
+                                    .size(13.0)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                            if !has_signal {
+                                pill_badge(
+                                    ui,
+                                    "No activity in selected window",
+                                    p.bg_elevated,
+                                    p.text_muted,
+                                );
+                            }
+                        });
+
+                        if has_signal {
+                            ui.add_space(6.0);
+                            Frame::NONE
+                                .fill(p.bg_canvas)
+                                .stroke(Stroke::new(1.0, p.border_subtle))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
                                     Plot::new(format!("ncx_plot_{key}"))
-                                        .height(180.0)
+                                        .height(175.0)
+                                        .include_y(0.0)
+                                        .show_background(false)
                                         .legend(Legend::default())
                                         .show(ui, |plot_ui| {
-                                            for ds in &chart.datasets {
+                                            for (idx, ds) in chart.datasets.iter().enumerate() {
                                                 let pts: PlotPoints<'_> = ds
                                                     .data
                                                     .iter()
                                                     .enumerate()
                                                     .map(|(i, y)| [i as f64, *y])
                                                     .collect();
-                                                plot_ui.line(Line::new(&ds.name, pts));
+                                                let col =
+                                                    palette_colors[idx % palette_colors.len()];
+                                                plot_ui.line(
+                                                    Line::new(&ds.name, pts).color(col).width(2.0),
+                                                );
                                             }
                                         });
-                                }
-                            }
-                            Err(err) => {
-                                ui.label(RichText::new(err).color(p.warning));
-                            }
-                        }
-                    }
-                });
-
-                ui.add_space(10.0);
-
-                // Section 4: Gateway & Fleet Operational Status (GET /api/v1/status)
-                card_frame(&p).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Platform Operational Status (GET /api/v1/status)")
-                                .size(14.5)
-                                .strong()
-                                .color(p.text_primary),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Refresh Status").clicked() {
-                                app.usage_ui.loading_status = true;
-                                app.send(UiCommand::FetchPlatformStatus);
-                            }
-                        });
-                    });
-                    if app.usage_ui.loading_status {
-                        ui.label(RichText::new("Checking platform status...").color(p.accent));
-                    } else if let Some(res) = &app.usage_ui.status {
-                        match res {
-                            Ok(st) => {
-                                ui.horizontal(|ui| {
-                                    let ok = st.overall.status.eq_ignore_ascii_case("operational");
-                                    status_dot(ui, if ok { p.success } else { p.warning });
-                                    ui.label(
-                                        RichText::new(&st.overall.message)
-                                            .strong()
-                                            .color(p.text_primary),
-                                    );
-                                    pill_badge(
-                                        ui,
-                                        &format!(
-                                            "{}/{} nodes • {:.1}% uptime",
-                                            st.infrastructure.summary.online_nodes,
-                                            st.infrastructure.summary.total_nodes,
-                                            st.infrastructure.summary.uptime_pct
-                                        ),
-                                        p.bg_elevated,
-                                        p.success,
-                                    );
                                 });
-                                for group in &st.infrastructure.groups {
-                                    egui::CollapsingHeader::new(&group.title)
-                                        .id_salt(("status_grp", &group.id))
-                                        .show(ui, |ui| {
-                                            for node in &group.nodes {
-                                                ui.horizontal(|ui| {
-                                                    let up = node
-                                                        .status
-                                                        .eq_ignore_ascii_case("operational");
-                                                    status_dot(
-                                                        ui,
-                                                        if up { p.success } else { p.danger },
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(&node.name)
-                                                            .size(12.5)
-                                                            .color(p.text_primary),
-                                                    );
-                                                    pill_badge(
-                                                        ui,
-                                                        &node.region_code,
-                                                        p.bg_elevated,
-                                                        p.text_secondary,
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(&node.uptime)
-                                                            .size(11.5)
-                                                            .color(p.text_muted),
-                                                    );
-                                                });
-                                            }
-                                        });
-                                }
-                            }
-                            Err(e) => {
-                                ui.label(RichText::new(e).color(p.warning));
-                            }
                         }
                     }
-                });
-
-                ui.add_space(10.0);
-
-                // Section 5: Local Session Ledger (Always available in Cloud & On-Prem)
-                let totals = app.active_conversation.usage_totals();
-                card_frame(&p).show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Active Conversation Local Ledger")
-                            .size(14.5)
-                            .strong()
-                            .color(p.text_primary),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        kpi_tile(
-                            ui,
-                            &p,
-                            "Session Tokens",
-                            &format_tokens_short(totals.total_tokens),
-                            p.accent,
-                        );
-                        kpi_tile(
-                            ui,
-                            &p,
-                            "Prompt / Completion",
-                            &format!(
-                                "{} / {}",
-                                format_tokens_short(totals.total_prompt_tokens),
-                                format_tokens_short(totals.total_completion_tokens)
-                            ),
-                            p.text_primary,
-                        );
-                        kpi_tile(
-                            ui,
-                            &p,
-                            "Session Spend",
-                            &format!("${:.4}", totals.total_cost_usd),
-                            p.success,
-                        );
-                    });
-                });
-            });
+                }
+                Err(err) => {
+                    ui.label(RichText::new(err).size(12.5).color(p.warning));
+                }
+            }
+        }
     });
 }
 
-fn kpi_tile(
+/// Custom painted sleek horizontal distribution bar chart (renders live NCX GPU fleet breakdown).
+fn render_distribution_bars(
     ui: &mut Ui,
-    p: &crate::theme::ThemePalette,
-    label: &str,
-    value: &str,
-    val_color: Color32,
+    p: &ThemePalette,
+    title: &str,
+    labels: &[String],
+    values: &[f64],
 ) {
-    Frame::NONE
-        .fill(p.bg_elevated)
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new(label).size(11.0).color(p.text_muted));
-                ui.label(RichText::new(value).size(15.5).strong().color(val_color));
+    let total: f64 = values.iter().copied().sum::<f64>().max(1.0);
+    let max_val: f64 = values.iter().copied().fold(0.0_f64, f64::max).max(1.0);
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(if title.is_empty() {
+                "GPU Fleet Distribution"
+            } else {
+                title
+            })
+            .size(13.0)
+            .strong()
+            .color(p.text_primary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("{} total units reported", total as u64))
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
+        });
+    });
+    ui.add_space(8.0);
+
+    let bar_colors = [
+        p.accent,
+        Color32::from_rgb(56, 189, 248),
+        p.success,
+        Color32::from_rgb(168, 85, 247),
+        p.warning,
+    ];
+
+    for (idx, (label, &val)) in labels.iter().zip(values.iter()).enumerate() {
+        let frac = (val / max_val) as f32;
+        let pct = (val / total) * 100.0;
+        let label_lower = label.to_ascii_lowercase();
+        let col = if label_lower.contains("online") {
+            p.success
+        } else if label_lower.contains("offline") {
+            p.text_muted
+        } else if label_lower.contains("banned") {
+            p.danger
+        } else if label_lower.contains("idle") || label_lower.contains("standby") {
+            p.warning
+        } else {
+            bar_colors[idx % bar_colors.len()]
+        };
+
+        // Paint exact laser-aligned 3-column horizontal bar row directly via Painter
+        let total_w = ui.available_width();
+        let (row_rect, _) = ui.allocate_exact_size(egui::vec2(total_w, 22.0), egui::Sense::hover());
+        let label_w = 196.0_f32.min(total_w * 0.34);
+        let value_w = 92.0;
+        let bar_left = row_rect.left() + label_w + 8.0;
+        let bar_right = (row_rect.right() - value_w - 8.0).max(bar_left + 40.0);
+        let bar_rect = egui::Rect::from_min_max(
+            egui::pos2(bar_left, row_rect.center().y - 5.0),
+            egui::pos2(bar_right, row_rect.center().y + 5.0),
+        );
+
+        let label_clip = egui::Rect::from_min_max(
+            row_rect.min,
+            egui::pos2(row_rect.left() + label_w, row_rect.bottom()),
+        );
+        ui.painter().with_clip_rect(label_clip).text(
+            egui::pos2(row_rect.left(), row_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(12.0),
+            p.text_primary,
+        );
+
+        ui.painter().rect_filled(bar_rect, 5.0, p.bg_elevated);
+        if val > 0.0 {
+            let fill_w = (bar_rect.width() * frac).max(6.0);
+            let fill_rect =
+                egui::Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_rect.height()));
+            ui.painter().rect_filled(fill_rect, 5.0, col);
+        }
+
+        ui.painter().text(
+            egui::pos2(row_rect.right(), row_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            format!("{} ({pct:.0}%)", val as u64),
+            egui::FontId::monospace(11.5),
+            p.text_secondary,
+        );
+        ui.add_space(3.0);
+    }
+}
+
+fn render_platform_status_card(app: &mut NcxAgentApp, ui: &mut Ui, p: &ThemePalette) {
+    full_width_card(ui, p, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Platform Operational Status")
+                    .size(14.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            pill_badge(ui, "GET /api/v1/status", p.bg_elevated, p.text_muted);
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Refresh").clicked() {
+                    app.usage_ui.loading_status = true;
+                    app.send(UiCommand::FetchPlatformStatus);
+                }
             });
         });
+
+        ui.add_space(10.0);
+
+        if app.usage_ui.loading_status {
+            ui.label(RichText::new("Checking NCX gateway & fleet status...").color(p.accent));
+        } else if let Some(res) = &app.usage_ui.status {
+            match res {
+                Ok(st) => {
+                    let ok = st.overall.status.eq_ignore_ascii_case("operational");
+                    Frame::NONE
+                        .fill(p.bg_canvas)
+                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                status_dot(ui, if ok { p.success } else { p.warning });
+                                ui.label(
+                                    RichText::new(&st.overall.message)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(p.text_primary),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        pill_badge(
+                                            ui,
+                                            &format!(
+                                                "{}/{} nodes · {:.1}% uptime",
+                                                st.infrastructure.summary.online_nodes,
+                                                st.infrastructure.summary.total_nodes,
+                                                st.infrastructure.summary.uptime_pct
+                                            ),
+                                            p.bg_elevated,
+                                            if ok { p.success } else { p.warning },
+                                        );
+                                    },
+                                );
+                            });
+                        });
+
+                    if !st.infrastructure.groups.is_empty() {
+                        ui.add_space(8.0);
+                        for group in &st.infrastructure.groups {
+                            egui::CollapsingHeader::new(
+                                RichText::new(format!(
+                                    "{} ({} nodes)",
+                                    group.title,
+                                    group.nodes.len()
+                                ))
+                                .size(12.5)
+                                .color(p.text_secondary),
+                            )
+                            .id_salt(("status_grp", &group.id))
+                            .show(ui, |ui| {
+                                for node in &group.nodes {
+                                    ui.horizontal(|ui| {
+                                        let up = node.status.eq_ignore_ascii_case("operational");
+                                        status_dot(ui, if up { p.success } else { p.danger });
+                                        ui.label(
+                                            RichText::new(&node.name)
+                                                .size(12.5)
+                                                .color(p.text_primary),
+                                        );
+                                        pill_badge(
+                                            ui,
+                                            &node.region_code,
+                                            p.bg_elevated,
+                                            p.text_secondary,
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(&node.uptime)
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(p.text_muted),
+                                                );
+                                            },
+                                        );
+                                    });
+                                }
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    ui.label(RichText::new(e).size(12.5).color(p.warning));
+                }
+            }
+        }
+    });
+}
+
+fn render_local_ledger_card(app: &NcxAgentApp, ui: &mut Ui, p: &ThemePalette) {
+    let totals = app.active_conversation.usage_totals();
+    let total_str = format_tokens_short(totals.total_tokens);
+    let prompt_str = format_tokens_short(totals.total_prompt_tokens);
+    let comp_str = format_tokens_short(totals.total_completion_tokens);
+    let cost_str = format!("${:.4}", totals.total_cost_usd);
+
+    full_width_card(ui, p, |ui| {
+        ui.label(
+            RichText::new("Active Conversation Local Ledger")
+                .size(14.5)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(10.0);
+        kpi_row(
+            ui,
+            p,
+            &[
+                ("Session Tokens", &total_str, p.accent),
+                ("Prompt Tokens", &prompt_str, p.text_primary),
+                ("Completion Tokens", &comp_str, p.text_primary),
+                ("Estimated Spend", &cost_str, p.success),
+            ],
+        );
+    });
+}
+
+/// Equal-width horizontal KPI tile grid that always spans 100% of its parent card cleanly.
+fn kpi_row(ui: &mut Ui, p: &ThemePalette, items: &[(&str, &str, Color32)]) {
+    if items.is_empty() {
+        return;
+    }
+    let gap = 10.0;
+    let count = items.len() as f32;
+    let total_w = ui.available_width().floor();
+    let tile_w = ((total_w - gap * (count - 1.0)) / count).floor().max(80.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for &(label, value, val_col) in items {
+            Frame::NONE
+                .fill(p.bg_canvas)
+                .stroke(Stroke::new(1.0, p.border_subtle))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width((tile_w - 26.0).max(56.0));
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.label(RichText::new(label).size(11.0).color(p.text_muted));
+                        ui.label(RichText::new(value).size(15.5).strong().color(val_col));
+                    });
+                });
+        }
+    });
 }

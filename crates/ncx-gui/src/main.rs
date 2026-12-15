@@ -1,6 +1,8 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
 mod app;
+mod icons;
 mod theme;
 mod views;
 
@@ -13,7 +15,7 @@ use tracing_subscriber::EnvFilter;
 pub const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/ncx-agent-256.png");
 
 fn main() -> eframe::Result {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -26,11 +28,8 @@ fn main() -> eframe::Result {
     let vault: Arc<dyn SecretVault> = Arc::new(OsKeyringVault::new());
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(format!(
-            "NCX-Agent v{} — AI Agent Harness",
-            ncx_core::APP_VERSION
-        ))
-        .with_inner_size([1400.0, 900.0])
+        .with_title(format!("NCX-Agent v{}", ncx_core::APP_VERSION))
+        .with_inner_size([1420.0, 900.0])
         .with_min_inner_size([960.0, 640.0]);
 
     let decoded_icon = eframe::icon_data::from_png_bytes(APP_ICON_PNG).ok();
@@ -40,6 +39,10 @@ fn main() -> eframe::Result {
 
     let native_options = eframe::NativeOptions {
         viewport,
+        centered: true,
+        // Native OS UI fonts are loaded explicitly in `theme::install_native_fonts`,
+        // eliminating egui's runtime missing-glyph console spam.
+        system_font_fallback: false,
         ..Default::default()
     };
 
@@ -47,6 +50,7 @@ fn main() -> eframe::Result {
         "NCX-Agent",
         native_options,
         Box::new(move |cc| {
+            theme::install_native_fonts(&cc.egui_ctx);
             let egui_ctx = cc.egui_ctx.clone();
             let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 egui_ctx.request_repaint();
