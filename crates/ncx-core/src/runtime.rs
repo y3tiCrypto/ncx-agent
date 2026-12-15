@@ -32,9 +32,11 @@ use crate::memory::{
     is_near_duplicate, sanitize_memory_text,
 };
 use crate::ncx::{
-    ConnectionProbe, ModelInfo, NcxClient, PlatformStatusResponse, ReceiptLookup, ResponseMeta,
-    StatsMetricsResponse, TokenUsage, UsageQuery, UsageReport,
+    ChatCompletionRequest, ChatMessage, ChatStreamEvent, ConnectionProbe, ModelInfo, NcxClient,
+    PlatformStatusResponse, ReceiptLookup, ResponseMeta, StatsMetricsResponse, TokenUsage,
+    UsageQuery, UsageReport,
 };
+use crate::scheduler::{MAX_SCHEDULED_JOBS, ScheduledJob, SchedulesFile};
 use crate::security::{ApprovalDecision, ApprovalRequest};
 use crate::skills::{
     SkillSummary, create_skill, discover_skills_async, import_skill_from_path, load_skill_body,
@@ -42,11 +44,13 @@ use crate::skills::{
 };
 use crate::storage::{AppStorage, McpConfigFile};
 use crate::tools::{
-    GitRepoStatus, inspect_git_status, list_workspace_files, load_local_file_attachment,
-    load_workspace_file_attachment,
+    GitRepoStatus, WebPageSnapshot, WorkspaceGitDiff, fetch_public_web_page, inspect_git_status,
+    inspect_workspace_git_diff, list_workspace_files, load_local_file_attachment,
+    load_workspace_file_attachment, read_workspace_file_preview, run_public_web_search,
 };
 use crate::updater::{UpdateCheckOutcome, check_for_cloud_update};
 use crate::vault::{OsKeyringVault, SecretString, SecretVault};
+use crate::workflows::{WorkflowMode, discover_workflows, render_step_prompt};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedPrompt {
@@ -203,6 +207,20 @@ pub enum UiCommand {
     },
     WipeLocalData,
     CheckForUpdates,
+    FetchWebPage(String),
+    PreviewWorkspaceFile(String),
+    RefreshWorkspaceDiff,
+    CreateScheduledJob {
+        spec: String,
+        prompt: String,
+    },
+    ToggleScheduledJob {
+        id: Uuid,
+        paused: bool,
+    },
+    DeleteScheduledJob(Uuid),
+    RunScheduledJobNow(Uuid),
+    ExecutePlanInAgentMode(String),
     Shutdown,
 }
 
@@ -303,6 +321,21 @@ pub enum CoreEvent {
     UpdateStatusChanged(UpdateCheckOutcome),
     LocalDataWiped,
     NavigateToTab(&'static str),
+    OpenRightPanelTab(&'static str),
+    WebPageLoaded(std::result::Result<WebPageSnapshot, String>),
+    WorkspaceFilePreviewLoaded {
+        rel_path: String,
+        result: std::result::Result<(String, usize, bool), String>,
+    },
+    WorkspaceDiffLoaded(std::result::Result<WorkspaceGitDiff, String>),
+    BtwAnswerStarted {
+        question: String,
+    },
+    BtwAnswerFinished {
+        question: String,
+        answer: std::result::Result<String, String>,
+    },
+    ScheduledJobsUpdated(Vec<ScheduledJob>),
     Toast {
         level: ToastLevel,
         message: String,
@@ -455,6 +488,16 @@ enum InternalEvent {
         result: std::result::Result<Box<crate::agent::harness::AgentTurnResult>, String>,
     },
     ModelsRefreshed(std::result::Result<Arc<[ModelInfo]>, String>),
+    ScheduledJobFinished {
+        job_id: Uuid,
+        job_name: String,
+        result: std::result::Result<String, String>,
+    },
+    SynthesisFinished {
+        conversation_id: Uuid,
+        turn_id: Uuid,
+        result: std::result::Result<String, String>,
+    },
 }
 
 struct BackendActor {
@@ -479,6 +522,7 @@ struct BackendActor {
     session_approved_tools: Arc<Mutex<HashSet<String>>>,
     checkpoints: Arc<CheckpointStore>,
     queued_prompts: VecDeque<QueuedPrompt>,
+    scheduled_jobs: Vec<ScheduledJob>,
     active_turn_cancel: Option<CancellationToken>,
     internal_tx: mpsc::Sender<InternalEvent>,
     internal_rx: mpsc::Receiver<InternalEvent>,
@@ -517,6 +561,7 @@ impl BackendActor {
             session_approved_tools: Arc::new(Mutex::new(HashSet::new())),
             checkpoints: Arc::new(CheckpointStore::new()),
             queued_prompts: VecDeque::new(),
+            scheduled_jobs: Vec::new(),
             active_turn_cancel: None,
             internal_tx,
             internal_rx,
@@ -524,8 +569,16 @@ impl BackendActor {
     }
 
     async fn run(&mut self, mut cmd_rx: mpsc::Receiver<UiCommand>) {
+        let mut schedule_ticker = tokio::time::interval(Duration::from_secs(15));
+        schedule_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume initial immediate tick so bootstrap finishes first.
+        schedule_ticker.tick().await;
+
         loop {
             tokio::select! {
+                _ = schedule_ticker.tick() => {
+                    self.poll_due_schedules().await;
+                }
                 Some(internal) = self.internal_rx.recv() => {
                     self.handle_internal(internal).await;
                 }
@@ -740,6 +793,115 @@ impl BackendActor {
                                 .push_notice(format!("Error: {err_msg}"));
                             self.persist_active_conversation().await;
                         }
+                        self.bridge
+                            .emit_async(CoreEvent::TurnFinished {
+                                conversation_id,
+                                turn_id,
+                                usage: None,
+                                meta: None,
+                                interrupted: true,
+                                touched_files: Vec::new(),
+                                files_changed: None,
+                                generated_media: Vec::new(),
+                            })
+                            .await;
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: err_msg,
+                            })
+                            .await;
+                    }
+                }
+            }
+            InternalEvent::ScheduledJobFinished {
+                job_id,
+                job_name,
+                result,
+            } => {
+                let now_str = jiff::Timestamp::now().to_string();
+                let preview = match &result {
+                    Ok(txt) => txt.chars().take(240).collect::<String>(),
+                    Err(err) => format!("Error: {err}"),
+                };
+                if let Some(job) = self.scheduled_jobs.iter_mut().find(|j| j.id == job_id) {
+                    job.last_run_utc = Some(now_str);
+                    job.last_result_preview = Some(preview.clone());
+                }
+                self.save_schedules_async().await;
+                self.bridge
+                    .emit_async(CoreEvent::ScheduledJobsUpdated(self.scheduled_jobs.clone()))
+                    .await;
+                match result {
+                    Ok(txt) => {
+                        self.active_conversation.push_notice(format!(
+                            "⏰ Scheduled Automation `{job_name}` completed:\n\n{txt}"
+                        ));
+                        self.persist_active_conversation().await;
+                        self.bridge
+                            .emit_async(CoreEvent::ConversationLoaded(Box::new(
+                                self.active_conversation.clone(),
+                            )))
+                            .await;
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Info,
+                                message: format!("Scheduled job `{job_name}` finished."),
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Warning,
+                                message: format!("Scheduled job `{job_name}` failed: {e}"),
+                            })
+                            .await;
+                    }
+                }
+            }
+            InternalEvent::SynthesisFinished {
+                conversation_id,
+                turn_id,
+                result,
+            } => {
+                self.active_turn_cancel = None;
+                self.publish_status().await;
+                match result {
+                    Ok(content) => {
+                        if self.active_conversation.id == conversation_id {
+                            if let Some(ConversationTurn::Assistant(a)) = self
+                                .active_conversation
+                                .turns
+                                .iter_mut()
+                                .rev()
+                                .find(|t| {
+                                    matches!(t, ConversationTurn::Assistant(a) if a.id == turn_id)
+                                })
+                            {
+                                a.content = content;
+                            }
+                            self.persist_active_conversation().await;
+                            self.bridge
+                                .emit_async(CoreEvent::ConversationLoaded(Box::new(
+                                    self.active_conversation.clone(),
+                                )))
+                                .await;
+                        }
+                        self.bridge
+                            .emit_async(CoreEvent::TurnFinished {
+                                conversation_id,
+                                turn_id,
+                                usage: None,
+                                meta: None,
+                                interrupted: false,
+                                touched_files: Vec::new(),
+                                files_changed: None,
+                                generated_media: Vec::new(),
+                            })
+                            .await;
+                    }
+                    Err(err_msg) => {
                         self.bridge
                             .emit_async(CoreEvent::TurnFinished {
                                 conversation_id,
@@ -1765,6 +1927,51 @@ impl BackendActor {
                 }
             }
             UiCommand::CheckForUpdates => self.spawn_check_updates(),
+            UiCommand::FetchWebPage(url) => self.spawn_fetch_web_page(url),
+            UiCommand::PreviewWorkspaceFile(rel_path) => {
+                self.spawn_preview_workspace_file(rel_path)
+            }
+            UiCommand::RefreshWorkspaceDiff => self.spawn_refresh_workspace_diff(),
+            UiCommand::CreateScheduledJob { spec, prompt } => {
+                self.create_scheduled_job(spec, prompt).await;
+            }
+            UiCommand::ToggleScheduledJob { id, paused } => {
+                if let Some(job) = self.scheduled_jobs.iter_mut().find(|j| j.id == id) {
+                    job.paused = paused;
+                }
+                self.save_schedules_async().await;
+                self.bridge
+                    .emit_async(CoreEvent::ScheduledJobsUpdated(self.scheduled_jobs.clone()))
+                    .await;
+            }
+            UiCommand::DeleteScheduledJob(id) => {
+                self.scheduled_jobs.retain(|j| j.id != id);
+                self.save_schedules_async().await;
+                self.bridge
+                    .emit_async(CoreEvent::ScheduledJobsUpdated(self.scheduled_jobs.clone()))
+                    .await;
+            }
+            UiCommand::RunScheduledJobNow(id) => {
+                if let Some(job) = self.scheduled_jobs.iter().find(|j| j.id == id).cloned() {
+                    self.spawn_run_scheduled_job(job);
+                }
+            }
+            UiCommand::ExecutePlanInAgentMode(plan_text) => {
+                self.config.agent_mode = crate::config::AgentMode::Agent;
+                self.save_config_async().await;
+                self.bridge
+                    .emit_async(CoreEvent::ConfigUpdated {
+                        config: Box::new(self.config.clone()),
+                        has_api_key: self.has_api_key,
+                    })
+                    .await;
+                let snippet: String = plan_text.chars().take(4000).collect();
+                let exec_prompt = format!(
+                    "The plan above is APPROVED. Now switch to Agent execution and implement it step by step, verifying your changes before finishing.\n\nApproved Plan Summary:\n{snippet}"
+                );
+                self.dispatch_user_prompt(exec_prompt, Vec::new(), true)
+                    .await;
+            }
             UiCommand::Shutdown => {}
         }
     }
@@ -1849,6 +2056,13 @@ impl BackendActor {
             .await;
 
         self.refresh_memories().await;
+        let storage_sched = self.storage.clone();
+        if let Ok(sf) = tokio::task::spawn_blocking(move || storage_sched.load_schedules()).await {
+            self.scheduled_jobs = sf.jobs;
+            self.bridge
+                .emit_async(CoreEvent::ScheduledJobsUpdated(self.scheduled_jobs.clone()))
+                .await;
+        }
         self.spawn_refresh_models();
         self.spawn_refresh_workspace_context();
         // Automatically check for updates ONLY on Cloud profiles (zero traffic on On-Prem).
@@ -2057,8 +2271,14 @@ impl BackendActor {
         attachments: Vec<PromptAttachment>,
         from_queue_or_fork: bool,
     ) {
-        self.dispatch_user_prompt_with_media(trimmed, attachments, from_queue_or_fork, None)
-            .await;
+        self.dispatch_user_prompt_with_options(
+            trimmed,
+            attachments,
+            from_queue_or_fork,
+            None,
+            None,
+        )
+        .await;
     }
 
     async fn dispatch_user_prompt_with_media(
@@ -2067,6 +2287,24 @@ impl BackendActor {
         attachments: Vec<PromptAttachment>,
         from_queue_or_fork: bool,
         forced_media_kind: Option<GeneratedMediaKind>,
+    ) {
+        self.dispatch_user_prompt_with_options(
+            trimmed,
+            attachments,
+            from_queue_or_fork,
+            forced_media_kind,
+            None,
+        )
+        .await;
+    }
+
+    async fn dispatch_user_prompt_with_options(
+        &mut self,
+        trimmed: String,
+        attachments: Vec<PromptAttachment>,
+        from_queue_or_fork: bool,
+        forced_media_kind: Option<GeneratedMediaKind>,
+        max_steps_override: Option<usize>,
     ) {
         let Some(client) = self.client.clone() else {
             self.bridge
@@ -2194,6 +2432,9 @@ impl BackendActor {
         };
 
         let mut effective_inference = self.config.inference.clone();
+        if let Some(steps) = max_steps_override {
+            effective_inference.max_agent_steps = steps.clamp(1, 30);
+        }
         if let Some(cap) = active_model_max_ctx {
             let safe_cap = cap.clamp(crate::config::MIN_NUM_CTX, crate::config::MAX_NUM_CTX);
             if effective_inference.num_ctx > safe_cap {
@@ -2297,6 +2538,127 @@ impl BackendActor {
                         message: format!("Switched agent mode to {}.", mode.label()),
                     })
                     .await;
+            }
+            SlashCommand::PlanTask(task) => {
+                self.config.agent_mode = crate::config::AgentMode::Plan;
+                self.save_config_async().await;
+                self.bridge
+                    .emit_async(CoreEvent::ConfigUpdated {
+                        config: Box::new(self.config.clone()),
+                        has_api_key: self.has_api_key,
+                    })
+                    .await;
+                let prompt = format!(
+                    "Create a clear, structured, step-by-step implementation plan (read-only analysis — do NOT mutate files yet) for:\n\n{task}\n\nInclude concrete file paths, risks/security checks, and verification steps."
+                );
+                self.dispatch_user_prompt(prompt, Vec::new(), true).await;
+            }
+            SlashCommand::Btw(question) => {
+                self.spawn_btw_side_query(question).await;
+            }
+            SlashCommand::Goal(objective) => {
+                if self.active_turn_cancel.is_some() {
+                    self.bridge
+                        .emit_async(CoreEvent::Toast {
+                            level: ToastLevel::Warning,
+                            message:
+                                "Wait for the current response to finish before starting /goal."
+                                    .to_owned(),
+                        })
+                        .await;
+                    return;
+                }
+                let prompt = format!(
+                    "[GOAL MODE — Persistent Execution]\nDrive this objective all the way to verified completion without stopping early:\n\n{objective}\n\nVerify every step with concrete evidence before concluding."
+                );
+                self.dispatch_user_prompt_with_options(prompt, Vec::new(), true, None, Some(30))
+                    .await;
+            }
+            SlashCommand::Schedule { spec, prompt } => {
+                self.create_scheduled_job(spec, prompt).await;
+            }
+            SlashCommand::Automation(goal) => {
+                self.bridge
+                    .emit_async(CoreEvent::OpenRightPanelTab("context"))
+                    .await;
+                if let Some(g) = goal {
+                    let prompt = format!(
+                        "Help me design a scheduled background automation for: {g}\nSuggest the exact `/schedule <duration|\"cron\"> <instruction>` command I should run."
+                    );
+                    self.dispatch_user_prompt(prompt, Vec::new(), true).await;
+                } else {
+                    self.bridge
+                        .emit_async(CoreEvent::Toast {
+                            level: ToastLevel::Info,
+                            message: "Opened Scheduled Automations in the right-hand Context panel. Use `/schedule 15m <task>` or `/schedule \"*/30 * * * *\" <task>`."
+                                .to_owned(),
+                        })
+                        .await;
+                }
+            }
+            SlashCommand::Browser(target) => {
+                self.bridge
+                    .emit_async(CoreEvent::OpenRightPanelTab("web"))
+                    .await;
+                if let Some(raw) = target {
+                    let looks_like_url = raw.starts_with("http://")
+                        || raw.starts_with("https://")
+                        || (!raw.contains(' ') && raw.contains('.'));
+                    if looks_like_url {
+                        self.spawn_fetch_web_page(raw);
+                    } else {
+                        self.spawn_web_search_to_browser_panel(raw);
+                    }
+                }
+            }
+            SlashCommand::GrillMe(idea) => {
+                let prompt = format!(
+                    "[GRILL-ME DESIGN INTERVIEW]\nBefore writing any code or full plan, interview me with 4–6 sharp, concrete, numbered clarifying questions to expose hidden assumptions, edge cases, security boundaries, and trade-offs for:\n\n{idea}"
+                );
+                self.dispatch_user_prompt(prompt, Vec::new(), true).await;
+            }
+            SlashCommand::Learn(topic) => {
+                let focus = topic
+                    .map(|t| format!(" Focus specifically on: {t}."))
+                    .unwrap_or_default();
+                let mem_note = if self.config.memory.enabled {
+                    "Call `memory_save` for each high-signal durable rule/fact (secret-free)."
+                } else {
+                    "Summarize each rule clearly so the user can save it with `/remember` or enable Persistent Memory."
+                };
+                let prompt = format!(
+                    "[LEARN & DISTILL]\nReflect on our recent conversation, fixes, and workflow discoveries.{focus} Extract concise, reusable lessons, project rules, or skill ideas. {mem_note}"
+                );
+                self.dispatch_user_prompt(prompt, Vec::new(), true).await;
+            }
+            SlashCommand::Boost(task) => {
+                self.spawn_boost_synthesis(task).await;
+            }
+            SlashCommand::Swarm(goal) => {
+                self.bridge
+                    .emit_async(CoreEvent::OpenRightPanelTab("swarm"))
+                    .await;
+                let prompt = format!(
+                    "[SWARM MODE — Preview]\nDecompose this goal into independent parallel workstreams with clear ownership and verification steps:\n\n{goal}"
+                );
+                self.dispatch_user_prompt(prompt, Vec::new(), true).await;
+            }
+            SlashCommand::Teamwork(project) => {
+                self.bridge
+                    .emit_async(CoreEvent::OpenRightPanelTab("swarm"))
+                    .await;
+                let prompt = format!(
+                    "[TEAMWORK — Architect + Builder + Reviewer]\nPlan and coordinate a multi-role workflow (Architect, Builder, Reviewer) to deliver:\n\n{project}"
+                );
+                self.dispatch_user_prompt(prompt, Vec::new(), true).await;
+            }
+            SlashCommand::OpenPlugins => {
+                self.bridge
+                    .emit_async(CoreEvent::NavigateToTab("skills"))
+                    .await;
+            }
+            SlashCommand::RunWorkflow { name, input } => {
+                self.handle_run_workflow(name, input).await;
             }
             SlashCommand::Clear => {
                 self.cancel_active_turn();
@@ -2456,7 +2818,7 @@ impl BackendActor {
             }
             SlashCommand::Help => {
                 self.active_conversation.push_notice(
-                    "Slash commands: /agent • /plan • /chat • /model <name> • /image <prompt> • /video <prompt> • /remember [--global] <note> • /memory • /compact • /clear • /skills • /mcp • /stats",
+                    "Slash commands: /btw <q> • /goal <task> • /plan [task] • /grill-me <idea> • /boost <task> • /swarm <goal> • /teamwork <project> • /browser [url] • /schedule <15m|\"cron\"> <task> • /automation • /learn [topic] • /run-workflow [name] • /compact • /remember <note> • /memory • /plugin • /skills • /mcp • /model <name> • /image <prompt> • /video <prompt> • /agent • /chat • /clear • /stats",
                 );
                 self.bridge
                     .emit_async(CoreEvent::ConversationLoaded(Box::new(
@@ -2966,6 +3328,580 @@ impl BackendActor {
         });
     }
 
+    async fn save_schedules_async(&self) {
+        let storage = self.storage.clone();
+        let file = SchedulesFile {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            jobs: self.scheduled_jobs.clone(),
+        };
+        let _ = tokio::task::spawn_blocking(move || storage.save_schedules(&file)).await;
+    }
+
+    async fn create_scheduled_job(&mut self, spec: String, prompt: String) {
+        if self.scheduled_jobs.len() >= MAX_SCHEDULED_JOBS {
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message: format!(
+                        "Schedule limit reached ({MAX_SCHEDULED_JOBS} jobs). Delete an old schedule first."
+                    ),
+                })
+                .await;
+            return;
+        }
+        let now = jiff::Timestamp::now();
+        match ScheduledJob::from_spec(&spec, &prompt, now) {
+            Ok(job) => {
+                let label = job.schedule.display_label();
+                let name = job.name.clone();
+                self.scheduled_jobs.push(job);
+                self.save_schedules_async().await;
+                self.bridge
+                    .emit_async(CoreEvent::ScheduledJobsUpdated(self.scheduled_jobs.clone()))
+                    .await;
+                self.bridge
+                    .emit_async(CoreEvent::OpenRightPanelTab("context"))
+                    .await;
+                self.bridge
+                    .emit_async(CoreEvent::Toast {
+                        level: ToastLevel::Success,
+                        message: format!("Scheduled `{name}` ({label})."),
+                    })
+                    .await;
+            }
+            Err(e) => {
+                self.bridge
+                    .emit_async(CoreEvent::Toast {
+                        level: ToastLevel::Error,
+                        message: e.to_string(),
+                    })
+                    .await;
+            }
+        }
+    }
+
+    async fn poll_due_schedules(&mut self) {
+        if self.scheduled_jobs.is_empty() || self.client.is_none() {
+            return;
+        }
+        let now = jiff::Timestamp::now();
+        let bucket = now.as_second() / 60;
+        let mut due_jobs = Vec::new();
+        for job in &mut self.scheduled_jobs {
+            if job.is_due_at(now) {
+                job.last_fired_minute_bucket = Some(bucket);
+                job.run_count = job.run_count.saturating_add(1);
+                due_jobs.push(job.clone());
+            }
+        }
+        if due_jobs.is_empty() {
+            return;
+        }
+        self.save_schedules_async().await;
+        self.bridge
+            .emit_async(CoreEvent::ScheduledJobsUpdated(self.scheduled_jobs.clone()))
+            .await;
+        for job in due_jobs {
+            self.spawn_run_scheduled_job(job);
+        }
+    }
+
+    fn spawn_run_scheduled_job(&self, job: ScheduledJob) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let model_id: Arc<str> = self
+            .config
+            .selected_model_id
+            .clone()
+            .or_else(|| self.models.first().map(|m| Arc::clone(&m.id)))
+            .unwrap_or_else(|| Arc::from("Qwen/Qwen4-35B-A3B"));
+        let shield = self.config.inference.privacy_shield;
+        let cancel = self.root_cancel.child_token();
+        let internal_tx = self.internal_tx.clone();
+        self.tracker.spawn(async move {
+            let messages = vec![
+                ChatMessage::system(
+                    "You are executing a scheduled NCX-Agent background automation in read-only safety mode. Be concise, factual, and actionable.",
+                ),
+                ChatMessage::user(job.prompt.clone()),
+            ];
+            let res = run_one_shot_completion(&client, &model_id, messages, shield, &cancel)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = internal_tx
+                .send(InternalEvent::ScheduledJobFinished {
+                    job_id: job.id,
+                    job_name: job.name,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    async fn spawn_btw_side_query(&self, question: String) {
+        let Some(client) = self.client.clone() else {
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Error,
+                    message: "Configure an NCX profile before using /btw.".to_owned(),
+                })
+                .await;
+            return;
+        };
+        let model_id: Arc<str> = self
+            .config
+            .selected_model_id
+            .clone()
+            .or_else(|| self.models.first().map(|m| Arc::clone(&m.id)))
+            .unwrap_or_else(|| Arc::from("Qwen/Qwen4-35B-A3B"));
+        let shield = self.config.inference.privacy_shield;
+        let cancel = self.root_cancel.child_token();
+        let bridge = Arc::clone(&self.bridge);
+        bridge
+            .emit_async(CoreEvent::BtwAnswerStarted {
+                question: question.clone(),
+            })
+            .await;
+
+        self.tracker.spawn(async move {
+            let messages = vec![
+                ChatMessage::system(
+                    "You are answering a quick `/btw` side question inside NCX-Agent without interrupting the user's main session. Give a direct, concise answer.",
+                ),
+                ChatMessage::user(question.clone()),
+            ];
+            let answer = run_one_shot_completion(&client, &model_id, messages, shield, &cancel)
+                .await
+                .map_err(|e| e.to_string());
+            bridge
+                .emit_async(CoreEvent::BtwAnswerFinished { question, answer })
+                .await;
+        });
+    }
+
+    async fn spawn_boost_synthesis(&mut self, task: String) {
+        if self.active_turn_cancel.is_some() {
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message: "Wait for the current response to finish before running /boost."
+                        .to_owned(),
+                })
+                .await;
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Error,
+                    message: "Active NCX profile is not ready.".to_owned(),
+                })
+                .await;
+            return;
+        };
+        let model_id: Arc<str> = self
+            .config
+            .selected_model_id
+            .clone()
+            .or_else(|| self.models.first().map(|m| Arc::clone(&m.id)))
+            .unwrap_or_else(|| Arc::from("Qwen/Qwen4-35B-A3B"));
+        let shield = self.config.inference.privacy_shield;
+        let display_prompt = format!("/boost {task}");
+        self.active_conversation.push_user(display_prompt.clone());
+        let turn_id = self
+            .active_conversation
+            .push_assistant(Arc::clone(&model_id));
+        let conversation_id = self.active_conversation.id;
+        let turn_cancel = self.root_cancel.child_token();
+        self.active_turn_cancel = Some(turn_cancel.clone());
+        self.publish_status().await;
+
+        self.bridge
+            .emit_async(CoreEvent::TurnStarted {
+                conversation_id,
+                turn_id,
+                model_id: Arc::clone(&model_id),
+                queued_user_prompt: Some(display_prompt),
+            })
+            .await;
+
+        let bridge = Arc::clone(&self.bridge);
+        let internal_tx = self.internal_tx.clone();
+        self.tracker.spawn(async move {
+            bridge.emit(CoreEvent::StreamDelta {
+                turn_id,
+                content: String::new(),
+                reasoning: "Running 3 parallel Boost perspectives (Architect, Security/Edge-Case Auditor, Pragmatic Implementer)...\n".to_owned(),
+            });
+
+            let p_arch = run_one_shot_completion(
+                &client,
+                &model_id,
+                vec![
+                    ChatMessage::system(
+                        "Role: Principal Software Architect. Provide a concise, high-signal architectural approach, key abstractions, and trade-offs.",
+                    ),
+                    ChatMessage::user(task.clone()),
+                ],
+                shield,
+                &turn_cancel,
+            );
+            let p_sec = run_one_shot_completion(
+                &client,
+                &model_id,
+                vec![
+                    ChatMessage::system(
+                        "Role: Security & Reliability Auditor. Identify concrete failure modes, edge cases, RCE/SSRF/injection risks, and mandatory invariants.",
+                    ),
+                    ChatMessage::user(task.clone()),
+                ],
+                shield,
+                &turn_cancel,
+            );
+            let p_impl = run_one_shot_completion(
+                &client,
+                &model_id,
+                vec![
+                    ChatMessage::system(
+                        "Role: Pragmatic Staff Engineer. Give the minimal, cleanest implementation steps and verification tests.",
+                    ),
+                    ChatMessage::user(task.clone()),
+                ],
+                shield,
+                &turn_cancel,
+            );
+
+            let (r_arch, r_sec, r_impl) = tokio::join!(p_arch, p_sec, p_impl);
+            let synth_input = format!(
+                "Task:\n{task}\n\n--- Architect Perspective ---\n{}\n\n--- Security & Edge-Case Perspective ---\n{}\n\n--- Pragmatic Implementation Perspective ---\n{}",
+                r_arch.unwrap_or_else(|e| format!("(unavailable: {e})")),
+                r_sec.unwrap_or_else(|e| format!("(unavailable: {e})")),
+                r_impl.unwrap_or_else(|e| format!("(unavailable: {e})")),
+            );
+            let final_res = run_one_shot_completion(
+                &client,
+                &model_id,
+                vec![
+                    ChatMessage::system(
+                        "Synthesize the three specialist perspectives below into one clear, unified, decisive engineering answer with concrete steps and verification checks.",
+                    ),
+                    ChatMessage::user(synth_input),
+                ],
+                shield,
+                &turn_cancel,
+            )
+            .await
+            .map_err(|e| e.to_string());
+
+            let _ = internal_tx
+                .send(InternalEvent::SynthesisFinished {
+                    conversation_id,
+                    turn_id,
+                    result: final_res,
+                })
+                .await;
+        });
+    }
+
+    async fn handle_run_workflow(&mut self, name: Option<String>, input: String) {
+        let global_dir = self.storage.global_workflows_dir();
+        let ws = self.config.workspace_path.clone();
+        let discovered =
+            tokio::task::spawn_blocking(move || discover_workflows(&global_dir, ws.as_deref()))
+                .await
+                .unwrap_or_default();
+
+        let Some(target_slug) = name.filter(|s| !s.is_empty()) else {
+            let listing = if discovered.is_empty() {
+                "No declarative workflows found yet. Place JSON files in `.ncx-agent/workflows/<slug>.json` (schema: `{\"name\", \"description\", \"mode\": \"pipeline\"|\"parallel\", \"steps\": [{\"name\", \"prompt\"}]}`), then run `/run-workflow <slug> [input]`.".to_owned()
+            } else {
+                let items: Vec<String> = discovered
+                    .iter()
+                    .map(|w| {
+                        format!(
+                            "- `{}` ({:?}, {} step(s)) — {}",
+                            w.slug,
+                            w.spec.mode,
+                            w.spec.steps.len(),
+                            w.spec.description
+                        )
+                    })
+                    .collect();
+                format!(
+                    "Available workflows (`/run-workflow <slug> [input]`):\n{}",
+                    items.join("\n")
+                )
+            };
+            self.active_conversation.push_notice(listing);
+            self.bridge
+                .emit_async(CoreEvent::ConversationLoaded(Box::new(
+                    self.active_conversation.clone(),
+                )))
+                .await;
+            return;
+        };
+
+        let Some(wf) = discovered
+            .into_iter()
+            .find(|w| w.slug.eq_ignore_ascii_case(&target_slug))
+        else {
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message: format!(
+                        "Workflow `{target_slug}` not found in .ncx-agent/workflows/."
+                    ),
+                })
+                .await;
+            return;
+        };
+
+        if self.active_turn_cancel.is_some() {
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message: "Wait for the active response to finish before running a workflow."
+                        .to_owned(),
+                })
+                .await;
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Error,
+                    message: "Active NCX profile is not ready.".to_owned(),
+                })
+                .await;
+            return;
+        };
+
+        let default_model: Arc<str> = self
+            .config
+            .selected_model_id
+            .clone()
+            .or_else(|| self.models.first().map(|m| Arc::clone(&m.id)))
+            .unwrap_or_else(|| Arc::from("Qwen/Qwen4-35B-A3B"));
+        let shield = self.config.inference.privacy_shield;
+        let max_workers = self.config.swarm.max_concurrent_workers.clamp(1, 8);
+        let display_prompt = if input.is_empty() {
+            format!("/run-workflow {}", wf.slug)
+        } else {
+            format!("/run-workflow {} {}", wf.slug, input)
+        };
+        self.active_conversation.push_user(display_prompt.clone());
+        let turn_id = self
+            .active_conversation
+            .push_assistant(Arc::clone(&default_model));
+        let conversation_id = self.active_conversation.id;
+        let turn_cancel = self.root_cancel.child_token();
+        self.active_turn_cancel = Some(turn_cancel.clone());
+        self.publish_status().await;
+
+        self.bridge
+            .emit_async(CoreEvent::TurnStarted {
+                conversation_id,
+                turn_id,
+                model_id: Arc::clone(&default_model),
+                queued_user_prompt: Some(display_prompt),
+            })
+            .await;
+
+        let bridge = Arc::clone(&self.bridge);
+        let internal_tx = self.internal_tx.clone();
+        self.tracker.spawn(async move {
+            let outcome: std::result::Result<String, String> = match wf.spec.mode {
+                WorkflowMode::Pipeline => {
+                    let mut prev = String::new();
+                    let mut sections = Vec::new();
+                    let mut failed = None;
+                    for (idx, step) in wf.spec.steps.iter().enumerate() {
+                        bridge.emit(CoreEvent::StreamDelta {
+                            turn_id,
+                            content: String::new(),
+                            reasoning: format!(
+                                "Workflow `{}` — Step {}/{}: {}...\n",
+                                wf.spec.name,
+                                idx + 1,
+                                wf.spec.steps.len(),
+                                step.name
+                            ),
+                        });
+                        let step_model = step
+                            .model
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&default_model);
+                        let rendered = render_step_prompt(&step.prompt, &input, &prev);
+                        match run_one_shot_completion(
+                            &client,
+                            step_model,
+                            vec![
+                                ChatMessage::system(
+                                    "You are executing one step of a declarative NCX-Agent workflow. Follow the step instructions precisely.",
+                                ),
+                                ChatMessage::user(rendered),
+                            ],
+                            shield,
+                            &turn_cancel,
+                        )
+                        .await
+                        {
+                            Ok(out) => {
+                                sections.push(format!("### Step {}: {}\n\n{}", idx + 1, step.name, out));
+                                prev = out;
+                            }
+                            Err(e) => {
+                                failed = Some(format!("Step `{}` failed: {e}", step.name));
+                                break;
+                            }
+                        }
+                    }
+                    match failed {
+                        Some(err) => Err(err),
+                        None => Ok(sections.join("\n\n---\n\n")),
+                    }
+                }
+                WorkflowMode::Parallel => {
+                    bridge.emit(CoreEvent::StreamDelta {
+                        turn_id,
+                        content: String::new(),
+                        reasoning: format!(
+                            "Running {} parallel steps for workflow `{}` (concurrency cap {max_workers})...\n",
+                            wf.spec.steps.len(),
+                            wf.spec.name
+                        ),
+                    });
+                    let sem = Arc::new(tokio::sync::Semaphore::new(max_workers));
+                    let mut handles = Vec::new();
+                    for (idx, step) in wf.spec.steps.into_iter().enumerate() {
+                        let sem_c = Arc::clone(&sem);
+                        let client_c = client.clone();
+                        let model_c = step
+                            .model
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| default_model.to_string());
+                        let input_c = input.clone();
+                        let cancel_c = turn_cancel.child_token();
+                        handles.push(tokio::spawn(async move {
+                            let Ok(_permit) = sem_c.acquire_owned().await else {
+                                return (idx, step.name, Err("semaphore closed".to_owned()));
+                            };
+                            let rendered = render_step_prompt(&step.prompt, &input_c, "");
+                            let r = run_one_shot_completion(
+                                &client_c,
+                                &model_c,
+                                vec![
+                                    ChatMessage::system(
+                                        "You are executing one parallel branch of a declarative NCX-Agent workflow.",
+                                    ),
+                                    ChatMessage::user(rendered),
+                                ],
+                                shield,
+                                &cancel_c,
+                            )
+                            .await
+                            .map_err(|e| e.to_string());
+                            (idx, step.name, r)
+                        }));
+                    }
+                    let mut results = Vec::new();
+                    for h in handles {
+                        if let Ok((idx, name, r)) = h.await {
+                            let body = r.unwrap_or_else(|e| format!("*Failed: {e}*"));
+                            results.push((idx, format!("### {name}\n\n{body}")));
+                        }
+                    }
+                    results.sort_by_key(|(idx, _)| *idx);
+                    let joined: Vec<String> = results.into_iter().map(|(_, s)| s).collect();
+                    Ok(joined.join("\n\n---\n\n"))
+                }
+            };
+            let _ = internal_tx
+                .send(InternalEvent::SynthesisFinished {
+                    conversation_id,
+                    turn_id,
+                    result: outcome,
+                })
+                .await;
+        });
+    }
+
+    fn spawn_fetch_web_page(&self, url: String) {
+        let cancel = self.root_cancel.child_token();
+        let bridge = Arc::clone(&self.bridge);
+        self.tracker.spawn(async move {
+            let res = fetch_public_web_page(&url, 14_000, &cancel)
+                .await
+                .map_err(|e| e.to_string());
+            bridge.emit_async(CoreEvent::WebPageLoaded(res)).await;
+        });
+    }
+
+    fn spawn_web_search_to_browser_panel(&self, query: String) {
+        let cancel = self.root_cancel.child_token();
+        let bridge = Arc::clone(&self.bridge);
+        self.tracker.spawn(async move {
+            let res = run_public_web_search(&query, 6, &cancel)
+                .await
+                .map(|body| WebPageSnapshot {
+                    url: format!("search://{query}"),
+                    status: 200,
+                    content_type: "text/markdown".to_owned(),
+                    title: Some(format!("Web Search: {query}")),
+                    description: Some(
+                        "Public knowledge search via DuckDuckGo & Wikipedia".to_owned(),
+                    ),
+                    body,
+                    links: Vec::new(),
+                    fetched_utc: jiff::Timestamp::now().to_string(),
+                })
+                .map_err(|e| e.to_string());
+            bridge.emit_async(CoreEvent::WebPageLoaded(res)).await;
+        });
+    }
+
+    fn spawn_preview_workspace_file(&self, rel_path: String) {
+        let Some(ws) = self.config.workspace_path.clone() else {
+            self.bridge.emit(CoreEvent::WorkspaceFilePreviewLoaded {
+                rel_path,
+                result: Err("No active workspace open.".to_owned()),
+            });
+            return;
+        };
+        let bridge = Arc::clone(&self.bridge);
+        self.tracker.spawn(async move {
+            let rel_c = rel_path.clone();
+            let res = tokio::task::spawn_blocking(move || read_workspace_file_preview(&ws, &rel_c))
+                .await
+                .map_err(|e| format!("Preview task failed: {e}"))
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            bridge
+                .emit_async(CoreEvent::WorkspaceFilePreviewLoaded {
+                    rel_path,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    fn spawn_refresh_workspace_diff(&self) {
+        let Some(ws) = self.config.workspace_path.clone() else {
+            self.bridge.emit(CoreEvent::WorkspaceDiffLoaded(Err(
+                "No active workspace folder selected.".to_owned(),
+            )));
+            return;
+        };
+        let bridge = Arc::clone(&self.bridge);
+        self.tracker.spawn(async move {
+            let res = inspect_workspace_git_diff(&ws)
+                .await
+                .map_err(|e| e.to_string());
+            bridge.emit_async(CoreEvent::WorkspaceDiffLoaded(res)).await;
+        });
+    }
+
     fn spawn_check_ncx_sdk_update(&self, allow_network: bool) {
         let is_cloud = self.config.active_profile().is_some_and(|p| p.is_cloud());
         let cancel = self.root_cancel.child_token();
@@ -3091,6 +4027,40 @@ impl BackendActor {
         })
         .await;
     }
+}
+
+async fn run_one_shot_completion(
+    client: &NcxClient,
+    model_id: &str,
+    messages: Vec<ChatMessage>,
+    privacy_shield: crate::config::PrivacyShieldMode,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let req = ChatCompletionRequest {
+        model: model_id.to_owned(),
+        messages,
+        tools: None,
+        tool_choice: None,
+        stream: true,
+        temperature: Some(0.3),
+        top_p: Some(0.9),
+        max_tokens: Some(4096),
+        num_ctx: None,
+        keep_alive: None,
+        routing_mode: Some("auto".to_owned()),
+        reasoning_effort: None,
+        enable_thinking: None,
+    };
+    let req_id = format!("ncx-oneshot-{}", Uuid::new_v4());
+    let mut out = String::new();
+    client
+        .stream_chat_completion(&req, privacy_shield, &req_id, cancel, |ev| {
+            if let ChatStreamEvent::ContentDelta(chunk) = ev {
+                out.push_str(&chunk);
+            }
+        })
+        .await?;
+    Ok(out.trim().to_owned())
 }
 
 fn format_ctx_label(ctx: u32) -> String {

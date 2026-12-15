@@ -570,6 +570,130 @@ fn is_allowed_readable_content_type(ct: &str) -> bool {
         || mime.ends_with("+xml")
 }
 
+/// Single hyperlink extracted from a fetched HTML page for the pure-Rust Web Reader panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebPageLink {
+    pub text: String,
+    pub url: String,
+}
+
+/// Structured page snapshot returned by `fetch_public_web_page` for the right-hand `Web` tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebPageSnapshot {
+    pub url: String,
+    pub status: u16,
+    pub content_type: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub body: String,
+    pub links: Vec<WebPageLink>,
+    pub fetched_utc: String,
+}
+
+/// Fetches a validated public web URL and returns a structured `WebPageSnapshot` including
+/// extracted clickable links (re-validated against the SSRF public-URL policy).
+pub async fn fetch_public_web_page(
+    raw_url: &str,
+    max_chars: usize,
+    cancel: &CancellationToken,
+) -> Result<WebPageSnapshot> {
+    let fetched = fetch_public_http_bytes(raw_url, MAX_WEB_RESPONSE_BYTES, cancel).await?;
+    let raw_text = String::from_utf8_lossy(&fetched.bytes);
+    let is_html = fetched.content_type.contains("html")
+        || raw_text.trim_start().starts_with("<!DOCTYPE")
+        || raw_text.trim_start().starts_with("<!doctype")
+        || raw_text.trim_start().starts_with("<html");
+
+    let fetched_utc = jiff::Timestamp::now().to_string();
+    if is_html {
+        let extracted = extract_readable_html(&raw_text, max_chars);
+        let links = extract_html_links(&raw_text, &fetched.final_url, 40);
+        Ok(WebPageSnapshot {
+            url: fetched.final_url.to_string(),
+            status: fetched.status.as_u16(),
+            content_type: if fetched.content_type.is_empty() {
+                "text/html".to_owned()
+            } else {
+                fetched.content_type
+            },
+            title: extracted.title,
+            description: extracted.description,
+            body: extracted.body,
+            links,
+            fetched_utc,
+        })
+    } else {
+        Ok(WebPageSnapshot {
+            url: fetched.final_url.to_string(),
+            status: fetched.status.as_u16(),
+            content_type: if fetched.content_type.is_empty() {
+                "text/plain".to_owned()
+            } else {
+                fetched.content_type
+            },
+            title: None,
+            description: None,
+            body: truncate_chars(raw_text.trim(), max_chars),
+            links: Vec::new(),
+            fetched_utc,
+        })
+    }
+}
+
+/// Extracts up to `max_links` safe public HTTP/HTTPS hyperlinks from HTML for in-panel navigation.
+pub fn extract_html_links(html: &str, base_url: &Url, max_links: usize) -> Vec<WebPageLink> {
+    static ANCHOR_RE: OnceLock<Regex> = OnceLock::new();
+    let re = ANCHOR_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<a\s+[^>]*href\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*>([\s\S]*?)</a>"#)
+            .expect("valid anchor regex")
+    });
+    let tag_re = html_tag_regex();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+
+    for cap in re.captures_iter(html) {
+        if out.len() >= max_links {
+            break;
+        }
+        let href = cap
+            .get(1)
+            .or_else(|| cap.get(2))
+            .map(|m| m.as_str().trim())
+            .unwrap_or("");
+        if href.is_empty()
+            || href.starts_with('#')
+            || href.to_ascii_lowercase().starts_with("javascript:")
+            || href.to_ascii_lowercase().starts_with("mailto:")
+        {
+            continue;
+        }
+        let Ok(resolved) = base_url.join(href) else {
+            continue;
+        };
+        let Ok(validated) = parse_and_prevalidate_public_url(resolved.as_str()) else {
+            continue;
+        };
+        let url_str = validated.to_string();
+        if !seen.insert(url_str.clone()) {
+            continue;
+        }
+        let inner_raw = cap.get(3).map(|m| m.as_str()).unwrap_or("");
+        let stripped = tag_re.replace_all(inner_raw, " ");
+        let label = decode_html_entities(&stripped)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let text = if label.is_empty() {
+            url_str.clone()
+        } else {
+            truncate_chars(&label, 88)
+        };
+        out.push(WebPageLink { text, url: url_str });
+    }
+
+    out
+}
+
 /// Fetches a validated public web URL and formats its readable content cleanly for the LLM.
 pub async fn fetch_public_url(
     raw_url: &str,

@@ -12,7 +12,8 @@ use ncx_core::{
 use uuid::Uuid;
 
 use crate::app::{
-    ActiveTab, ModelPickerFilter, NcxAgentApp, SettingsTab, get_or_load_attachment_texture,
+    ActiveTab, ChangesFilter, ModelPickerFilter, NcxAgentApp, RightPanelTab, SettingsTab,
+    get_or_load_attachment_texture,
 };
 use crate::highlight::render_rich_markdown;
 use crate::icons::{Icon, draw_icon_in_rect, icon_button, paint_icon};
@@ -45,6 +46,7 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
                     render_pending_approval_card(app, ui);
+                    render_btw_side_card(app, ui, col_w);
                     render_suggested_memories_bar(app, ui, col_w);
                     render_queued_messages_tray(app, ui, col_w);
                     render_floating_composer(app, ui, col_w);
@@ -112,6 +114,79 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
     }
 
     render_model_picker_modal(app, ui.ctx());
+}
+
+fn render_btw_side_card(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
+    let Some(btw) = &app.btw_panel else {
+        return;
+    };
+    let p = app.palette;
+    let mut dismiss = false;
+
+    Frame::NONE
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.0, p.accent_card_border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width((col_w - 24.0).max(200.0));
+            ui.horizontal(|ui| {
+                pill_badge(ui, "/btw", p.accent_card_bg, p.accent);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&btw.question)
+                            .size(12.0)
+                            .strong()
+                            .color(p.text_primary),
+                    )
+                    .wrap(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(
+                        ui,
+                        Icon::Close,
+                        12.0,
+                        p.text_secondary,
+                        p.bg_hover,
+                        "Dismiss /btw answer",
+                    )
+                    .clicked()
+                    {
+                        dismiss = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            if btw.loading {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                    ui.label(
+                        RichText::new("Answering side question without interrupting chat...")
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                });
+            } else if let Some(res) = &btw.answer {
+                match res {
+                    Ok(ans) => {
+                        ui.add(
+                            egui::Label::new(RichText::new(ans).size(12.0).color(p.text_primary))
+                                .wrap(),
+                        );
+                    }
+                    Err(err) => {
+                        ui.add(
+                            egui::Label::new(RichText::new(err).size(11.5).color(p.danger)).wrap(),
+                        );
+                    }
+                }
+            }
+        });
+    ui.add_space(8.0);
+
+    if dismiss {
+        app.btw_panel = None;
+    }
 }
 
 fn render_suggested_memories_bar(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
@@ -335,6 +410,7 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
     let mut copy_action: Option<(String, String)> = None;
     let mut revert_turn_id: Option<Uuid> = None;
     let mut toggle_review_id: Option<Uuid> = None;
+    let mut execute_plan_content: Option<String> = None;
     let mut cancel_running_cmd = false;
     let mut start_edit_turn: Option<(usize, String)> = None;
     let mut commit_fork: Option<(usize, String)> = None;
@@ -971,6 +1047,25 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                         {
                             copy_action = Some((msg_key, a.content.clone()));
                         }
+                        // One-click "Approve & Execute Plan" button when in Plan (Read-Only) mode.
+                        if app.config.agent_mode == AgentMode::Plan
+                            && !app.status_snap.is_streaming
+                            && a.content.len() >= 60
+                            && ui
+                                .add(styled_button(
+                                    &p,
+                                    "Approve & Execute Plan",
+                                    ButtonTone::Primary,
+                                    148.0,
+                                    24.0,
+                                ))
+                                .on_hover_text(
+                                    "Switches to Agent mode and executes this plan step-by-step",
+                                )
+                                .clicked()
+                        {
+                            execute_plan_content = Some(a.content.clone());
+                        }
                     }
                 });
                 ui.add_space(18.0);
@@ -1034,10 +1129,17 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
     if cancel_running_cmd {
         app.send(UiCommand::CancelActiveTurn);
     }
-    if let Some(tid) = toggle_review_id
-        && !app.expanded_review_turns.remove(&tid)
-    {
-        app.expanded_review_turns.insert(tid);
+    if let Some(tid) = toggle_review_id {
+        if !app.expanded_review_turns.remove(&tid) {
+            app.expanded_review_turns.insert(tid);
+        }
+        // Also open the right-hand Workspace Panel directly to the `Changes` tab for this turn!
+        app.review_turn_id = Some(tid);
+        app.changes_filter = ChangesFilter::ActiveTurn;
+        app.open_right_panel(RightPanelTab::Changes);
+    }
+    if let Some(plan_text) = execute_plan_content {
+        app.send(UiCommand::ExecutePlanInAgentMode(plan_text));
     }
     if let Some(tid) = revert_turn_id {
         app.send(UiCommand::RevertTurn(tid));
@@ -1922,62 +2024,275 @@ fn render_at_mention_popover_inline(app: &mut NcxAgentApp, ui: &mut Ui, raw_quer
     }
 }
 
+struct SlashMenuEntry {
+    icon: Icon,
+    name: &'static str,
+    insert: &'static str,
+    description: &'static str,
+}
+
+/// Full Antigravity-parity slash-command catalog (excluding `migrate-*` and `feedback`).
+const SLASH_MENU_ITEMS: &[SlashMenuEntry] = &[
+    SlashMenuEntry {
+        icon: Icon::Info,
+        name: "btw",
+        insert: "/btw ",
+        description: "Ask a quick question without interrupting the main conversation.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Sparkle,
+        name: "goal",
+        insert: "/goal ",
+        description: "Run persistently until the specified goal is completely finished and verified.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Sliders,
+        name: "compact",
+        insert: "/compact",
+        description: "Compact the conversation now (summarize history to free up the context window).",
+    },
+    SlashMenuEntry {
+        icon: Icon::Refresh,
+        name: "schedule",
+        insert: "/schedule ",
+        description: "Run an instruction on a recurring 5-field cron schedule or one-shot timer (e.g. 15m).",
+    },
+    SlashMenuEntry {
+        icon: Icon::Refresh,
+        name: "automation",
+        insert: "/automation ",
+        description: "Open Scheduled Automations or design a recurring background automation.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Cloud,
+        name: "browser",
+        insert: "/browser ",
+        description: "Open the built-in SSRF-hardened Web Reader panel to browse or search a site.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Layers,
+        name: "plan",
+        insert: "/plan ",
+        description: "Plan carefully in Read-Only mode before executing a task.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Search,
+        name: "grill-me",
+        insert: "/grill-me ",
+        description: "Interview me with targeted design questions to align on a plan.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Layers,
+        name: "teamwork",
+        insert: "/teamwork ",
+        description: "Invoke a team of agents (Architect + Builder + Reviewer) to tackle large projects.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Bookmark,
+        name: "learn",
+        insert: "/learn ",
+        description: "Reflect on recent successes or corrections to capture reusable memories or skills.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Sparkle,
+        name: "boost",
+        insert: "/boost ",
+        description: "Run parallel multi-perspective synthesis (Architect, Security, Implementer).",
+    },
+    SlashMenuEntry {
+        icon: Icon::Layers,
+        name: "swarm",
+        insert: "/swarm ",
+        description: "Run a multi-agent Swarm: Coordinator + parallel Workers collaborating on one goal.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Plug,
+        name: "plugin",
+        insert: "/plugin",
+        description: "Manage Skills, Bundled Starter Packs, and MCP Server extensions.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Code,
+        name: "run-workflow",
+        insert: "/run-workflow ",
+        description: "List or execute a declarative .ncx-agent/workflows/*.json pipeline or parallel workflow.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Sparkle,
+        name: "model",
+        insert: "/model ",
+        description: "Switch the active live NCX model on the fly (e.g. /model qwen4).",
+    },
+    SlashMenuEntry {
+        icon: Icon::Sparkle,
+        name: "image",
+        insert: "/image ",
+        description: "Generate an image directly via NCX FLUX.2 / FLUX.1 auto-routing.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Sparkle,
+        name: "video",
+        insert: "/video ",
+        description: "Generate an H.264 MP4 video clip via NCX Wan 2.2 auto-routing.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Bookmark,
+        name: "remember",
+        insert: "/remember ",
+        description: "Save a durable note directly to Persistent Memory (add --global for cross-project).",
+    },
+    SlashMenuEntry {
+        icon: Icon::Bookmark,
+        name: "memory",
+        insert: "/memory",
+        description: "Open Persistent Memory storage and recall settings.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Code,
+        name: "agent",
+        insert: "/agent",
+        description: "Switch to full Agent mode with workspace, web, media, and MCP tools.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Info,
+        name: "chat",
+        insert: "/chat",
+        description: "Switch to lightweight Chat mode (read-only web lookup, no local file/shell access).",
+    },
+    SlashMenuEntry {
+        icon: Icon::Layers,
+        name: "skills",
+        insert: "/skills",
+        description: "Open the Skills (SKILL.md) library and 16-skill Starter Pack.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Plug,
+        name: "mcp",
+        insert: "/mcp",
+        description: "Open MCP Servers & NCX-SDK update manager.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Chart,
+        name: "stats",
+        insert: "/stats",
+        description: "Open live NCX usage, spend, billing receipts, and platform telemetry.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Trash,
+        name: "clear",
+        insert: "/clear",
+        description: "Start a fresh conversation in the active workspace.",
+    },
+];
+
 fn render_slash_popover_inline(app: &mut NcxAgentApp, ui: &mut Ui) {
     let p = app.palette;
-    let q = app.composer_text.trim().to_ascii_lowercase();
+    let q = app
+        .composer_text
+        .trim()
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
     let mut set_cmd: Option<String> = None;
     let mut invoke_mcp: Option<(String, String)> = None;
 
     Frame::NONE
-        .fill(p.bg_code)
-        .stroke(Stroke::new(1.0, p.border_subtle))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 6))
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.0, p.border_strong))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(6, 6))
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for cmd in [
-                    "/agent",
-                    "/plan",
-                    "/chat",
-                    "/model ",
-                    "/image ",
-                    "/video ",
-                    "/remember ",
-                    "/memory",
-                    "/compact",
-                    "/clear",
-                    "/skills",
-                    "/mcp",
-                    "/stats",
-                ] {
-                    if !cmd.starts_with(&q) && q != "/" {
-                        continue;
-                    }
-                    let btn = egui::Button::new(RichText::new(cmd).size(11.5).color(p.accent))
-                        .fill(p.bg_elevated)
-                        .stroke(Stroke::new(1.0, p.border_subtle))
-                        .corner_radius(CornerRadius::same(6));
-                    if ui.add(btn).clicked() {
-                        set_cmd = Some(cmd.to_owned());
-                    }
-                }
-                for srv in &app.mcp_servers {
-                    for prompt in &srv.prompts {
-                        let slash = format!("/mcp:{}:{}", srv.config.name, prompt.name);
-                        if q != "/" && !slash.to_ascii_lowercase().contains(&q) {
+            let pop_w = (ui.available_width() - 12.0).max(240.0);
+            ui.set_width(pop_w);
+            egui::ScrollArea::vertical()
+                .id_salt("slash_menu_vertical")
+                .max_height(260.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let mut rendered_any = false;
+                    for item in SLASH_MENU_ITEMS {
+                        if !q.is_empty()
+                            && !item.name.contains(&q)
+                            && !item.description.to_ascii_lowercase().contains(&q)
+                        {
                             continue;
                         }
-                        let btn =
-                            egui::Button::new(RichText::new(&slash).size(11.5).color(p.success))
-                                .fill(p.bg_elevated)
-                                .stroke(Stroke::new(1.0, p.border_subtle))
-                                .corner_radius(CornerRadius::same(6));
-                        if ui.add(btn).clicked() {
-                            invoke_mcp = Some((srv.config.name.clone(), prompt.name.clone()));
+                        rendered_any = true;
+                        let (row_rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 28.0),
+                            egui::Sense::click(),
+                        );
+                        if resp.hovered() {
+                            ui.painter()
+                                .rect_filled(row_rect, CornerRadius::same(6), p.bg_hover);
+                        }
+                        let inner_rect = row_rect.shrink2(egui::vec2(8.0, 2.0));
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(inner_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        child.spacing_mut().item_spacing.x = 8.0;
+                        paint_icon(&mut child, item.icon, 13.0, p.text_secondary);
+                        child.label(
+                            RichText::new(item.name)
+                                .size(12.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        child.add(
+                            egui::Label::new(
+                                RichText::new(item.description)
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                            )
+                            .truncate(),
+                        );
+                        if resp.clicked() {
+                            set_cmd = Some(item.insert.to_owned());
                         }
                     }
-                }
-            });
+
+                    for srv in &app.mcp_servers {
+                        for prompt in &srv.prompts {
+                            let slash = format!("mcp:{}:{}", srv.config.name, prompt.name);
+                            if !q.is_empty() && !slash.to_ascii_lowercase().contains(&q) {
+                                continue;
+                            }
+                            rendered_any = true;
+                            let (row_rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 28.0),
+                                egui::Sense::click(),
+                            );
+                            if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    row_rect,
+                                    CornerRadius::same(6),
+                                    p.bg_hover,
+                                );
+                            }
+                            let inner_rect = row_rect.shrink2(egui::vec2(8.0, 2.0));
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(inner_rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            child.spacing_mut().item_spacing.x = 8.0;
+                            paint_icon(&mut child, Icon::Plug, 13.0, p.success);
+                            child.label(RichText::new(&slash).size(12.0).strong().color(p.success));
+                            if resp.clicked() {
+                                invoke_mcp = Some((srv.config.name.clone(), prompt.name.clone()));
+                            }
+                        }
+                    }
+
+                    if !rendered_any {
+                        ui.label(
+                            RichText::new("No matching slash command.")
+                                .size(11.5)
+                                .color(p.text_muted),
+                        );
+                    }
+                });
         });
 
     if let Some(cmd) = set_cmd {
@@ -2985,5 +3300,49 @@ mod tests {
         });
         out2.textures_delta.clear();
         assert!(app.show_model_picker);
+    }
+
+    #[test]
+    fn antigravity_vertical_slash_menu_includes_parity_commands_and_excludes_migrate_or_feedback() {
+        let names: Vec<&str> = SLASH_MENU_ITEMS.iter().map(|i| i.name).collect();
+        for required in [
+            "btw",
+            "goal",
+            "compact",
+            "schedule",
+            "automation",
+            "browser",
+            "plan",
+            "grill-me",
+            "teamwork",
+            "learn",
+            "boost",
+            "swarm",
+            "plugin",
+            "run-workflow",
+        ] {
+            assert!(
+                names.contains(&required),
+                "slash menu missing Antigravity parity command `{required}`"
+            );
+        }
+        assert!(!names.iter().any(|n| n.starts_with("migrate")));
+        assert!(!names.contains(&"feedback"));
+
+        let ctx = egui::Context::default();
+        let mut app = NcxAgentApp::new_for_test(&ctx);
+        app.composer_text = "/".to_owned();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(780.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            ui.set_width(720.0);
+            render_slash_popover_inline(&mut app, ui);
+        });
+        out.textures_delta.clear();
     }
 }

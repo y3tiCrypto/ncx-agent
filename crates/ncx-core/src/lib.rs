@@ -12,12 +12,14 @@ pub mod mcp;
 pub mod memory;
 pub mod ncx;
 pub mod runtime;
+pub mod scheduler;
 pub mod security;
 pub mod skills;
 pub mod storage;
 pub mod tools;
 pub mod updater;
 pub mod vault;
+pub mod workflows;
 
 pub use agent::{
     AgentEventSink, AgentTurnConfig, ApprovalBroker, AssistantTurn, CheckpointStore, ContextBudget,
@@ -76,6 +78,10 @@ pub fn acquire_single_instance() -> std::io::Result<SingleInstanceOutcome> {
 pub use runtime::{
     ConnectionStatusSnapshot, CoreEvent, NcxRuntime, QueuedPrompt, ToastLevel, UiCommand,
 };
+pub use scheduler::{
+    JobSchedule, MAX_SCHEDULED_JOBS, ScheduledJob, SchedulesFile, cron_matches_timestamp,
+    parse_duration_spec, parse_schedule_spec,
+};
 pub use security::{
     ApprovalDecision, ApprovalRequest, CommandAssessment, CommandOutput, PolicyVerdict, RiskLevel,
     WorkspacePathGuard, evaluate_tool_policy,
@@ -87,11 +93,13 @@ pub use skills::{
 };
 pub use storage::AppStorage;
 pub use tools::{
-    ExtractedHtml, GitRepoStatus, ToolExecutionOutcome, builtin_tool_definitions,
-    execute_builtin_tool, execute_web_tool, extract_readable_html, fetch_public_url,
-    inspect_git_status, is_public_unicast_ip, is_web_tool, list_workspace_files,
-    load_local_file_attachment, load_workspace_file_attachment, parse_and_prevalidate_public_url,
-    prepare_builtin_approval, prepare_web_tool_approval, run_public_web_search,
+    ExtractedHtml, GitRepoStatus, ToolExecutionOutcome, WebPageLink, WebPageSnapshot,
+    WorkspaceGitDiff, builtin_tool_definitions, execute_builtin_tool, execute_web_tool,
+    extract_html_links, extract_readable_html, fetch_public_url, fetch_public_web_page,
+    inspect_git_status, inspect_workspace_git_diff, is_public_unicast_ip, is_web_tool,
+    list_workspace_files, load_local_file_attachment, load_workspace_file_attachment,
+    parse_and_prevalidate_public_url, parse_unified_git_diff, prepare_builtin_approval,
+    prepare_web_tool_approval, read_workspace_file_preview, run_public_web_search,
     web_tool_definitions,
 };
 pub use updater::{
@@ -101,3 +109,7 @@ pub use updater::{
     verify_asset_digests, verify_hybrid_release_manifest,
 };
 pub use vault::{InMemoryVault, OsKeyringVault, SecretString, SecretVault};
+pub use workflows::{
+    DiscoveredWorkflow, MAX_WORKFLOW_STEPS, WorkflowMode, WorkflowSpec, WorkflowStep,
+    discover_workflows, render_step_prompt, save_workflow, validate_workflow_spec,
+};

@@ -45,17 +45,85 @@ const DELTA_COALESCE_MS: u64 = 16;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
     Mode(AgentMode),
+    /// `/plan <task>` switches to Plan mode and immediately dispatches a structured read-only plan turn.
+    PlanTask(String),
+    /// `/btw <question>` asks a quick concurrent side question without interrupting the main chat.
+    Btw(String),
+    /// `/goal <objective>` runs an autonomous high-persistence goal loop (up to 30 steps).
+    Goal(String),
+    /// `/schedule <duration|cron> <instruction>` creates a timer or cron automation (empty opens panel).
+    Schedule {
+        spec: String,
+        prompt: String,
+    },
+    /// `/automation [goal]` opens the Automations panel or interactively drafts a scheduled job.
+    Automation(Option<String>),
+    /// `/browser [url_or_query]` opens the built-in SSRF-hardened Web panel and loads the URL or searches.
+    Browser(Option<String>),
+    /// `/grill-me <idea>` interviews the user with targeted design questions before planning.
+    GrillMe(String),
+    /// `/teamwork <project>` launches a 3-agent collaborative Swarm preset (Architect + Builder + Reviewer).
+    Teamwork(String),
+    /// `/swarm <goal>` launches a multi-agent Coordinator + parallel Worker Swarm.
+    Swarm(String),
+    /// `/learn [topic]` distills recent lessons/corrections into Persistent Memory or a reusable Skill.
+    Learn(Option<String>),
+    /// `/boost <task>` runs parallel multi-perspective synthesis (Architect + Security + Implementer).
+    Boost(String),
+    /// `/plugin` opens Extensions (Skills & MCP Servers).
+    OpenPlugins,
+    /// `/run-workflow [slug] [input]` lists or runs a declarative `.ncx-agent/workflows/*.json` workflow.
+    RunWorkflow {
+        name: Option<String>,
+        input: String,
+    },
     Clear,
     Compact,
     SelectModel(String),
     GenerateImage(String),
     GenerateVideo(String),
-    Remember { global: bool, note: String },
+    Remember {
+        global: bool,
+        note: String,
+    },
     OpenMemory,
     OpenSkills,
     OpenMcp,
     OpenStats,
     Help,
+}
+
+fn parse_schedule_command_args(arg: &str) -> Option<(String, String)> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Support quoted 5-field cron: `/schedule "*/15 * * * *" Summarize NCX status`
+    if let Some(rest) = trimmed.strip_prefix('"')
+        && let Some((spec, tail)) = rest.split_once('"')
+    {
+        let p = tail.trim();
+        if !spec.trim().is_empty() && !p.is_empty() {
+            return Some((spec.trim().to_owned(), p.to_owned()));
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'')
+        && let Some((spec, tail)) = rest.split_once('\'')
+    {
+        let p = tail.trim();
+        if !spec.trim().is_empty() && !p.is_empty() {
+            return Some((spec.trim().to_owned(), p.to_owned()));
+        }
+    }
+    // Support compact duration: `/schedule 15m Check build status`
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let first = parts.next()?.trim();
+    let rest = parts.next().unwrap_or("").trim();
+    if !first.is_empty() && !rest.is_empty() {
+        Some((first.to_owned(), rest.to_owned()))
+    } else {
+        None
+    }
 }
 
 pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
@@ -68,9 +136,58 @@ pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
     let arg = parts.next().unwrap_or("").trim();
 
     match cmd.as_str() {
-        "/plan" => Some(SlashCommand::Mode(AgentMode::Plan)),
+        "/plan" => {
+            if arg.is_empty() {
+                Some(SlashCommand::Mode(AgentMode::Plan))
+            } else {
+                Some(SlashCommand::PlanTask(arg.to_owned()))
+            }
+        }
         "/agent" => Some(SlashCommand::Mode(AgentMode::Agent)),
         "/chat" => Some(SlashCommand::Mode(AgentMode::Chat)),
+        "/btw" if !arg.is_empty() => Some(SlashCommand::Btw(arg.to_owned())),
+        "/goal" if !arg.is_empty() => Some(SlashCommand::Goal(arg.to_owned())),
+        "/schedule" => match parse_schedule_command_args(arg) {
+            Some((spec, prompt)) => Some(SlashCommand::Schedule { spec, prompt }),
+            None => Some(SlashCommand::Automation(if arg.is_empty() {
+                None
+            } else {
+                Some(arg.to_owned())
+            })),
+        },
+        "/automation" | "/automations" => Some(SlashCommand::Automation(if arg.is_empty() {
+            None
+        } else {
+            Some(arg.to_owned())
+        })),
+        "/browser" | "/web" => Some(SlashCommand::Browser(if arg.is_empty() {
+            None
+        } else {
+            Some(arg.to_owned())
+        })),
+        "/grill-me" | "/grill" if !arg.is_empty() => Some(SlashCommand::GrillMe(arg.to_owned())),
+        "/teamwork" if !arg.is_empty() => Some(SlashCommand::Teamwork(arg.to_owned())),
+        "/swarm" if !arg.is_empty() => Some(SlashCommand::Swarm(arg.to_owned())),
+        "/learn" => Some(SlashCommand::Learn(if arg.is_empty() {
+            None
+        } else {
+            Some(arg.to_owned())
+        })),
+        "/boost" if !arg.is_empty() => Some(SlashCommand::Boost(arg.to_owned())),
+        "/plugin" | "/plugins" => Some(SlashCommand::OpenPlugins),
+        "/run-workflow" | "/workflow" => {
+            if arg.is_empty() {
+                Some(SlashCommand::RunWorkflow {
+                    name: None,
+                    input: String::new(),
+                })
+            } else {
+                let mut wf_parts = arg.splitn(2, char::is_whitespace);
+                let name = wf_parts.next().map(|s| s.trim().to_owned());
+                let input = wf_parts.next().unwrap_or("").trim().to_owned();
+                Some(SlashCommand::RunWorkflow { name, input })
+            }
+        }
         "/clear" | "/new" => Some(SlashCommand::Clear),
         "/compact" => Some(SlashCommand::Compact),
         "/model" if !arg.is_empty() => Some(SlashCommand::SelectModel(arg.to_owned())),
@@ -2811,6 +2928,71 @@ mod tests {
         assert_eq!(
             parse_slash_command("/video neon rain in tokyo"),
             Some(SlashCommand::GenerateVideo("neon rain in tokyo".to_owned()))
+        );
+        assert_eq!(
+            parse_slash_command("/btw What is the default port?"),
+            Some(SlashCommand::Btw("What is the default port?".to_owned()))
+        );
+        assert_eq!(
+            parse_slash_command("/goal Refactor auth with full tests"),
+            Some(SlashCommand::Goal(
+                "Refactor auth with full tests".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_slash_command("/plan Design a rate limiter"),
+            Some(SlashCommand::PlanTask("Design a rate limiter".to_owned()))
+        );
+        assert_eq!(
+            parse_slash_command("/schedule 15m Check NCX cluster status"),
+            Some(SlashCommand::Schedule {
+                spec: "15m".to_owned(),
+                prompt: "Check NCX cluster status".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_slash_command(r#"/schedule "*/30 * * * *" Summarize logs"#),
+            Some(SlashCommand::Schedule {
+                spec: "*/30 * * * *".to_owned(),
+                prompt: "Summarize logs".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/browser https://nucomputex.com"),
+            Some(SlashCommand::Browser(Some(
+                "https://nucomputex.com".to_owned()
+            )))
+        );
+        assert_eq!(
+            parse_slash_command("/grill-me New billing system"),
+            Some(SlashCommand::GrillMe("New billing system".to_owned()))
+        );
+        assert_eq!(
+            parse_slash_command("/boost Audit cryptography module"),
+            Some(SlashCommand::Boost("Audit cryptography module".to_owned()))
+        );
+        assert_eq!(
+            parse_slash_command("/swarm Build CLI & GUI"),
+            Some(SlashCommand::Swarm("Build CLI & GUI".to_owned()))
+        );
+        assert_eq!(
+            parse_slash_command("/teamwork Full migration"),
+            Some(SlashCommand::Teamwork("Full migration".to_owned()))
+        );
+        assert_eq!(
+            parse_slash_command("/learn Rust lifetimes"),
+            Some(SlashCommand::Learn(Some("Rust lifetimes".to_owned())))
+        );
+        assert_eq!(
+            parse_slash_command("/plugin"),
+            Some(SlashCommand::OpenPlugins)
+        );
+        assert_eq!(
+            parse_slash_command("/run-workflow security-review src/auth.rs"),
+            Some(SlashCommand::RunWorkflow {
+                name: Some("security-review".to_owned()),
+                input: "src/auth.rs".to_owned(),
+            })
         );
         assert_eq!(parse_slash_command("normal prompt"), None);
     }

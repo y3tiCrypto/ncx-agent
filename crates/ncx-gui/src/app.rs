@@ -12,8 +12,8 @@ use ncx_core::{
     ConversationSummary, ConversationTurn, CoreEvent, GitRepoStatus, McpServerSnapshot,
     MemoryCategory, MemoryEntry, MemoryScope, MemoryStats, ModelInfo, NcxRuntime,
     NcxSdkUpdateStatus, PlatformStatusResponse, PromptAttachment, QueuedPrompt, ReceiptLookup,
-    RepoMemoryStatus, SkillSummary, StatsMetricsResponse, ThemeMode, ToastLevel, UiCommand,
-    UpdateCheckOutcome, UsageQuery, UsageReport,
+    RepoMemoryStatus, ScheduledJob, SkillSummary, StatsMetricsResponse, ThemeMode, ToastLevel,
+    UiCommand, UpdateCheckOutcome, UsageQuery, UsageReport, WebPageSnapshot, WorkspaceGitDiff,
 };
 use uuid::Uuid;
 
@@ -27,6 +27,44 @@ pub enum ActiveTab {
     Skills,
     Mcp,
     Usage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RightPanelTab {
+    Changes,
+    Files,
+    Swarm,
+    Web,
+    Context,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangesFilter {
+    ActiveTurn,
+    WorkspaceGit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesFilter {
+    TouchedAndCreated,
+    AllWorkspace,
+}
+
+#[derive(Default)]
+pub struct WebPanelState {
+    pub url_input: String,
+    pub loading: bool,
+    pub current: Option<std::result::Result<WebPageSnapshot, String>>,
+    pub history: Vec<String>,
+    pub history_index: usize,
+}
+
+pub type FilePreviewResult = std::result::Result<(String, usize, bool), String>;
+
+pub struct BtwPanelState {
+    pub question: String,
+    pub loading: bool,
+    pub answer: Option<std::result::Result<String, String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,6 +367,20 @@ pub struct NcxAgentApp {
     pub command_palette_query: String,
     pub editing_turn: Option<(usize, String)>,
     pub expanded_review_turns: HashSet<Uuid>,
+    pub right_panel_tab: RightPanelTab,
+    pub changes_filter: ChangesFilter,
+    pub review_turn_id: Option<Uuid>,
+    pub loading_workspace_diff: bool,
+    pub workspace_git_diff: Option<std::result::Result<WorkspaceGitDiff, String>>,
+    pub files_filter: FilesFilter,
+    pub files_panel_search: String,
+    pub file_preview: Option<(String, FilePreviewResult)>,
+    pub web_panel: WebPanelState,
+    pub btw_panel: Option<BtwPanelState>,
+    pub scheduled_jobs: Vec<ScheduledJob>,
+    pub new_schedule_spec: String,
+    pub new_schedule_prompt: String,
+    pub swarm_goal_draft: String,
     pub copied_tag: Option<(String, Instant)>,
     pub focus_composer_requested: bool,
     pub auto_scroll_chat: bool,
@@ -429,6 +481,20 @@ impl NcxAgentApp {
             command_palette_query: String::new(),
             editing_turn: None,
             expanded_review_turns: HashSet::new(),
+            right_panel_tab: RightPanelTab::Changes,
+            changes_filter: ChangesFilter::ActiveTurn,
+            review_turn_id: None,
+            loading_workspace_diff: false,
+            workspace_git_diff: None,
+            files_filter: FilesFilter::TouchedAndCreated,
+            files_panel_search: String::new(),
+            file_preview: None,
+            web_panel: WebPanelState::default(),
+            btw_panel: None,
+            scheduled_jobs: Vec::new(),
+            new_schedule_spec: String::new(),
+            new_schedule_prompt: String::new(),
+            swarm_goal_draft: String::new(),
             copied_tag: None,
             focus_composer_requested: false,
             auto_scroll_chat: false,
@@ -515,6 +581,20 @@ impl NcxAgentApp {
             command_palette_query: String::new(),
             editing_turn: None,
             expanded_review_turns: HashSet::new(),
+            right_panel_tab: RightPanelTab::Changes,
+            changes_filter: ChangesFilter::ActiveTurn,
+            review_turn_id: None,
+            loading_workspace_diff: false,
+            workspace_git_diff: None,
+            files_filter: FilesFilter::TouchedAndCreated,
+            files_panel_search: String::new(),
+            file_preview: None,
+            web_panel: WebPanelState::default(),
+            btw_panel: None,
+            scheduled_jobs: Vec::new(),
+            new_schedule_spec: String::new(),
+            new_schedule_prompt: String::new(),
+            swarm_goal_draft: String::new(),
             copied_tag: None,
             focus_composer_requested: false,
             auto_scroll_chat: false,
@@ -546,6 +626,36 @@ impl NcxAgentApp {
     pub fn open_settings(&mut self, tab: SettingsTab) {
         self.settings_tab = tab;
         self.show_settings_modal = true;
+    }
+
+    pub fn open_right_panel(&mut self, tab: RightPanelTab) {
+        self.active_tab = ActiveTab::Chat;
+        self.right_panel_tab = tab;
+        if !self.config.show_inspector {
+            self.config.show_inspector = true;
+            self.send(UiCommand::SaveConfig(Box::new(self.config.clone())));
+        }
+    }
+
+    pub fn open_web_url(&mut self, url: String) {
+        self.open_right_panel(RightPanelTab::Web);
+        self.web_panel.url_input = url.clone();
+        self.web_panel.loading = true;
+        if self.web_panel.history.get(self.web_panel.history_index) != Some(&url) {
+            if !self.web_panel.history.is_empty()
+                && self.web_panel.history_index + 1 < self.web_panel.history.len()
+            {
+                self.web_panel
+                    .history
+                    .truncate(self.web_panel.history_index + 1);
+            }
+            self.web_panel.history.push(url.clone());
+            if self.web_panel.history.len() > 24 {
+                self.web_panel.history.remove(0);
+            }
+            self.web_panel.history_index = self.web_panel.history.len().saturating_sub(1);
+        }
+        self.send(UiCommand::FetchWebPage(url));
     }
 
     pub fn open_usage_and_fetch(&mut self) {
@@ -759,8 +869,13 @@ impl NcxAgentApp {
         }
         // Keep spinner animations and live elapsed timers ticking smoothly (~10 Hz) while a turn
         // or media generation call is active; drops back to 0 Hz when idle.
-        if self.status_snap.is_streaming || self.routed_model_badge.is_some() {
-            self.active_turn_started_at.get_or_insert(now);
+        let any_panel_loading = self.web_panel.loading
+            || self.loading_workspace_diff
+            || self.btw_panel.as_ref().is_some_and(|b| b.loading);
+        if self.status_snap.is_streaming || self.routed_model_badge.is_some() || any_panel_loading {
+            if self.status_snap.is_streaming || self.routed_model_badge.is_some() {
+                self.active_turn_started_at.get_or_insert(now);
+            }
             ctx.request_repaint_after(Duration::from_millis(100));
         } else {
             self.active_turn_id = None;
@@ -1120,6 +1235,55 @@ impl NcxAgentApp {
                 "settings" => self.open_settings(SettingsTab::General),
                 _ => self.active_tab = ActiveTab::Chat,
             },
+            CoreEvent::OpenRightPanelTab(tab) => {
+                let target = match tab {
+                    "changes" => RightPanelTab::Changes,
+                    "files" => RightPanelTab::Files,
+                    "swarm" => RightPanelTab::Swarm,
+                    "web" => RightPanelTab::Web,
+                    _ => RightPanelTab::Context,
+                };
+                self.open_right_panel(target);
+            }
+            CoreEvent::WebPageLoaded(res) => {
+                self.web_panel.loading = false;
+                if let Ok(ref page) = res {
+                    self.web_panel.url_input = page.url.clone();
+                    if self.web_panel.history.last() != Some(&page.url) {
+                        self.web_panel.history.push(page.url.clone());
+                        if self.web_panel.history.len() > 24 {
+                            self.web_panel.history.remove(0);
+                        }
+                        self.web_panel.history_index =
+                            self.web_panel.history.len().saturating_sub(1);
+                    }
+                }
+                self.web_panel.current = Some(res);
+            }
+            CoreEvent::WorkspaceFilePreviewLoaded { rel_path, result } => {
+                self.file_preview = Some((rel_path, result));
+            }
+            CoreEvent::WorkspaceDiffLoaded(res) => {
+                self.loading_workspace_diff = false;
+                self.workspace_git_diff = Some(res);
+            }
+            CoreEvent::BtwAnswerStarted { question } => {
+                self.btw_panel = Some(BtwPanelState {
+                    question,
+                    loading: true,
+                    answer: None,
+                });
+            }
+            CoreEvent::BtwAnswerFinished { question, answer } => {
+                self.btw_panel = Some(BtwPanelState {
+                    question,
+                    loading: false,
+                    answer: Some(answer),
+                });
+            }
+            CoreEvent::ScheduledJobsUpdated(jobs) => {
+                self.scheduled_jobs = jobs;
+            }
             CoreEvent::Toast { level, message } => {
                 self.push_toast(level, message);
             }
@@ -1291,20 +1455,20 @@ impl eframe::App for NcxAgentApp {
                 });
         }
 
-        // Optional Right Contextual Panel (closed by default for uncluttered Antigravity feel)
+        // Antigravity Right-Hand 5-Tab Workspace Panel (`Changes`, `Files`, `Swarm`, `Web`, `Context`)
         if self.active_tab == ActiveTab::Chat && self.config.show_inspector {
             let insp_frame = Frame::NONE
                 .fill(self.palette.bg_sidebar)
                 .stroke(Stroke::new(1.0, self.palette.border_subtle))
-                .inner_margin(Margin::same(14));
-            egui::Panel::right("ncx_inspector")
+                .inner_margin(Margin::same(12));
+            egui::Panel::right("ncx_workspace_panel")
                 .resizable(true)
-                .default_size(280.0)
-                .min_size(230.0)
-                .max_size(380.0)
+                .default_size(400.0)
+                .min_size(300.0)
+                .max_size(680.0)
                 .frame(insp_frame)
                 .show(ui, |ui| {
-                    views::inspector::show(self, ui);
+                    views::workspace_panel::show(self, ui);
                 });
         }
 

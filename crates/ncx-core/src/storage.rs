@@ -74,6 +74,14 @@ impl AppStorage {
         self.base_dir.join("skills")
     }
 
+    pub fn global_workflows_dir(&self) -> PathBuf {
+        self.base_dir.join("workflows")
+    }
+
+    pub fn schedules_path(&self) -> PathBuf {
+        self.base_dir.join("schedules.json")
+    }
+
     pub fn conversations_dir(&self) -> PathBuf {
         self.base_dir.join("conversations")
     }
@@ -157,6 +165,18 @@ impl AppStorage {
 
     pub fn save_mcp_config(&self, mcp: &McpConfigFile) -> Result<()> {
         write_json_atomic(&self.mcp_config_path(), mcp)
+    }
+
+    pub fn load_schedules(&self) -> crate::scheduler::SchedulesFile {
+        let path = self.schedules_path();
+        if !path.exists() {
+            return crate::scheduler::SchedulesFile::default();
+        }
+        read_json_bounded(&path).unwrap_or_default()
+    }
+
+    pub fn save_schedules(&self, schedules: &crate::scheduler::SchedulesFile) -> Result<()> {
+        write_json_atomic(&self.schedules_path(), schedules)
     }
 
     pub fn read_json<T: DeserializeOwned>(&self, path: &Path) -> Result<T> {

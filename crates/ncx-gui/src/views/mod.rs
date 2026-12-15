@@ -6,6 +6,7 @@ pub mod settings;
 pub mod sidebar;
 pub mod skills;
 pub mod usage;
+pub mod workspace_panel;
 
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::{PrivacyShieldMode, UiCommand};
@@ -96,9 +97,9 @@ pub fn show_top_bar(app: &mut NcxAgentApp, ctx: &egui::Context, ui: &mut Ui) {
                 // Right Inspector Toggle (on Chat tab)
                 if app.active_tab == ActiveTab::Chat {
                     let tip = if app.config.show_inspector {
-                        "Hide context inspector"
+                        "Hide Workspace Panel (Changes, Files, Swarm, Web, Context)"
                     } else {
-                        "Show context inspector"
+                        "Show Workspace Panel (Changes, Files, Swarm, Web, Context)"
                     };
                     if icon_button(
                         ui,

@@ -7,9 +7,15 @@ use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+use crate::agent::checkpoint::FileChangeStat;
 use crate::agent::conversation::PromptAttachment;
 use crate::error::{NcxError, Result};
 use crate::security::{WorkspacePathGuard, sanitized_child_env};
+
+/// Maximum file preview size loaded for the right-hand `Files` inspector (256 KiB).
+pub const MAX_FILE_PREVIEW_BYTES: usize = 256 * 1024;
+/// Maximum raw `git diff` output inspected for the right-hand `Changes` tab (512 KiB).
+const MAX_GIT_DIFF_BYTES: usize = 512 * 1024;
 
 /// Maximum image attachment size (4 MiB) before base64 encoding.
 pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
@@ -24,6 +30,197 @@ pub struct GitRepoStatus {
     pub dirty_count: usize,
     pub ahead: usize,
     pub behind: usize,
+}
+
+/// Per-file workspace diff snapshot loaded for the right-hand `Changes` tab.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceGitDiff {
+    pub branch: Option<String>,
+    pub files: Vec<FileChangeStat>,
+    pub total_added: usize,
+    pub total_removed: usize,
+}
+
+/// Reads a workspace file strictly within `WorkspacePathGuard` for the right-hand `Files` preview.
+/// Returns `(preview_text, total_bytes, truncated)`.
+pub fn read_workspace_file_preview(
+    workspace_root: &Path,
+    rel_path: &str,
+) -> Result<(String, usize, bool)> {
+    let guard = WorkspacePathGuard::new(workspace_root)?;
+    let resolved = guard.resolve_existing(rel_path)?;
+    let meta = fs::metadata(&resolved)?;
+    if !meta.is_file() {
+        return Err(NcxError::Tool(format!(
+            "'{rel_path}' is not a regular file"
+        )));
+    }
+    let total_bytes = meta.len() as usize;
+    let raw = fs::read(&resolved)?;
+    if raw.iter().take(4096).any(|&b| b == 0) {
+        return Err(NcxError::Tool(
+            "Binary file preview is not supported in text mode.".to_owned(),
+        ));
+    }
+    let truncated = raw.len() > MAX_FILE_PREVIEW_BYTES;
+    let slice = if truncated {
+        &raw[..MAX_FILE_PREVIEW_BYTES]
+    } else {
+        &raw[..]
+    };
+    let text = String::from_utf8_lossy(slice).into_owned();
+    Ok((text, total_bytes, truncated))
+}
+
+/// Inspects live uncommitted Git diffs across the active workspace (shell-free, `CREATE_NO_WINDOW`).
+pub async fn inspect_workspace_git_diff(workspace_root: &Path) -> Result<WorkspaceGitDiff> {
+    let status = inspect_git_status(workspace_root).await;
+    let mut cmd = Command::new("git");
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.args(["diff", "HEAD", "--unified=3", "--no-color"])
+        .current_dir(workspace_root)
+        .env_clear()
+        .envs(sanitized_child_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .map_err(|_| NcxError::Timeout(5))?
+        .map_err(|e| NcxError::Tool(format!("failed running git diff: {e}")))?;
+
+    let raw_bytes = if out.stdout.len() > MAX_GIT_DIFF_BYTES {
+        &out.stdout[..MAX_GIT_DIFF_BYTES]
+    } else {
+        &out.stdout[..]
+    };
+    let raw = String::from_utf8_lossy(raw_bytes);
+    let mut files = parse_unified_git_diff(&raw);
+
+    // Also surface untracked files (not yet in `git diff HEAD`).
+    let mut ls_cmd = Command::new("git");
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        ls_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    ls_cmd
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .current_dir(workspace_root)
+        .env_clear()
+        .envs(sanitized_child_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Ok(Ok(ls_out)) = tokio::time::timeout(Duration::from_secs(3), ls_cmd.output()).await
+        && ls_out.status.success()
+    {
+        for rel in String::from_utf8_lossy(&ls_out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(32)
+        {
+            if files.iter().any(|f| f.rel_path == rel) {
+                continue;
+            }
+            let preview_diff = match read_workspace_file_preview(workspace_root, rel) {
+                Ok((txt, _, _)) => {
+                    let mut lines = Vec::new();
+                    lines.push(format!("--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1 @@"));
+                    for l in txt.lines().take(120) {
+                        lines.push(format!("+{l}"));
+                    }
+                    let count = txt.lines().count();
+                    (count, lines.join("\n"))
+                }
+                Err(_) => (
+                    0,
+                    format!("+++ b/{rel} (binary or unreadable untracked file)"),
+                ),
+            };
+            files.push(FileChangeStat {
+                rel_path: rel.to_owned(),
+                lines_added: preview_diff.0,
+                lines_removed: 0,
+                diff: preview_diff.1,
+            });
+        }
+    }
+
+    let total_added = files.iter().map(|f| f.lines_added).sum();
+    let total_removed = files.iter().map(|f| f.lines_removed).sum();
+    Ok(WorkspaceGitDiff {
+        branch: status.map(|s| s.branch),
+        files,
+        total_added,
+        total_removed,
+    })
+}
+
+pub fn parse_unified_git_diff(raw: &str) -> Vec<FileChangeStat> {
+    let mut files = Vec::new();
+    let mut current_path: Option<String> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+
+    let flush = |path: &mut Option<String>,
+                 lines: &mut Vec<&str>,
+                 add: &mut usize,
+                 rem: &mut usize,
+                 out: &mut Vec<FileChangeStat>| {
+        if let Some(rel) = path.take() {
+            out.push(FileChangeStat {
+                rel_path: rel,
+                lines_added: *add,
+                lines_removed: *rem,
+                diff: lines.join("\n"),
+            });
+        }
+        lines.clear();
+        *add = 0;
+        *rem = 0;
+    };
+
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git a/") {
+            flush(
+                &mut current_path,
+                &mut current_lines,
+                &mut added,
+                &mut removed,
+                &mut files,
+            );
+            let rel = rest.split(" b/").nth(1).unwrap_or(rest).trim().to_owned();
+            current_path = Some(rel);
+            current_lines.push(line);
+        } else if current_path.is_some() {
+            if line.starts_with('+') && !line.starts_with("+++") {
+                added += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                removed += 1;
+            }
+            if current_lines.len() < 400 {
+                current_lines.push(line);
+            }
+        }
+    }
+    flush(
+        &mut current_path,
+        &mut current_lines,
+        &mut added,
+        &mut removed,
+        &mut files,
+    );
+    files
 }
 
 /// Safely queries Git branch & dirty count without invoking a shell (`git status --porcelain=v2 --branch`).
