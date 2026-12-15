@@ -8,7 +8,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.0.1` enhancements.
+- Post-`1.0.2` enhancements.
+
+---
+
+## [1.0.2] - 2026-12-15
+
+Patch release adding deterministic parameter-size & case-insensitive alphabetical sorting and cleaner categorization in the **Select NCX Model** modal.
+
+### Added
+- **Model Picker Sorting (`Params ↑ | Params ↓ | A–Z`) (`crates/ncx-core/src/{config,ncx/types,ncx/client}.rs`, `ncx-gui/src/views/chat.rs`)**:
+  - Defaults to **Smallest → Largest Parameters (`Params ↑`)** parsed directly from model metadata/names (`360M → 0.5B → 7B → 27B → 30B → 31B → 32B → 35B → 120B → 180B → 321B`, preferring total parameter count over active MoE `A3B`/`A12B` tags), with instant persisted switching to **Largest → Smallest (`Params ↓`)** or true **case-insensitive A–Z** (`Gemma` before `GLM`).
+  - Added parsed parameter-size pills (e.g., `360M`, `35B`, `321B`) on each model row and grouped non-chat diffusion/video models cleanly under a dedicated **`IMAGE & VIDEO MODELS`** divider.
+  - Upgraded the **Select NCX Model** dialog to unified `egui::Modal` matching Settings and Command Palette.
 
 ---
 

@@ -3,8 +3,8 @@ use std::time::Instant;
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::{
-    AgentMode, ApprovalDecision, ConversationTurn, ReasoningEffort, RiskLevel, ToolStatus,
-    UiCommand,
+    AgentMode, ApprovalDecision, ConversationTurn, ModelSortOrder, ReasoningEffort, RiskLevel,
+    ToolStatus, UiCommand, compare_models,
 };
 use uuid::Uuid;
 
@@ -12,7 +12,8 @@ use crate::app::{ActiveTab, NcxAgentApp, SettingsTab};
 use crate::highlight::render_rich_markdown;
 use crate::icons::{Icon, draw_icon_in_rect, icon_button, paint_icon};
 use crate::theme::{
-    format_ctx_short, format_tokens_short, pill_badge, render_diff_block, status_dot,
+    format_ctx_short, format_tokens_short, hairline_divider, pill_badge, render_diff_block,
+    segmented_control, status_dot,
 };
 
 const CHAT_MAX_WIDTH: f32 = 780.0;
@@ -1450,17 +1451,59 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
         return;
     }
     let p = app.palette;
-    let mut open = app.show_model_picker;
+    let screen = ctx.content_rect();
+    let modal_w = (screen.width() - 64.0).clamp(460.0, 620.0);
+    let modal_h = (screen.height() - 96.0).clamp(380.0, 540.0);
+    let mut close_requested = false;
     let mut chosen_model: Option<Arc<str>> = None;
     let mut trigger_refresh = false;
+    let mut sort_changed = false;
 
-    egui::Window::new("Select NCX Model")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .default_size([540.0, 440.0])
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+    let modal_frame = Frame::NONE
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.0, p.border_strong))
+        .corner_radius(CornerRadius::same(14))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 12],
+            blur: 32,
+            spread: 2,
+            color: Color32::from_black_alpha(if p.is_dark { 160 } else { 45 }),
+        })
+        .inner_margin(Margin::same(16));
+
+    let modal_resp = egui::Modal::new(egui::Id::NULL.with("ncx_model_picker_modal"))
+        .backdrop_color(Color32::from_black_alpha(if p.is_dark { 145 } else { 70 }))
+        .frame(modal_frame)
         .show(ctx, |ui| {
+            ui.set_min_size(egui::vec2(modal_w - 32.0, modal_h - 32.0));
+            ui.set_max_size(egui::vec2(modal_w - 32.0, modal_h - 32.0));
+
+            // Header row: Title + Close X
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Select NCX Model")
+                        .size(15.5)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(
+                        ui,
+                        Icon::Close,
+                        14.0,
+                        p.text_muted,
+                        p.bg_hover,
+                        "Close (Esc)",
+                    )
+                    .clicked()
+                    {
+                        close_requested = true;
+                    }
+                });
+            });
+            ui.add_space(10.0);
+
+            // Search + Refresh bar
             ui.horizontal(|ui| {
                 Frame::NONE
                     .fill(p.bg_code)
@@ -1474,7 +1517,7 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
                                 egui::TextEdit::singleline(&mut app.model_search)
                                     .hint_text("Search live NCX models...")
                                     .frame(Frame::NONE)
-                                    .desired_width(ui.available_width() - 96.0),
+                                    .desired_width((ui.available_width() - 96.0).max(160.0)),
                             );
                         });
                     });
@@ -1484,23 +1527,86 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
             });
             ui.add_space(8.0);
 
+            // Sort bar: Smallest->Largest (Params ↑), Largest->Smallest (Params ↓), or A–Z
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Sort").size(11.5).color(p.text_muted));
+                if segmented_control(
+                    ui,
+                    &p,
+                    &mut app.config.model_sort_order,
+                    &[
+                        (ModelSortOrder::ParamsAsc, "Params ↑"),
+                        (ModelSortOrder::ParamsDesc, "Params ↓"),
+                        (ModelSortOrder::NameAsc, "A–Z"),
+                    ],
+                ) {
+                    sort_changed = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{} live models", app.models.len()))
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                });
+            });
+            ui.add_space(8.0);
+            hairline_divider(ui, &p);
+            ui.add_space(8.0);
+
             let q = app.model_search.to_ascii_lowercase();
+            let mut sorted_indices: Vec<usize> = (0..app.models.len())
+                .filter(|&i| {
+                    let m = &app.models[i];
+                    q.is_empty()
+                        || m.id.to_ascii_lowercase().contains(&q)
+                        || m.display_name().to_ascii_lowercase().contains(&q)
+                })
+                .collect();
+            sorted_indices.sort_by(|&a, &b| {
+                compare_models(
+                    &app.models[a],
+                    &app.models[b],
+                    app.config.model_sort_order,
+                )
+            });
+
             egui::ScrollArea::vertical()
                 .id_salt("model_picker_scroll")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if app.models.is_empty() {
                         ui.label(
-                            RichText::new("No models loaded yet. Click Refresh or check NCX Connection settings.")
+                            RichText::new(
+                                "No models loaded yet. Click Refresh or check NCX Connection settings.",
+                            )
+                            .color(p.text_muted),
+                        );
+                    } else if sorted_indices.is_empty() {
+                        ui.label(
+                            RichText::new("No matching NCX models.")
+                                .size(12.5)
                                 .color(p.text_muted),
                         );
                     }
-                    for model in app.models.iter() {
-                        if !q.is_empty()
-                            && !model.id.to_ascii_lowercase().contains(&q)
-                            && !model.display_name().to_ascii_lowercase().contains(&q)
-                        {
-                            continue;
+
+                    let mut showed_media_divider = false;
+                    for idx in sorted_indices {
+                        let model = &app.models[idx];
+                        if !model.is_chat_model() && !showed_media_divider {
+                            showed_media_divider = true;
+                            ui.add_space(6.0);
+                            hairline_divider(ui, &p);
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("IMAGE & VIDEO MODELS")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(p.text_muted),
+                            );
+                            ui.add_space(4.0);
                         }
+
                         let is_selected = app
                             .config
                             .selected_model_id
@@ -1536,7 +1642,7 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
                                     );
                                     ui.label(
                                         RichText::new(model.display_name())
-                                            .size(13.5)
+                                            .size(13.0)
                                             .strong()
                                             .color(p.text_primary),
                                     );
@@ -1558,6 +1664,9 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
                                                     p.bg_code,
                                                     p.text_secondary,
                                                 );
+                                            }
+                                            if let Some(sz) = model.param_size_badge() {
+                                                pill_badge(ui, &sz, p.bg_code, p.accent);
                                             }
                                             if let Some(w) = model.available_workers {
                                                 pill_badge(
@@ -1594,9 +1703,14 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
                 });
         });
 
-    app.show_model_picker = open;
+    if modal_resp.should_close() || close_requested {
+        app.show_model_picker = false;
+    }
     if trigger_refresh {
         app.send(UiCommand::RefreshModels);
+    }
+    if sort_changed {
+        app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
     }
     if let Some(model_id) = chosen_model {
         app.config.selected_model_id = Some(model_id);

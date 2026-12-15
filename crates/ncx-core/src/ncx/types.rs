@@ -1,8 +1,11 @@
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::config::ModelSortOrder;
 
 /// Model catalog entry returned by `GET /v1/models` on NCX API v4.2.5.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +63,146 @@ impl ModelInfo {
             || name_lower.contains("video moe")
             || name_lower.contains("flux."))
     }
+
+    /// Extracts the total model parameter count in billions (e.g. `360M` -> `0.36`, `0.5B` -> `0.5`,
+    /// `30B-A3B` -> `30.0`, `321B` -> `321.0`, `8x7B` -> `56.0`, `1T` -> `1000.0`).
+    /// Prefers total parameters over active MoE tags (`A3B`, `A12B`) when both are present.
+    pub fn estimated_param_billions(&self) -> Option<f64> {
+        parse_param_billions(self.display_name()).or_else(|| parse_param_billions(&self.id))
+    }
+
+    /// Human-readable short parameter badge (e.g. `360M`, `0.5B`, `35B`, `321B`, `1T`).
+    pub fn param_size_badge(&self) -> Option<String> {
+        let b = self.estimated_param_billions()?;
+        if b < 1.0 {
+            let m = (b * 1000.0).round() as u64;
+            if m.is_multiple_of(100) && b >= 0.5 {
+                Some(format!("{b:.1}B"))
+            } else {
+                Some(format!("{m}M"))
+            }
+        } else if b >= 1000.0 {
+            let t = b / 1000.0;
+            if (t - t.round()).abs() < 0.05 {
+                Some(format!("{}T", t.round() as u64))
+            } else {
+                Some(format!("{t:.1}T"))
+            }
+        } else if (b - b.round()).abs() < 0.05 {
+            Some(format!("{}B", b.round() as u64))
+        } else {
+            Some(format!("{b:.1}B"))
+        }
+    }
+}
+
+/// Sorts NCX models deterministically (chat/coding models first, available models prioritized)
+/// according to the user's chosen `ModelSortOrder` (Smallest -> Largest parameters, Largest -> Smallest, or A-Z).
+pub fn sort_models(models: &mut [ModelInfo], order: ModelSortOrder) {
+    models.sort_by(|a, b| compare_models(a, b, order));
+}
+
+pub fn compare_models(a: &ModelInfo, b: &ModelInfo, order: ModelSortOrder) -> Ordering {
+    let chat_ord = b.is_chat_model().cmp(&a.is_chat_model());
+    if chat_ord != Ordering::Equal {
+        return chat_ord;
+    }
+    let avail_ord = b.available.cmp(&a.available);
+    if avail_ord != Ordering::Equal {
+        return avail_ord;
+    }
+
+    let name_cmp = || {
+        a.display_name()
+            .to_ascii_lowercase()
+            .cmp(&b.display_name().to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    };
+
+    match order {
+        ModelSortOrder::NameAsc => name_cmp(),
+        ModelSortOrder::ParamsAsc => {
+            match (a.estimated_param_billions(), b.estimated_param_billions()) {
+                (Some(pa), Some(pb)) => pa.total_cmp(&pb).then_with(name_cmp),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => a
+                    .vram_required_gb
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&b.vram_required_gb.unwrap_or(f64::INFINITY))
+                    .then_with(name_cmp),
+            }
+        }
+        ModelSortOrder::ParamsDesc => {
+            match (a.estimated_param_billions(), b.estimated_param_billions()) {
+                (Some(pa), Some(pb)) => pb.total_cmp(&pa).then_with(name_cmp),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => b
+                    .vram_required_gb
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.vram_required_gb.unwrap_or(0.0))
+                    .then_with(name_cmp),
+            }
+        }
+    }
+}
+
+fn parse_param_billions(text: &str) -> Option<f64> {
+    let mut best_total: Option<f64> = None;
+    let mut best_active: Option<f64> = None;
+
+    for raw_tok in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
+        if raw_tok.len() < 2 {
+            continue;
+        }
+        let tok = raw_tok.to_ascii_uppercase();
+        let (is_active_moe, body) = if let Some(rest) = tok.strip_prefix('A')
+            && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            (true, rest)
+        } else {
+            (false, tok.as_str())
+        };
+
+        let Some(unit) = body.bytes().last() else {
+            continue;
+        };
+        let mult = match unit {
+            b'M' => 0.001,
+            b'B' => 1.0,
+            b'T' => 1000.0,
+            _ => continue,
+        };
+        let num_part = &body[..body.len() - 1];
+        if num_part.is_empty() {
+            continue;
+        }
+
+        // Handle MoE notation like `8x7B` -> `56.0`
+        let parsed = if let Some((lhs, rhs)) = num_part.split_once('X') {
+            match (lhs.parse::<f64>(), rhs.parse::<f64>()) {
+                (Ok(a), Ok(b)) if a > 0.0 && b > 0.0 => Some(a * b * mult),
+                _ => None,
+            }
+        } else {
+            num_part
+                .parse::<f64>()
+                .ok()
+                .filter(|v| *v > 0.0)
+                .map(|v| v * mult)
+        };
+
+        if let Some(val) = parsed {
+            if is_active_moe {
+                best_active = Some(best_active.map_or(val, |cur| cur.max(val)));
+            } else {
+                best_total = Some(best_total.map_or(val, |cur| cur.max(val)));
+            }
+        }
+    }
+
+    best_total.or(best_active)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -571,4 +714,125 @@ pub struct InfraNode {
     pub uptime: String,
     #[serde(default)]
     pub last_heartbeat_sec_ago: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_model(id: &str, name: &str, vram: Option<f64>) -> ModelInfo {
+        ModelInfo {
+            id: Arc::from(id),
+            object: Some("model".to_owned()),
+            created: None,
+            owned_by: None,
+            name: Some(Arc::from(name)),
+            available: true,
+            available_workers: Some(4),
+            served_model: None,
+            context_window: Some(262_144),
+            max_context_length: None,
+            vram_required_gb: vram,
+            cost_per_1m_tokens: Some(0.05),
+            supports_system_role: true,
+        }
+    }
+
+    #[test]
+    fn sorts_models_by_params_asc_desc_and_case_insensitive_az() {
+        let sample = vec![
+            mk_model(
+                "zai-org/GLM-5.3-Flash",
+                "GLM 5.3 Flash (321B MoE)",
+                Some(200.0),
+            ),
+            mk_model(
+                "badtheorylabs/Tinfield-1",
+                "Tinfield 1 (Agentic SWE)",
+                Some(48.0),
+            ),
+            mk_model(
+                "black-forest-labs/FLUX.1-schnell",
+                "FLUX.1 Schnell",
+                Some(16.0),
+            ),
+            mk_model("Qwen/Qwen4-35B-A3B", "Qwen 4 35B (A3B MoE)", Some(36.0)),
+            mk_model(
+                "HuggingFaceTB/SmolLM2-360M-Instruct",
+                "SmolLM2 (360M Micro CPU)",
+                Some(0.2),
+            ),
+            mk_model("google/gemma-4-31B-it", "Gemma 4 31B Instruct", Some(62.0)),
+            mk_model(
+                "Qwen/Qwen2.5-0.5B-Instruct",
+                "Qwen 2.5 0.5B CPU Planner",
+                Some(0.4),
+            ),
+            mk_model(
+                "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+                "NVIDIA Nemotron 3.5 Lightning (30B-A3B)",
+                Some(24.0),
+            ),
+            mk_model(
+                "black-forest-labs/FLUX.2-klein-4B",
+                "FLUX.2 Klein 4B",
+                Some(13.0),
+            ),
+            mk_model(
+                "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+                "Wan 2.2 T2V A14B (Video MoE)",
+                Some(64.0),
+            ),
+        ];
+
+        // 1. Smallest -> Largest parameters (chat models first, media models after)
+        let mut asc = sample.clone();
+        sort_models(&mut asc, ModelSortOrder::ParamsAsc);
+        let asc_names: Vec<&str> = asc.iter().map(ModelInfo::display_name).collect();
+        assert_eq!(
+            asc_names,
+            vec![
+                "SmolLM2 (360M Micro CPU)",
+                "Qwen 2.5 0.5B CPU Planner",
+                "NVIDIA Nemotron 3.5 Lightning (30B-A3B)",
+                "Gemma 4 31B Instruct",
+                "Qwen 4 35B (A3B MoE)",
+                "GLM 5.3 Flash (321B MoE)",
+                "Tinfield 1 (Agentic SWE)",
+                "FLUX.2 Klein 4B",
+                "Wan 2.2 T2V A14B (Video MoE)",
+                "FLUX.1 Schnell",
+            ]
+        );
+        assert_eq!(asc[0].param_size_badge().as_deref(), Some("360M"));
+        assert_eq!(asc[1].param_size_badge().as_deref(), Some("0.5B"));
+        assert_eq!(asc[2].param_size_badge().as_deref(), Some("30B"));
+        assert_eq!(asc[5].param_size_badge().as_deref(), Some("321B"));
+
+        // 2. Largest -> Smallest parameters
+        let mut desc = sample.clone();
+        sort_models(&mut desc, ModelSortOrder::ParamsDesc);
+        assert_eq!(desc[0].display_name(), "GLM 5.3 Flash (321B MoE)");
+        assert_eq!(desc[1].display_name(), "Qwen 4 35B (A3B MoE)");
+
+        // 3. Case-insensitive A-Z (Gemma before GLM, chat models first, media A-Z after)
+        let mut az = sample;
+        sort_models(&mut az, ModelSortOrder::NameAsc);
+        let az_names: Vec<&str> = az.iter().map(ModelInfo::display_name).collect();
+        assert_eq!(
+            az_names,
+            vec![
+                "Gemma 4 31B Instruct",
+                "GLM 5.3 Flash (321B MoE)",
+                "NVIDIA Nemotron 3.5 Lightning (30B-A3B)",
+                "Qwen 2.5 0.5B CPU Planner",
+                "Qwen 4 35B (A3B MoE)",
+                "SmolLM2 (360M Micro CPU)",
+                "Tinfield 1 (Agentic SWE)",
+                "FLUX.1 Schnell",
+                "FLUX.2 Klein 4B",
+                "Wan 2.2 T2V A14B (Video MoE)",
+            ]
+        );
+    }
 }

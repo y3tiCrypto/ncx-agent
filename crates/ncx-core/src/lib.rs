@@ -27,8 +27,8 @@ pub use agent::{
 };
 pub use config::{
     AgentMode, AppConfig, ApprovalPolicy, CURRENT_SCHEMA_VERSION, ConnectionProfile,
-    InferenceDefaults, MAX_NUM_CTX, McpServerConfig, McpTransportConfig, PrivacyShieldMode,
-    ProfileKind, ReasoningEffort, ThemeMode,
+    InferenceDefaults, MAX_NUM_CTX, McpServerConfig, McpTransportConfig, ModelSortOrder,
+    PrivacyShieldMode, ProfileKind, ReasoningEffort, ThemeMode,
 };
 pub use crypto::{
     ENVELOPE_ALG_V1, ENVELOPE_VERSION_V1, EncryptedEnvelope, LOCAL_MASTER_KEY_VAULT_ACCOUNT,
@@ -47,7 +47,7 @@ pub use ncx::{
     ChatCompletionRequest, ChatMessage, ChatMessageContent, ChatStreamEvent, ConnectionProbe,
     ContentPart, ImageUrlPart, ModelInfo, NcxClient, PlatformStatusResponse, ReceiptLookup,
     ResponseMeta, StatsMetricsResponse, TlsPqStatus, TokenUsage, ToolCall, ToolDefinition,
-    UsageQuery, UsageReport, ensure_pq_tls_provider,
+    UsageQuery, UsageReport, compare_models, ensure_pq_tls_provider, sort_models,
 };
 pub use ncx_sandbox::{SandboxKind, SandboxStatus, active_sandbox_status};
 pub use runtime::{

@@ -391,12 +391,7 @@ impl NcxClient {
             .map_err(|e| NcxError::InvalidPayload(format!("invalid /models response: {e}")))?;
 
         let mut models = parsed.data;
-        models.sort_by(|a, b| {
-            b.is_chat_model()
-                .cmp(&a.is_chat_model())
-                .then_with(|| b.available.cmp(&a.available))
-                .then_with(|| a.display_name().cmp(b.display_name()))
-        });
+        crate::ncx::types::sort_models(&mut models, crate::config::ModelSortOrder::ParamsAsc);
         Ok(Arc::from(models))
     }
 

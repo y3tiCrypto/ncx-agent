@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/CHANGE_LOG.md"><img src="https://img.shields.io/badge/Version-v1.0.1-4F7DF3.svg" alt="Version v1.0.1" /></a>
+  <a href="docs/CHANGE_LOG.md"><img src="https://img.shields.io/badge/Version-v1.0.2-4F7DF3.svg" alt="Version v1.0.2" /></a>
   <a href="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml"><img src="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml"><img src="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024%20Edition-orange.svg" alt="Rust 2024" /></a>
@@ -91,7 +91,7 @@ cargo run --release --bin ncx-agent
 
 NCX-Agent follows **[Semantic Versioning 2.0.0](https://semver.org/)** (`vMAJOR.MINOR.PATCH`), sourced centrally from `[workspace.package].version` in [`Cargo.toml`](Cargo.toml):
 
-- **Current Version**: **`v1.0.1`** — see full release history in **[`docs/CHANGE_LOG.md`](docs/CHANGE_LOG.md)**.
+- **Current Version**: **`v1.0.2`** — see full release history in **[`docs/CHANGE_LOG.md`](docs/CHANGE_LOG.md)**.
 - **Branch & Commit Audit Trail**: `main` maintains conventional commits (`feat`, `fix`, `docs`, `chore`) with automated CI verification on every push and pull request.
 - **Automated Cross-Platform Builds (GitHub Actions)**:
   - **[CI Workflow](.github/workflows/ci.yml)**: Runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo audit --deny warnings`, and compiles, tests & packages native installers on **Windows (`x86_64`)**, **Linux (`x86_64`)**, and **macOS (`aarch64`)**.

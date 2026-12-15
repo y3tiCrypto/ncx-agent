@@ -132,6 +132,18 @@ impl ReasoningEffort {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum ModelSortOrder {
+    /// Smallest to largest parameter count (default), chat models first.
+    #[default]
+    ParamsAsc,
+    /// Largest to smallest parameter count, chat models first.
+    ParamsDesc,
+    /// Case-insensitive A–Z alphabetical by display name, chat models first.
+    NameAsc,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum AgentMode {
     #[default]
     Agent,
@@ -430,6 +442,9 @@ pub struct AppConfig {
     /// Strictly ignored (zero outbound traffic) whenever an On-Prem profile is active.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Sort order used in the Select NCX Model picker (default: Smallest -> Largest parameters).
+    #[serde(default)]
+    pub model_sort_order: ModelSortOrder,
 }
 
 impl Default for AppConfig {
@@ -457,6 +472,7 @@ impl Default for AppConfig {
             ui_scale: 1.0,
             reduced_motion: false,
             auto_check_updates: true,
+            model_sort_order: ModelSortOrder::ParamsAsc,
         }
     }
 }
