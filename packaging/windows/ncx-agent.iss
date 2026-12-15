@@ -1,6 +1,6 @@
 ; NCX-Agent Windows Installer Script (Inno Setup 6)
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "1.0.10"
 #endif
 
 [Setup]
@@ -8,7 +8,8 @@ AppId={{8F6E2B74-A19B-4604-BFE7-CC5730F25C5F}
 AppName=NCX-Agent
 AppVersion={#AppVersion}
 AppVerName=NCX-Agent v{#AppVersion}
-AppPublisher=Y3TI / NCX-Agent Contributors
+AppPublisher=Zioteria LTD (NuCompute Exchange)
+AppCopyright=Copyright (c) 2026 Zioteria LTD
 AppPublisherURL=https://github.com/y3tiCrypto/ncx-agent
 AppSupportURL=https://github.com/y3tiCrypto/ncx-agent/issues
 AppUpdatesURL=https://github.com/y3tiCrypto/ncx-agent/releases

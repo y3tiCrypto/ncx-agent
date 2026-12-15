@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=NCX-Agent
-GenericName=AI Agent Harness
-Comment=Pure-Rust AI Agent Harness for NuCompute Exchange (NCX)
+GenericName=AI Agent Workspace
+Comment=AI Agent Workspace for NuCompute Exchange (NCX)
 Exec=/usr/bin/ncx-agent
 Icon=ncx-agent
 Terminal=false

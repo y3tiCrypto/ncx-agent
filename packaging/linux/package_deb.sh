@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.2.0}"
+VERSION="${1:-1.0.10}"
 BINARY_PATH="${2:-target/release/ncx-agent}"
 ARTIFACT_BASE="${3:-ncx-agent-linux-x86_64}"
 
@@ -30,11 +30,10 @@ Version: ${VERSION}
 Section: devel
 Priority: optional
 Architecture: amd64
-Maintainer: Y3TI <https://github.com/y3tiCrypto/ncx-agent>
-Description: Pure-Rust AI Agent Harness for NuCompute Exchange (NCX)
- Antigravity-inspired native desktop AI Agent Harness supporting NCX Cloud
- and On-Premises orchestrators, live model switching, Skills, MCP servers,
- and usage telemetry.
+Maintainer: Zioteria LTD <https://github.com/y3tiCrypto/ncx-agent>
+Description: AI Agent Workspace for NuCompute Exchange (NCX)
+ Native desktop AI Agent Workspace supporting NCX Cloud and On-Premises
+ orchestrators, live model switching, Skills, MCP servers, and usage telemetry.
 EOF
 
 dpkg-deb --root-owner-group --build "${PKG_ROOT}" "dist/${ARTIFACT_BASE}.deb"

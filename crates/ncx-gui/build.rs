@@ -8,11 +8,15 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("../../assets/icons/ncx-agent.ico");
         res.set("ProductName", "NCX-Agent");
+        res.set("CompanyName", "Zioteria LTD");
         res.set(
             "FileDescription",
-            "NCX-Agent — Pure-Rust AI Agent Harness for NuCompute Exchange",
+            "NCX-Agent — AI Agent Workspace for NuCompute Exchange",
         );
-        res.set("LegalCopyright", "Copyright (c) 2026 Y3TI (MIT License)");
+        res.set(
+            "LegalCopyright",
+            "Copyright (c) 2026 Zioteria LTD — Coded and Developed by Zioteria LTD on behalf of NuCompute Exchange",
+        );
         if let Err(err) = res.compile() {
             println!("cargo:warning=failed to embed Windows resource icon: {err}");
         }

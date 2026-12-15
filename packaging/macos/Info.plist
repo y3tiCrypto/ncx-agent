@@ -24,5 +24,7 @@
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 Zioteria LTD. Coded and Developed by Zioteria LTD on behalf of NuCompute Exchange.</string>
 </dict>
 </plist>

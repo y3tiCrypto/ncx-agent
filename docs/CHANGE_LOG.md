@@ -8,7 +8,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.0.9` enhancements.
+- Post-`1.0.10` enhancements.
+
+---
+
+## [1.0.10] - 2026-12-15
+
+Patch release unifying copyright, publisher, and OS desktop metadata across Windows, macOS, and Linux installers under **Zioteria LTD / NuCompute Exchange**.
+
+### Changed
+- **Cross-Platform Packaging & Copyright Metadata**:
+  - Updated Windows PE version resource ([`crates/ncx-gui/build.rs`](../crates/ncx-gui/build.rs)) with `CompanyName = "Zioteria LTD"`, clean `FileDescription`, and Zioteria LTD / NuCompute Exchange `LegalCopyright`.
+  - Updated Windows Inno Setup installer ([`packaging/windows/ncx-agent.iss`](../packaging/windows/ncx-agent.iss)) with `AppPublisher=Zioteria LTD (NuCompute Exchange)` and `AppCopyright`.
+  - Added `NSHumanReadableCopyright` to macOS [`packaging/macos/Info.plist`](../packaging/macos/Info.plist).
+  - Updated Linux `.deb` maintainer/description ([`packaging/linux/package_deb.sh`](../packaging/linux/package_deb.sh)), desktop entry ([`packaging/linux/ncx-agent.desktop`](../packaging/linux/ncx-agent.desktop)), and root [`LICENSE`](../LICENSE) to `Zioteria LTD`.
 
 ---
 
@@ -336,7 +349,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.9...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.10...HEAD
+[1.0.10]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.9...v1.0.10
 [1.0.9]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.8...v1.0.9
 [1.0.8]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.7...v1.0.8
 [1.0.7]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.6...v1.0.7
