@@ -66,12 +66,18 @@ Click **+ Add MCP Server** in the **MCP Servers** tab to add any standard MCP se
 - **`stdio` transport**:
   - Launches the executable **directly** (`Command::new(command).args(args)`) — **never** through `cmd /C` or `/bin/sh -c`, eliminating shell metacharacter injection.
   - Starts from a cleared environment (`env_clear()`) plus a minimal non-secret OS allowlist plus your explicit `env` overrides.
-  - Any `env` value of the form `${keyring:<account>}` is resolved from the OS Credential Manager at spawn time.
-  - On disconnect or app shutdown, NCX-Agent closes `stdin`, waits up to 2 seconds for clean exit, and terminates the child process (`kill_on_drop(true)`).
+  - Any `env` value of the form `${keyring:<account>}` is resolved from the OS Credential Manager strictly within the `mcp:` key namespace (cannot read NCX `profile:*` API keys).
+  - Connections automatically retry with capped exponential backoff (`1s → 2s → 4s`), and on disconnect or app shutdown NCX-Agent closes `stdin`, waits up to 2 seconds for clean exit, and terminates the child process (`kill_on_drop(true)`).
 - **`Streamable HTTP / SSE` transport**:
   - Connects to `http://` or `https://` MCP endpoints with `redirect::Policy::none()` and a 4 MiB frame cap.
   - Supports both direct `application/json` responses and `text/event-stream` responses, plus `Mcp-Session-Id` session persistence.
-  - Optional `Authorization: Bearer <secret>` header is pulled from the OS Credential Manager via `auth_vault_key`.
+  - Optional `Authorization: Bearer <secret>` header is pulled from the OS Credential Manager via `auth_vault_key` (`mcp:` namespace).
+
+### Tools, Resources (`@mcp:`) & Prompts (`/mcp:`)
+
+- **Tools**: Discovered tools appear under **Exposed Tools**, are namespaced as `mcp__<server>__<tool>`, and require interactive approval by default.
+- **Resources (`resources/read`)**: Connected servers' exposed resources can be attached directly inside the chat composer via `@mcp:<server>/<uri>` autocomplete or clicked in the **Exposed Resources** section of the MCP tab.
+- **Prompts (`prompts/get`)**: Connected servers' reusable prompt templates can be invoked directly via `/` slash autocomplete (`/mcp:<server>:<prompt>`) or from the **Exposed Prompts** section of the MCP tab.
 
 ### Tool Approval Policies for MCP
 

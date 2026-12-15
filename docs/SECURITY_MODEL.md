@@ -2,7 +2,7 @@
 
 NCX-Agent is engineered from line one for **public-release security**, focusing on preventing **Remote Code Execution (RCE)**, **credential exfiltration**, **workspace escape**, and **indirect prompt injection**.
 
-For the concrete post-build audit results, vulnerability checks, and remediation proofs, see [`docs/SECURITY_AUDIT.md`](SECURITY_AUDIT.md).
+For the concrete post-build audit results, vulnerability checks, and remediation proofs, see [`docs/SECURITY_AUDIT.md`](SECURITY_AUDIT.md) *(v0.1.0 baseline)* and [`docs/SECURITY_AUDIT_v1.0.md`](SECURITY_AUDIT_v1.0.md) *(v1.0.0 GA security, Post-Quantum & RCE audit)*.
 
 ---
 
@@ -18,14 +18,15 @@ An AI agent harness handles untrusted inputs from three distinct trust boundarie
 ## 2. Core Defense-in-Depth Controls
 
 ### Memory & Type Safety
-- **`#![forbid(unsafe_code)]`** is enforced across both `ncx-core` and `ncx-gui` at the workspace lint level.
+- **`#![forbid(unsafe_code)]`** is enforced across both `ncx-core` and `ncx-gui` at the workspace lint level; minimal audited OS confinement FFI lives strictly inside the isolated leaf crate `crates/ncx-sandbox`.
 - Zero WebView/DOM/JavaScript engine — eliminates entire classes of XSS, Electron/WebView IPC bypass, and Chromium zero-day surfaces.
-- Pure-Rust TLS (`rustls`), pure-Rust atomic JSON storage, and linear-time `regex` (immune to catastrophic backtracking ReDoS).
+- Pure-Rust TLS (`rustls` + `aws-lc-rs` preferring NIST FIPS 203 **`X25519MLKEM768`** hybrid PQ-TLS 1.3), pure-Rust atomic JSON storage, opt-in CNSA 2.0 **`HKDF-SHA-512` + `ChaCha20-Poly1305`** local conversation encryption, and linear-time `regex` (immune to catastrophic backtracking ReDoS).
 
 ### Credential Hygiene
-- API keys (`sk-mf-...`, `sk-ncx-...`) and MCP secrets are **never written to `config.json` or `mcp.json`**.
-- Secrets are stored exclusively in the native OS Credential Manager (`Windows Credential Manager`, `macOS Keychain`, or `Linux Kernel Keyutils`).
+- API keys (`sk-mf-...`, `sk-ncx-...`, `mf_api_...`) and MCP secrets are **never written to `config.json` or `mcp.json`**.
+- Secrets are stored exclusively in the native OS Credential Manager (`Windows Credential Manager`, `macOS Keychain`, or `Linux Kernel Keyutils`), with strict `mcp:` namespace isolation preventing MCP server configurations from accessing NCX profile keys.
 - In-memory secrets are wrapped in `SecretString` implementing `ZeroizeOnDrop` (scrubs heap memory when dropped) and redacted `Debug`/`Display` (`"[REDACTED]"`).
+- Rotating diagnostic logs (`3 × 2 MiB`), panic crash reports, and diagnostics bundles pass through `redact_secrets` before writing or copying.
 - Child processes spawned by `run_command` or `stdio` MCP servers use `env_clear()` + a strict non-secret OS allowlist, ensuring host API keys (`NCX_API_KEY`, `AWS_*`, `GITHUB_TOKEN`, etc.) are never leaked into workspace commands.
 
 ### Workspace Path Confinement (`WorkspacePathGuard`)
@@ -38,18 +39,22 @@ All built-in file tools (`read_file`, `list_dir`, `search_files`, `write_file`, 
 - Canonicalizes existing paths — and the deepest existing ancestor for new file writes — verifying `canonical.starts_with(&workspace_root)` to defeat symlink escapes.
 - Flags writes to sensitive paths (`.git/`, `.env*`, `.ncx-agent/`, `.agent/`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`) as **`HighRisk`** so they always require explicit one-time approval with a unified diff preview.
 
-### Shell Execution & RCE Hardening (`command_guard` & Approval Broker)
-- `run_command` **always requires explicit user approval** by default and displays the exact command plus static risk warnings (`rm -rf`, `| sh`, `| iex`, `-EncodedCommand`, `sudo`, `curl`, `certutil`, registry writes, etc.).
-- Commands classified as `HighRisk` **cannot** be auto-approved via "Allow Tool for Session" — they always prompt individually.
+### Shell Execution & OS Confinement (`command_guard`, `ncx-sandbox` & Approval Broker)
+- `run_command` **unconditionally requires explicit per-call user approval** (never auto-approved even if a session rule is granted) and displays the exact command plus static risk warnings (`rm -rf`, `| sh`, `| iex`, `-EncodedCommand`, `sudo`, `curl`, `certutil`, registry writes, etc.).
+- OS-level process confinement is applied via `crates/ncx-sandbox`:
+  - **Windows**: Absolute `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` (no `-ExecutionPolicy Bypass`, `CREATE_NO_WINDOW`) attached to a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) to atomically kill entire child process trees on timeout/cancel/drop, plus user-SID NTFS ACLs on `%APPDATA%\ncx-agent`.
+  - **Linux**: Kernel Landlock LSM (`landlock 0.4.8`) restricting writes to workspace + `/tmp` (best-effort degradation on older kernels) plus `0o700` storage permissions.
+  - **macOS**: Seatbelt (`sandbox-exec`) confining writes to workspace + `/tmp` and denying `~/.ssh`, `~/.aws`, `~/.gnupg`, and `~/Library/Keychains`.
 - Execution enforces sanitized environment (`env_clear()`), `Stdin::null()`, configurable timeout (default 60s, max 300s), bounded combined stdout/stderr capture (512 KiB), and `kill_on_drop(true)`.
 - MCP `stdio` servers are spawned **directly without a shell** (`Command::new(exe).args(args)`), requiring explicit user trust before first launch.
 
-### Network, TLS & Redirect Isolation
-- **Cloud Profiles**: Strictly require `https://` to `ncx.one` or `*.ncx.one`, strictly forbid embedded URL credentials, and structurally cannot disable TLS certificate validation.
-- **On-Prem Profiles**: Custom Root CA PEM and explicit LAN self-signed TLS opt-in are isolated strictly to `OnPrem` profiles.
-- **Redirect Blocking**: `redirect::Policy::none()` is enforced on all NCX API and MCP HTTP clients so a 30x redirect can never forward `Authorization: Bearer` tokens to an attacker-controlled host.
+### Network, Post-Quantum TLS, Updater & Redirect Isolation
+- **Cloud Profiles**: Strictly require `https://` to `ncx.one` or `*.ncx.one`, strictly forbid embedded URL credentials, prefer NIST FIPS 203 **`X25519MLKEM768`** hybrid PQ-TLS 1.3, and structurally cannot disable TLS certificate validation.
+- **On-Prem Profiles**: Custom Root CA PEM, optional strict `allowed_hosts` allowlist, optional leaf `tls_pin_sha256` certificate pinning, and explicit LAN self-signed TLS opt-in are isolated strictly to `OnPrem` profiles.
+- **Cloud-Only Hybrid PQ Auto-Updater**: Strictly short-circuits (`DisabledOnPrem`, zero outbound traffic) on all On-Prem profiles; signed release manifests verify **BOTH** `Ed25519` (`verify_strict`) and NIST FIPS 204 `ML-DSA-65` over domain-separated `SHA-512` with SemVer anti-downgrade and GitHub URL pinning.
+- **Redirect Blocking**: `redirect::Policy::none()` is enforced on all NCX API, updater, and MCP HTTP clients so a 30x redirect can never forward `Authorization: Bearer` tokens to an attacker-controlled host.
 - **Zero-Network Markdown**: `egui_commonmark` is compiled without `fetch` or `load-images`, ensuring LLM outputs cannot trigger silent outbound HTTP requests or read local `file://` assets.
-- **Bounded Ingestion**: All HTTP bodies (8 MiB), SSE lines (4 MiB), MCP JSON-RPC frames (4 MiB), and `SKILL.md` files (256 KiB) enforce strict byte ceilings.
+- **Bounded Ingestion**: All HTTP bodies (8 MiB), SSE lines (4 MiB), multimodal images (4 MiB, magic-byte validated PNG/JPEG/WebP), file attachments (128 KiB), MCP JSON-RPC frames (4 MiB), and `SKILL.md` files (256 KiB) enforce strict byte ceilings.
 
 ### Indirect Prompt Injection Mitigations
 - Workspace `SKILL.md` files default to **untrusted/disabled** until manually inspected and approved.

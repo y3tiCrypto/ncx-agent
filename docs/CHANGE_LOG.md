@@ -254,7 +254,14 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.1...v1.0.2
+[1.0.1]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.0...v1.0.1
+[1.0.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.9.0-rc1...v1.0.0
+[0.9.0-rc1]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.8.0...v0.9.0-rc1
+[0.8.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v0.2.0...v0.3.0

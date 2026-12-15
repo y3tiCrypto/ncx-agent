@@ -1,6 +1,6 @@
 # NCX API v4.2.5 Integration Reference
 
-NCX-Agent integrates directly with the [NuCompute Exchange (NCX) API v4.2.5](https://ncx.one/api-docs) specifications using a pooled pure-Rust `reqwest` + `rustls` client (`crates/ncx-core/src/ncx/`).
+NCX-Agent integrates directly with the [NuCompute Exchange (NCX) API v4.2.5](https://ncx.one/api-docs) specifications using a pooled pure-Rust `reqwest` + `rustls` (`aws-lc-rs` hybrid PQ-TLS 1.3 `X25519MLKEM768`) client (`crates/ncx-core/src/ncx/`).
 
 ---
 
@@ -8,8 +8,8 @@ NCX-Agent integrates directly with the [NuCompute Exchange (NCX) API v4.2.5](htt
 
 | Feature | Method & Path | Cloud | On-Prem | Notes |
 |---|---|---|---|---|
-| **Live Model Catalog** | `GET {base_url}/models` | Yes | Yes | Pulls `id`, `name`, `available`, `available_workers`, `context_window`, `vram_required_gb`, `cost_per_1m_tokens`, `supports_system_role` |
-| **Streaming Inference & Tool Calling** | `POST {base_url}/chat/completions` | Yes | Yes | SSE streaming (`stream: true`) with JSON fallback, OpenAI `tools`/`tool_calls`, `reasoning_content`, and NCX billing headers |
+| **Live Model Catalog** | `GET {base_url}/models` | Yes | Yes | Pulls `id`, `name`, `available`, `available_workers`, `context_window`, `vram_required_gb`, `cost_per_1m_tokens`, `supports_system_role`; sorted deterministically (`Params ↑ | Params ↓ | A–Z`) |
+| **Streaming Inference & Tool Calling** | `POST {base_url}/chat/completions` | Yes | Yes | SSE streaming (`stream: true`) with multimodal `image_url` payloads, pre-stream bounded retries (`429`/`502`/`503`/`504`), automatic non-streaming swarm tool-call fallback, `reasoning_content`, and NCX billing headers |
 | **Account Usage Metering** | `GET {base_url}/usage` | Yes | Optional | Supports `?days=N`, `?month=YYYY-MM`, `?from=YYYY-MM-DD&to=YYYY-MM-DD`; gracefully reports unsupported on minimal On-Prem servers (`404`/`501`) |
 | **Single-Call Receipt Lookup** | `GET {base_url}/usage?request_id=...` | Yes | Optional | Reconciles `X-Request-Id`, `chatcmpl-swarm-...`, or `receipt_hash`; treats HTTP 404 as `"billed": false` ($0.00) |
 | **Ecosystem Telemetry Graphs** | `GET {base_url}/stats/metrics?timespan=...&metric_type=all` | Yes | Optional | Powers native `egui_plot` timeseries charts (`24h` / `7d` / `30d`) and fleet summary KPIs |
@@ -28,9 +28,12 @@ Every completion sent to `POST /v1/chat/completions` includes:
   - Choosing **`Off`** sends `"reasoning_effort": "none"` and `"enable_thinking": false` to suppress chain-of-thought on reasoning models (`Qwen4*`, `DeepSeek-R1*`, `GLM-5.3-Flash`).
   - When enabled, streamed `delta.reasoning_content` is cleanly separated into collapsible **"Thought Process"** drawers.
 - **Context Window & VRAM Pinning**:
-  - `num_ctx`: Configurable from `4,096` up to `131,072` (default `16,384`).
+  - `num_ctx`: Configurable from `4,096` up to **`1,048,576` (`1M` tokens)** with one-click `16K | 64K | 128K | 256K | 1M` presets in Settings → Models & Inference (default `16,384`; live Context Budget meter warns at `>= 80%` with one-click **Compact**).
   - `keep_alive`: Defaults to `-1` (hot VRAM pinning to avoid cold-start model swapping latency); supports `"1h"`, `"5m"`, `"0"`, etc.
   - `routing_mode`: Defaults to `"auto"`; also supports `vllm_speculative`, `moa_consensus`, `sharded_pipeline`, and `slora_swarm`.
+- **Resilience & Swarm Tool-Call Reliability**:
+  - Bounded pre-stream HTTP retries (max 3 attempts, capped jittered backoff honoring `Retry-After` up to `5s`) on transient connect/timeout errors and HTTP `429`/`502`/`503`/`504` strictly before stream bytes arrive.
+  - If a tool-enabled SSE stream completes empty on an Ollama-backed NCX swarm worker, the harness automatically performs one non-streaming fallback (`stream: false`) to capture native `tool_calls` and `receipt_hash` reliably.
 - **Per-Turn Cost & Telemetry Headers**:
   - Captures `X-Request-Id`, `X-NCX-Request-Id`, `X-NCX-Cost-USD`, `X-NCX-Rate-Per-1M-USD`, `X-NCX-Receipt-Hash`, `X-NCX-Operator-Tier`, and response `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`, `prompt_tokens_details.cached_tokens`, `cost_usd`).
 

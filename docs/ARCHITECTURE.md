@@ -1,6 +1,8 @@
 # NCX-Agent Architecture
 
-NCX-Agent is organized as a **2-crate pure-Rust Cargo workspace** (`ncx-core` and `ncx-gui`) with `#![forbid(unsafe_code)]` enforced across all workspace crates.
+NCX-Agent is organized as a **3-crate pure-Rust Cargo workspace** (`ncx-sandbox`, `ncx-core`, and `ncx-gui`):
+- `ncx-core` and `ncx-gui` strictly enforce `#![forbid(unsafe_code)]`.
+- `ncx-sandbox` is a tiny, audited leaf crate isolating minimal OS process confinement & storage ACL FFI (Windows Job Objects + user-SID NTFS ACLs, Linux Landlock LSM, macOS Seatbelt).
 
 ## Workspace Layout
 
@@ -8,45 +10,60 @@ NCX-Agent is organized as a **2-crate pure-Rust Cargo workspace** (`ncx-core` an
 ncx-agent/
 ├── Cargo.toml                         # Workspace manifest, latest verified deps, LTO release profile
 ├── crates/
-│   ├── ncx-core/                      # Headless, display-independent Rust core library
-│   │   └── src/
-│   │       ├── config.rs              # AppConfig, Cloud/On-Prem profiles, validation & sanitization
-│   │       ├── vault.rs               # SecretString (zeroize) + modular OS Credential Manager vault
-│   │       ├── storage.rs             # Atomic JSON persistence & UUID-constrained conversation files
-│   │       ├── ncx/
-│   │       │   ├── types.rs           # NCX API v4.2.5 request/response/telemetry schemas
-│   │       │   └── client.rs          # Pooled pure-Rust rustls client + bounded SSE parser
-│   │       ├── security/
-│   │       │   ├── mod.rs             # RiskLevel, ApprovalRequest, PolicyVerdict evaluator
-│   │       │   ├── path_guard.rs      # Canonical workspace confinement (UNC/ADS/DOS/symlink guards)
-│   │       │   └── command_guard.rs   # Risk classifier, env allowlist scrubber, bounded shell runner
-│   │       ├── tools/
-│   │       │   └── workspace.rs       # 6 built-in workspace tools + unified diff generator
-│   │       ├── skills.rs              # Lazy SKILL.md discovery, frontmatter parser, workspace trust
-│   │       ├── mcp/
-│   │       │   ├── protocol.rs        # JSON-RPC 2.0 MCP types & safe tool namespacing
-│   │       │   ├── stdio.rs           # Shell-free subprocess transport + ${keyring:...} resolution
-│   │       │   ├── http.rs            # Streamable HTTP / SSE MCP transport
-│   │       │   └── manager.rs         # Server lifecycle, tool registry, ncx-mcp preset
-│   │       ├── agent/
-│   │       │   ├── conversation.rs    # Compact ConversationSummary vs lazy Conversation + /compact
-│   │       │   └── harness.rs         # Multi-turn agent loop, 16ms SSE coalescing, approval broker
-│   │       └── runtime.rs             # Tuned Tokio runtime, BackendActor, structured shutdown
-│   └── ncx-gui/                       # Pure-Rust native desktop application (eframe / egui 0.38)
+│   ├── ncx-sandbox/                   # Isolated OS confinement leaf crate (Job Objects / Landlock / Seatbelt / NTFS ACLs)
+│   │   └── src/lib.rs                 # Safe Rust API wrapping audited platform confinement
+│   ├── ncx-core/                      # Headless, display-independent Rust core library (#![forbid(unsafe_code)])
+│   │   ├── src/
+│   │   │   ├── config.rs              # AppConfig, schema_version, Cloud/On-Prem profiles, ModelSortOrder, a11y
+│   │   │   ├── crypto.rs              # HKDF-SHA-512 + ChaCha20-Poly1305 at-rest encryption & SHA-256 pinning
+│   │   │   ├── diagnostics.rs         # Secret-redacted rotating logs (3x2 MiB), crash hook & diagnostics bundle
+│   │   │   ├── updater.rs             # Cloud-only hybrid Ed25519 + NIST FIPS 204 ML-DSA-65 release verifier
+│   │   │   ├── vault.rs               # SecretString (zeroize) + native OS Credential Manager vault
+│   │   │   ├── storage.rs             # Atomic JSON, corrupt-file quarantine, encrypted storage, export & wipe
+│   │   │   ├── ncx/
+│   │   │   │   ├── types.rs           # NCX API v4.2.5 schemas, multimodal parts, param-size & A-Z model sorting
+│   │   │   │   └── client.rs          # Pooled rustls (X25519MLKEM768 PQ-TLS), pre-stream retries, bounded SSE
+│   │   │   ├── security/
+│   │   │   │   ├── mod.rs             # RiskLevel, ApprovalRequest, PolicyVerdict evaluator
+│   │   │   │   ├── path_guard.rs      # Canonical workspace confinement (UNC/ADS/DOS/symlink guards)
+│   │   │   │   └── command_guard.rs   # Risk classifier, env scrubber, streaming confined shell runner
+│   │   │   ├── tools/
+│   │   │   │   ├── workspace.rs       # 6 built-in workspace tools + unified diff generator
+│   │   │   │   └── git.rs             # Shell-free git status, workspace index & bounded multimodal attachments
+│   │   │   ├── skills.rs              # Lazy SKILL.md discovery, frontmatter parser, workspace trust
+│   │   │   ├── mcp/
+│   │   │   │   ├── protocol.rs        # JSON-RPC 2.0 MCP types (tools, resources, prompts) & safe namespacing
+│   │   │   │   ├── stdio.rs           # Shell-free subprocess transport + mcp:-scoped ${keyring:...} resolution
+│   │   │   │   ├── http.rs            # Streamable HTTP / SSE MCP transport
+│   │   │   │   └── manager.rs         # Lifecycle, backoff reconnect, resources/read, prompts/get, ncx-mcp preset
+│   │   │   ├── agent/
+│   │   │   │   ├── budget.rs          # Pre-flight token estimator up to 1M CTX (1,048,576 tokens)
+│   │   │   │   ├── checkpoint.rs      # 16 MiB bounded FIFO pre-mutation snapshots & WorkspacePathGuard revert
+│   │   │   │   ├── conversation.rs    # Compact ConversationSummary vs lazy Conversation + /compact
+│   │   │   │   └── harness.rs         # Multi-turn agent loop, 16ms SSE coalescing, swarm tool-call fallback
+│   │   │   └── runtime.rs             # Tuned Tokio runtime, BackendActor, queued prompts, structured shutdown
+│   │   └── tests/
+│   │       ├── e2e_harness.rs         # Deterministic mock-NCX E2E, 200-turn soak & adversarial parser tests
+│   │       └── e2e_live_ncx.rs        # Live NCX Cloud E2E suite (Qwen 4 35B, env-injected ephemeral key)
+│   └── ncx-gui/                       # Pure-Rust native desktop app (eframe / egui 0.38, #![forbid(unsafe_code)])
 │       └── src/
-│           ├── main.rs                # Native window bootstrap & reactive repaint hook
-│           ├── theme.rs               # Dark (default) & Light Antigravity palettes + diff renderer
-│           ├── app.rs                 # eframe::App (logic/ui/on_exit) & bounded event drainer
+│           ├── main.rs                # GUI subsystem (PE=2), crash hook, native icon & reactive repaint hook
+│           ├── theme.rs               # Dark/Light + WCAG AAA High-Contrast palettes, zoom & reduced motion
+│           ├── icons.rs               # DPI-independent pure-vector geometric icon library
+│           ├── highlight.rs           # Zero-dependency, zero-CVE syntax highlighter & copyable code cards
+│           ├── app.rs                 # eframe::App (logic/ui/on_exit), shortcuts & drag-and-drop handler
 │           └── views/
-│               ├── mod.rs             # Top bar (title, privacy shield badge, theme/inspector toggles)
-│               ├── sidebar.rs         # Collapsible left rail, workspace picker, chat list, profile pill
-│               ├── chat.rs            # Timeline, thought drawers, approval banner, floating composer
-│               ├── inspector.rs       # Right panel: telemetry, touched files, active skills/MCP
+│               ├── mod.rs             # Top breadcrumb, Git branch pill, Cloud/Shield/Update pills, toggles
+│               ├── sidebar.rs         # Collapsible left rail, Pinned & Projects, chat search, profile pill
+│               ├── chat.rs            # Streaming timeline, diffs/revert, queue tray, @-mentions, model modal
+│               ├── inspector.rs       # Right panel: usage, 1M Context Budget meter, touched files
 │               ├── skills.rs          # SKILL.md browser, trust gate, inspector, creation form
-│               ├── mcp.rs             # MCP manager, vault helper, ncx-mcp preset, tool explorer
-│               ├── usage.rs           # Account usage, receipt verifier, egui_plot charts, status
-│               └── settings.rs        # Cloud/On-Prem profile editor, OS vault key entry, policies
-└── docs/                              # Full documentation suite & completed Security/RCE Audit
+│               ├── mcp.rs             # MCP manager, vault helper, ncx-mcp preset, tools/resources/prompts
+│               ├── usage.rs           # Account usage, receipt verifier, fleet GPU distribution charts, status
+│               └── settings.rs        # Unified egui::Modal two-column Settings (Connection, PQ/Sandbox, A11y)
+├── fuzz/                              # 5 cargo-fuzz targets (SSE, commands, skills, MCP JSON, path guard)
+├── packaging/                         # Windows Inno Setup (.iss), Linux (.deb), macOS (.dmg) scripts
+└── docs/                              # Documentation suite, changelog & v0.1.0 / v1.0.0 Security Audits
 ```
 
 ---
@@ -57,29 +74,29 @@ NCX-Agent separates UI rendering from all async I/O and blocking OS operations u
 
 ```mermaid
 sequenceDiagram
-    participant UI as Main UI Thread (eframe)
-    participant Ch as Bounded Channels (mpsc 64 / 256)
-    participant Actor as BackendActor (Tokio 2-4 Workers)
-    participant Pool as spawn_blocking Pool (max 8)
-    participant Net as NCX API / MCP
+    participant UI as Main UI Thread
+    participant Ch as Bounded Channels
+    participant Backend as BackendActor
+    participant Pool as Blocking Pool
+    participant Net as NCX API and MCP
 
-    UI->>Ch: try_send(UiCommand::SendPrompt)
-    Ch->>Actor: recv()
-    Actor->>Pool: Load enabled SKILL.md bodies
-    Pool-->>Actor: Loaded skill texts
-    Actor->>Net: POST /v1/chat/completions (SSE)
+    UI->>Ch: try_send UiCommand SendPrompt
+    Ch->>Backend: recv command
+    Backend->>Pool: Load enabled SKILL.md bodies
+    Pool-->>Backend: Loaded skill texts
+    Backend->>Net: POST /v1/chat/completions SSE
     loop 16ms Coalesced Chunks
-        Net-->>Actor: SSE token deltas
-        Actor->>Ch: CoreEvent::StreamDelta + ctx.request_repaint()
-        Ch->>UI: try_recv() (max 64/frame)
+        Net-->>Backend: SSE token deltas
+        Backend->>Ch: CoreEvent StreamDelta and request_repaint
+        Ch->>UI: try_recv max 64 per frame
     end
-    opt Mutating / Shell / MCP Tool Call
-        Actor->>Ch: CoreEvent::ApprovalRequired(req)
-        Note over Actor: Awaits oneshot OR turn CancellationToken
-        UI->>Ch: UiCommand::ResolveApproval(ApproveOnce/Reject)
-        Ch->>Actor: ApprovalBroker::resolve()
+    opt Mutating or Shell or MCP Tool Call
+        Backend->>Ch: CoreEvent ApprovalRequired
+        Note over Backend: Awaits oneshot or CancellationToken
+        UI->>Ch: UiCommand ResolveApproval
+        Ch->>Backend: ApprovalBroker resolve
     end
-    Actor->>Pool: Atomic persist conversations/<uuid>.json
+    Backend->>Pool: Atomic persist conversation JSON
 ```
 
 ### Concurrency Invariants
@@ -105,13 +122,13 @@ NCX-Agent targets a lean, stable working set even across long multi-hour coding 
 - **No Heavy Grammar Bloat**: `egui_commonmark` runs without `syntect`/`bincode`/`yaml-rust` (saving ~10 MiB of static grammar RAM and eliminating unmaintained transitive crates) and without `fetch`/`load-images`.
 - **Single Pooled HTTP Client**: One `reqwest::Client` per active profile (`pool_max_idle_per_host(4)`, `pool_idle_timeout(30s)`) shares TLS sessions and HTTP/2 streams.
 - **Reactive-Only GUI Repainting**: The UI repaints only on user interaction or when `EventBridge` pushes new events and triggers `ctx.request_repaint()`, keeping idle CPU near 0%.
-- **Optimized Release Profile**: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"` produces a ~13 MiB self-contained executable.
+- **Optimized Release Profile**: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"` produces a `~14 MiB` self-contained executable (Windows `PE Subsystem = 2` GUI binary with zero console window).
 
 ---
 
 ## Local Storage Layout
 
-All configuration and state live under your OS standard application configuration directory:
+All configuration and state live under your OS standard application configuration directory (hardened with Unix `0o700` permissions or Windows user-SID NTFS ACLs):
 
 - **Windows**: `%APPDATA%\ncx-agent\`
 - **macOS**: `~/Library/Application Support/ncx-agent/`
@@ -119,13 +136,16 @@ All configuration and state live under your OS standard application configuratio
 
 ```text
 ncx-agent/
-├── config.json                 # Non-secret app settings & profiles (NO API keys)
+├── config.json                 # Schema-versioned non-secret settings & profiles (NO API keys)
 ├── mcp.json                    # Configured MCP servers (uses ${keyring:...} placeholders)
 ├── conversations_index.json    # Compact sidebar metadata index
 ├── conversations/
-│   └── <uuid>.json             # Lazy-loaded individual conversation transcripts
+│   └── <uuid>.json             # Lazy-loaded transcripts (optional HKDF-SHA-512 + ChaCha20-Poly1305)
+├── logs/
+│   ├── ncx-agent.log           # Secret-redacted rotating diagnostic logs (3 x 2 MiB)
+│   └── crash-<ts>.txt          # Secret-redacted panic crash summaries (if any)
 └── skills/
     └── <slug>/SKILL.md         # Global user-owned skills
 ```
 
-All JSON writes use atomic **temp-file → `sync_all()` → atomic rename** replacement to prevent file corruption on power loss or crash.
+All JSON writes use atomic **temp-file → `sync_all()` → atomic rename** replacement, and unreadable JSON files are quarantined to `<name>.corrupt.<timestamp>.bak` rather than silently discarded.

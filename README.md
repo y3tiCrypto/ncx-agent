@@ -46,13 +46,13 @@
 
 ```mermaid
 flowchart LR
-    UI["ncx-gui (Main UI Thread)<br/>eframe / egui 0.38<br/>Dark & Light Themes"] <-->|Bounded mpsc + watch| Actor["ncx-core BackendActor<br/>Tokio Runtime (2–4 Workers)"]
-    Actor --> NCX["Pooled NCX API v4.2.5 Client<br/>rustls • Cloud & On-Prem"]
-    Actor --> Harness["Agent Harness Loop<br/>Approval Broker • 16ms SSE Coalescing"]
-    Harness --> Tools["Confined Workspace Tools<br/>PathGuard • CommandGuard"]
+    UI["ncx-gui (Main UI Thread)<br/>eframe / egui 0.38<br/>Dark, Light & WCAG AAA"] <-->|Bounded mpsc + watch| Backend["ncx-core BackendActor<br/>Tokio Runtime (2-4 Workers)"]
+    Backend --> NCX["Pooled NCX API v4.2.5 Client<br/>rustls X25519MLKEM768 PQ-TLS"]
+    Backend --> Harness["Agent Harness Loop<br/>Checkpoints • 16ms SSE • 1M Budget"]
+    Harness --> Tools["Confined Workspace Tools<br/>PathGuard • ncx-sandbox"]
     Harness --> Skills["Lazy SKILL.md Engine<br/>Workspace Trust Gate"]
-    Harness --> MCP["Native MCP Client<br/>stdio (no shell) • HTTP/SSE"]
-    Actor --> Vault["OS Credential Manager<br/>keyring-core + zeroize"]
+    Harness --> MCP["Native MCP Client<br/>Tools, Resources & Prompts"]
+    Backend --> Vault["OS Credential Vault & Crypto<br/>HKDF-SHA-512 + ChaCha20-Poly1305"]
 ```
 
 ---
