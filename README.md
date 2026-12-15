@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/CHANGE_LOG.md"><img src="https://img.shields.io/badge/Version-v1.0.5-4F7DF3.svg" alt="Version v1.0.5" /></a>
+  <a href="docs/CHANGE_LOG.md"><img src="https://img.shields.io/badge/Version-v1.0.6-4F7DF3.svg" alt="Version v1.0.6" /></a>
   <a href="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml"><img src="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml"><img src="https://github.com/y3tiCrypto/ncx-agent/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024%20Edition-orange.svg" alt="Rust 2024" /></a>

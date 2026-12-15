@@ -43,19 +43,19 @@ const SETTINGS_NAV: &[SettingsNavEntry] = &[
         tab: SettingsTab::Security,
         icon: Icon::Shield,
         label: "Security & Privacy",
-        keywords: "security privacy shield redact strict approval policy command timeout zero trust sandbox",
+        keywords: "security privacy shield redact strict approval policy command timeout sandbox encryption wipe export",
     },
     SettingsNavEntry {
         tab: SettingsTab::Appearance,
         icon: Icon::Sun,
         label: "Appearance",
-        keywords: "appearance theme dark light mode color",
+        keywords: "appearance theme dark light mode color zoom scale motion",
     },
     SettingsNavEntry {
         tab: SettingsTab::About,
         icon: Icon::Info,
         label: "About",
-        keywords: "about version semver audit changelog rust license",
+        keywords: "about version copyright zioteria nucompute license diagnostics",
     },
 ];
 
@@ -1652,7 +1652,7 @@ fn render_security_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bo
         });
         ui.label(
             RichText::new(
-                "Protects Cloud & HTTPS On-Prem API keys and prompts against harvest-now, decrypt-later quantum attacks via aws-lc-rs.",
+                "Protects Cloud & HTTPS On-Prem API keys and prompts against harvest-now, decrypt-later quantum attacks.",
             )
             .size(11.5)
             .color(p.text_muted),
@@ -1733,30 +1733,6 @@ fn render_security_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bo
                 }
             },
         );
-    });
-
-    ui.add_space(14.0);
-    grouped_settings_box(ui, &p, |ui| {
-        ui.label(
-            RichText::new("Built-In Zero-Trust Guardrails")
-                .size(12.5)
-                .strong()
-                .color(p.text_primary),
-        );
-        ui.add_space(6.0);
-        for bullet in [
-            "Approved commands run inside OS process confinement (Windows Job Objects, Linux Landlock, macOS Seatbelt).",
-            "API keys and local encryption keys live strictly in the OS Credential Manager (Windows Credential Manager, macOS Keychain, Linux Keyutils) and zeroize on drop.",
-            "Local storage directories are restricted to the active user (Unix 0o700 / Windows NTFS user-only ACL).",
-            "Workspace file tools canonicalize every path to block symlink escapes and traversal outside the opened folder.",
-            "HTTP clients disable automatic redirects and prefer NIST FIPS 203 X25519MLKEM768 hybrid PQ-TLS 1.3.",
-        ] {
-            ui.label(
-                RichText::new(format!("•  {bullet}"))
-                    .size(12.0)
-                    .color(p.text_secondary),
-            );
-        }
     });
 }
 
@@ -1876,7 +1852,7 @@ fn render_appearance_tab(
             ui,
             &p,
             "Reduced Motion",
-            "Eliminates interface hover and collapse animations (AccessKit OS screen readers supported natively).",
+            "Eliminates interface hover and collapse animations (OS screen readers supported natively).",
             |ui| {
                 if segmented_control(
                     ui,
@@ -1936,18 +1912,10 @@ fn render_about_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                 "Coded and Developed by Zioteria LTD on behalf of NuCompute Exchange",
             ),
             ("Copyright", "© Zioteria LTD • MIT License"),
-            ("Release Model", "Semantic Versioning (SemVer 2.0)"),
+            ("Platform", "NCX Cloud & On-Premises (API v4.2.5)"),
             (
-                "Desktop Engine",
-                "Native desktop binary — zero WebView, bounded memory",
-            ),
-            (
-                "Security Posture",
-                "Audited zero-CVE dependencies & Hybrid Post-Quantum TLS",
-            ),
-            (
-                "Documentation",
-                "docs/GETTING_STARTED.md, docs/CHANGE_LOG.md, docs/SECURITY_AUDIT_v1.0.md",
+                "Security",
+                "OS Credential Vault & Hybrid Post-Quantum TLS 1.3",
             ),
         ] {
             ui.horizontal(|ui| {

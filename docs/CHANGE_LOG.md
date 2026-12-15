@@ -8,7 +8,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.0.5` enhancements.
+- Post-`1.0.6` enhancements.
+
+---
+
+## [1.0.6] - 2026-12-15
+
+Patch release removing the redundant static technical guardrails card and remaining internal library references from Settings.
+
+### Changed
+- **Settings → Security & Privacy (`crates/ncx-gui/src/views/settings.rs`)**:
+  - Removed the static *"Zero-Trust Guardrails"* technical bullet-list card from the bottom of Security & Privacy (keeping technical architecture documentation in repository `docs/` rather than end-user settings).
+  - Removed internal library/implementation names (`aws-lc-rs`, `AccessKit`, `zero WebView`, `SemVer`, `zero-CVE`) from Settings → Security & Privacy, Appearance, and About copy.
 
 ---
 
@@ -289,7 +300,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.5...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.6...HEAD
+[1.0.6]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.2...v1.0.3
