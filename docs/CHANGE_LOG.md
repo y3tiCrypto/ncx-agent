@@ -8,7 +8,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.0.6` enhancements.
+- Post-`1.0.7` enhancements.
+
+---
+
+## [1.0.7] - 2026-12-15
+
+Patch release adding known parameter-count metadata for catalog models whose API names omit parameter counts.
+
+### Added
+- **Known Catalog Parameter Metadata (`crates/ncx-core/src/ncx/types.rs`)**:
+  - Added fallback parameter counts for **`Tinfield 1`** (`180B`) and **`FLUX.1`** (`12B`) so both render parameter badges (`180B`, `12B`) and sort accurately in `Params ↑` / `Params ↓` order (e.g. `Tinfield 1 (180B)` before `GLM 5.3 Flash (321B)`, and `FLUX.1 Schnell (12B)` between `FLUX.2 Klein 4B` and `Wan 2.2 T2V A14B`).
 
 ---
 
@@ -300,7 +310,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.6...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.7...HEAD
+[1.0.7]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.6...v1.0.7
 [1.0.6]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.3...v1.0.4

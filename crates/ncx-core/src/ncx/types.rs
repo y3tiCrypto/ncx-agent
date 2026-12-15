@@ -66,9 +66,12 @@ impl ModelInfo {
 
     /// Extracts the total model parameter count in billions (e.g. `360M` -> `0.36`, `0.5B` -> `0.5`,
     /// `30B-A3B` -> `30.0`, `321B` -> `321.0`, `8x7B` -> `56.0`, `1T` -> `1000.0`).
-    /// Prefers total parameters over active MoE tags (`A3B`, `A12B`) when both are present.
+    /// Prefers explicit total parameters over active MoE tags (`A3B`, `A12B`) when both are present,
+    /// and falls back to known NCX catalog sizes for models whose API name/ID omits parameter counts.
     pub fn estimated_param_billions(&self) -> Option<f64> {
-        parse_param_billions(self.display_name()).or_else(|| parse_param_billions(&self.id))
+        parse_param_billions(self.display_name())
+            .or_else(|| parse_param_billions(&self.id))
+            .or_else(|| known_model_param_billions(&self.id, self.display_name()))
     }
 
     /// Human-readable short parameter badge (e.g. `360M`, `0.5B`, `35B`, `321B`, `1T`).
@@ -203,6 +206,22 @@ fn parse_param_billions(text: &str) -> Option<f64> {
     }
 
     best_total.or(best_active)
+}
+
+/// Known total parameter counts (in billions) for catalog models whose API name/ID omits the size.
+fn known_model_param_billions(id: &str, display_name: &str) -> Option<f64> {
+    let id_l = id.to_ascii_lowercase();
+    let name_l = display_name.to_ascii_lowercase();
+
+    if id_l.contains("tinfield-1") || name_l.contains("tinfield 1") || name_l.contains("tinfield-1")
+    {
+        return Some(180.0);
+    }
+    if id_l.contains("flux.1") || id_l.contains("flux-1") || name_l.contains("flux.1") {
+        return Some(12.0);
+    }
+
+    None
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -797,23 +816,28 @@ mod tests {
                 "NVIDIA Nemotron 3.5 Lightning (30B-A3B)",
                 "Gemma 4 31B Instruct",
                 "Qwen 4 35B (A3B MoE)",
-                "GLM 5.3 Flash (321B MoE)",
                 "Tinfield 1 (Agentic SWE)",
+                "GLM 5.3 Flash (321B MoE)",
                 "FLUX.2 Klein 4B",
-                "Wan 2.2 T2V A14B (Video MoE)",
                 "FLUX.1 Schnell",
+                "Wan 2.2 T2V A14B (Video MoE)",
             ]
         );
         assert_eq!(asc[0].param_size_badge().as_deref(), Some("360M"));
         assert_eq!(asc[1].param_size_badge().as_deref(), Some("0.5B"));
         assert_eq!(asc[2].param_size_badge().as_deref(), Some("30B"));
-        assert_eq!(asc[5].param_size_badge().as_deref(), Some("321B"));
+        assert_eq!(asc[5].param_size_badge().as_deref(), Some("180B"));
+        assert_eq!(asc[6].param_size_badge().as_deref(), Some("321B"));
+        assert_eq!(asc[7].param_size_badge().as_deref(), Some("4B"));
+        assert_eq!(asc[8].param_size_badge().as_deref(), Some("12B"));
+        assert_eq!(asc[9].param_size_badge().as_deref(), Some("14B"));
 
         // 2. Largest -> Smallest parameters
         let mut desc = sample.clone();
         sort_models(&mut desc, ModelSortOrder::ParamsDesc);
         assert_eq!(desc[0].display_name(), "GLM 5.3 Flash (321B MoE)");
-        assert_eq!(desc[1].display_name(), "Qwen 4 35B (A3B MoE)");
+        assert_eq!(desc[1].display_name(), "Tinfield 1 (Agentic SWE)");
+        assert_eq!(desc[2].display_name(), "Qwen 4 35B (A3B MoE)");
 
         // 3. Case-insensitive A-Z (Gemma before GLM, chat models first, media A-Z after)
         let mut az = sample;
