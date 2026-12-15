@@ -1774,6 +1774,7 @@ pub fn render_command_palette_modal(app: &mut NcxAgentApp, ctx: &egui::Context) 
                 ("new_chat", "New Conversation", "Ctrl+N"),
                 ("switch_model", "Switch Live NCX Model...", ""),
                 ("open_settings", "Open Settings", "Ctrl+,"),
+                ("open_about", "About & Copyright", ""),
                 ("open_connection", "Configure NCX Cloud / On-Prem", ""),
                 ("toggle_theme", "Toggle Dark / Light Theme", ""),
                 ("open_usage", "Open Usage, Billing & Fleet Telemetry", ""),
@@ -1851,6 +1852,7 @@ pub fn render_command_palette_modal(app: &mut NcxAgentApp, ctx: &egui::Context) 
                 app.show_model_picker = true;
             }
             "open_settings" => app.open_settings(SettingsTab::General),
+            "open_about" => app.show_about_popup = true,
             "open_connection" => app.open_settings(SettingsTab::Connection),
             "toggle_theme" => app.toggle_theme(ctx),
             "open_usage" => app.open_usage_and_fetch(),

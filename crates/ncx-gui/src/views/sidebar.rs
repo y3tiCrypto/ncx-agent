@@ -91,6 +91,22 @@ pub fn show_collapsed(app: &mut NcxAgentApp, ui: &mut Ui) {
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
             if icon_button(
                 ui,
+                Icon::Info,
+                15.0,
+                if app.show_about_popup {
+                    p.accent
+                } else {
+                    p.text_secondary
+                },
+                p.bg_hover,
+                "About & Copyright",
+            )
+            .clicked()
+            {
+                app.show_about_popup = true;
+            }
+            if icon_button(
+                ui,
                 Icon::Gear,
                 15.0,
                 p.text_secondary,
@@ -458,6 +474,7 @@ pub fn show_expanded(app: &mut NcxAgentApp, ui: &mut Ui) {
         } else {
             p.warning
         };
+        let mut open_about_clicked = false;
         let conn_row = Frame::NONE
             .fill(p.bg_surface)
             .stroke(Stroke::new(1.0, p.border_subtle))
@@ -473,16 +490,26 @@ pub fn show_expanded(app: &mut NcxAgentApp, ui: &mut Ui) {
                             .color(p.text_secondary),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("v{}", ncx_core::APP_VERSION))
-                                .size(10.5)
-                                .color(p.text_muted),
-                        );
+                        let ver_resp = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(format!("v{}", ncx_core::APP_VERSION))
+                                        .size(10.5)
+                                        .color(p.text_muted),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("About & Copyright");
+                        if ver_resp.clicked() {
+                            open_about_clicked = true;
+                        }
                     });
                 });
             })
             .response;
-        if ui
+        if open_about_clicked {
+            app.show_about_popup = true;
+        } else if ui
             .interact(
                 conn_row.rect,
                 ui.make_persistent_id("sidebar_conn_footer"),
@@ -496,16 +523,43 @@ pub fn show_expanded(app: &mut NcxAgentApp, ui: &mut Ui) {
 
         ui.add_space(4.0);
 
-        if sidebar_nav_row(
-            ui,
-            &p,
-            Icon::Gear,
-            "Settings",
-            app.show_settings_modal,
-            None,
-        ) {
-            app.open_settings(SettingsTab::General);
-        }
+        ui.horizontal(|ui| {
+            let settings_w = (ui.available_width() - 32.0).max(100.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(settings_w, 30.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    if sidebar_nav_row(
+                        ui,
+                        &p,
+                        Icon::Gear,
+                        "Settings",
+                        app.show_settings_modal,
+                        None,
+                    ) {
+                        app.open_settings(SettingsTab::General);
+                    }
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(
+                    ui,
+                    Icon::Info,
+                    14.5,
+                    if app.show_about_popup {
+                        p.accent
+                    } else {
+                        p.text_muted
+                    },
+                    p.bg_hover,
+                    "About & Copyright",
+                )
+                .clicked()
+                {
+                    app.show_about_popup = true;
+                }
+            });
+        });
 
         hairline_divider(ui, &p);
     });

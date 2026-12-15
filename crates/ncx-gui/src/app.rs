@@ -143,6 +143,7 @@ pub struct NcxAgentApp {
 
     // Antigravity-style floating Settings modal state
     pub show_settings_modal: bool,
+    pub show_about_popup: bool,
     pub settings_tab: SettingsTab,
     pub settings_search: String,
 
@@ -220,6 +221,7 @@ impl NcxAgentApp {
             sidebar_collapsed: false,
             show_sidebar_search: false,
             show_settings_modal: false,
+            show_about_popup: false,
             settings_tab: SettingsTab::General,
             settings_search: String::new(),
             has_api_key: false,
@@ -280,6 +282,7 @@ impl NcxAgentApp {
             sidebar_collapsed: false,
             show_sidebar_search: false,
             show_settings_modal: false,
+            show_about_popup: false,
             settings_tab: SettingsTab::General,
             settings_search: String::new(),
             has_api_key: false,
@@ -775,7 +778,9 @@ impl eframe::App for NcxAgentApp {
         });
 
         if esc && !egui::Popup::is_any_open(ctx) {
-            if self.show_command_palette {
+            if self.show_about_popup {
+                self.show_about_popup = false;
+            } else if self.show_command_palette {
                 self.show_command_palette = false;
             } else if self.show_settings_modal {
                 self.show_settings_modal = false;
@@ -900,6 +905,11 @@ impl eframe::App for NcxAgentApp {
         // Global Ctrl+K Command Palette Overlay
         if self.show_command_palette {
             views::chat::render_command_palette_modal(self, &ctx);
+        }
+
+        // Compact About & Copyright Popup Modal
+        if self.show_about_popup {
+            views::settings::show_about_popup(self, &ctx);
         }
 
         self.render_toasts(&ctx);

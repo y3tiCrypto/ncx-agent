@@ -59,6 +59,148 @@ const SETTINGS_NAV: &[SettingsNavEntry] = &[
     },
 ];
 
+pub fn show_about_popup(app: &mut NcxAgentApp, ctx: &egui::Context) {
+    let p = app.palette;
+    let mut close_requested = false;
+    let mut open_full_about = false;
+
+    let backdrop_col = if p.is_dark {
+        Color32::from_black_alpha(150)
+    } else {
+        Color32::from_black_alpha(70)
+    };
+
+    let popup_frame = Frame::NONE
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.0, p.border_strong))
+        .corner_radius(CornerRadius::same(14))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 12],
+            blur: 32,
+            spread: 2,
+            color: Color32::from_black_alpha(if p.is_dark { 160 } else { 45 }),
+        })
+        .inner_margin(Margin::same(22));
+
+    let modal_resp = egui::Modal::new(egui::Id::NULL.with("ncx_about_copyright_modal"))
+        .backdrop_color(backdrop_col)
+        .frame(popup_frame)
+        .show(ctx, |ui| {
+            ui.set_width(390.0);
+
+            // Top row: Icon + Title + Close X
+            ui.horizontal(|ui| {
+                if let Some(tex) = &app.app_icon_tex {
+                    ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(42.0, 42.0)));
+                    ui.add_space(10.0);
+                }
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("NCX-Agent")
+                                .size(16.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        pill_badge(
+                            ui,
+                            &format!("v{}", ncx_core::APP_VERSION),
+                            p.accent_card_bg,
+                            p.accent,
+                        );
+                    });
+                    ui.label(
+                        RichText::new("AI Agent Workspace for NuCompute Exchange")
+                            .size(12.0)
+                            .color(p.text_secondary),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    if icon_button(
+                        ui,
+                        Icon::Close,
+                        14.0,
+                        p.text_muted,
+                        p.bg_hover,
+                        "Close (Esc)",
+                    )
+                    .clicked()
+                    {
+                        close_requested = true;
+                    }
+                });
+            });
+
+            ui.add_space(14.0);
+            hairline_divider(ui, &p);
+            ui.add_space(14.0);
+
+            // Attribution & Copyright Box
+            Frame::NONE
+                .fill(p.bg_canvas)
+                .stroke(Stroke::new(1.0, p.border_subtle))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.set_width((ui.available_width() - 28.0).max(200.0));
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "Coded and Developed by Zioteria LTD on behalf of NuCompute Exchange",
+                            )
+                            .size(13.0)
+                            .strong()
+                            .color(p.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("© Zioteria LTD • Licensed under the MIT License")
+                                .size(11.5)
+                                .color(p.text_muted),
+                        );
+                    });
+                });
+
+            ui.add_space(16.0);
+
+            // Footer Actions
+            ui.horizontal(|ui| {
+                let details_btn = egui::Button::new(
+                    RichText::new("Diagnostics & Details")
+                        .size(12.0)
+                        .color(p.text_secondary),
+                )
+                .fill(p.bg_elevated)
+                .stroke(Stroke::new(1.0, p.border_subtle))
+                .corner_radius(CornerRadius::same(7));
+                if ui.add(details_btn).clicked() {
+                    open_full_about = true;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let close_btn = egui::Button::new(
+                        RichText::new("Close")
+                            .size(12.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.accent)
+                    .corner_radius(CornerRadius::same(7));
+                    if ui.add(close_btn).clicked() {
+                        close_requested = true;
+                    }
+                });
+            });
+        });
+
+    if open_full_about {
+        app.show_about_popup = false;
+        app.open_settings(SettingsTab::About);
+    } else if modal_resp.should_close() || close_requested {
+        app.show_about_popup = false;
+    }
+}
+
 pub fn show_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
     let p = app.palette;
     let screen = ctx.content_rect();
@@ -1789,6 +1931,11 @@ fn render_about_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
         ui.add_space(10.0);
 
         for (k, v) in [
+            (
+                "Developed By",
+                "Coded and Developed by Zioteria LTD on behalf of NuCompute Exchange",
+            ),
+            ("Copyright", "© Zioteria LTD • MIT License"),
             ("Release Model", "Semantic Versioning (SemVer 2.0)"),
             (
                 "Desktop Engine",
