@@ -8,7 +8,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.0.0` enhancements.
+- Post-`1.0.1` enhancements.
+
+---
+
+## [1.0.1] - 2026-12-15
+
+Patch release fixing floating modal backdrop stacking when opening Settings from top-bar status pills (`Shield: ...` / `Cloud: ...`) or opening the `Ctrl+K` Command Palette.
+
+### Fixed
+- **Settings & Command Palette Backdrop Overlay Stacking (`crates/ncx-gui/src/views/{settings,chat}.rs`, `app.rs`)**:
+  - Replaced separate peer `Order::Middle` backdrop + dialog `egui::Area` layers with unified native `egui::Modal` layers (`Order::Foreground`), eliminating the bug where clicking the top-bar `Shield` or `Cloud` pill could promote the dimmed backdrop above the Settings modal and dim or intercept clicks inside it.
+  - Elevated toast notifications (`ncx_toasts`) to non-interactive `Order::Tooltip` so feedback banners triggered inside Settings remain visible above modals without intercepting clicks.
+  - Updated global `Esc` shortcut handling to respect open dropdown popups (`!egui::Popup::is_any_open(ctx)`) before dismissing modals.
+  - Added an automated headless UI regression test (`shield_click_opens_settings_above_backdrop_and_stays_interactive`) verifying exact backdrop-before-modal paint order, interactive clicks inside Settings, and clean outside-backdrop dismissal.
 
 ---
 

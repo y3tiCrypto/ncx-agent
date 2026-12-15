@@ -64,181 +64,160 @@ pub fn show_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
     let screen = ctx.content_rect();
     let mut close_requested = false;
 
-    // 1. Dimmed full-viewport backdrop catching outside clicks
     let backdrop_col = if p.is_dark {
         Color32::from_black_alpha(155)
     } else {
         Color32::from_black_alpha(75)
     };
-    egui::Area::new(egui::Id::NULL.with("ncx_settings_backdrop"))
-        .order(egui::Order::Middle)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-            ui.painter().rect_filled(rect, 0.0, backdrop_col);
-            if resp.clicked() {
-                close_requested = true;
-            }
-        });
 
-    // 2. Centered Antigravity-style Two-Column Floating Settings Modal
+    // Centered Antigravity-style Two-Column Floating Settings Modal.
+    // Uses `egui::Modal` so the dimmed backdrop and modal card live in one unified modal layer,
+    // making it impossible for the backdrop to rise above or dim the Settings dialog.
     let modal_w = (screen.width() - 64.0).clamp(620.0, 900.0);
     let modal_h = (screen.height() - 64.0).clamp(440.0, 640.0);
-    let modal_pos = egui::pos2(
-        screen.center().x - modal_w * 0.5,
-        screen.center().y - modal_h * 0.5,
-    );
 
     let mut config_dirty = false;
 
-    egui::Area::new(egui::Id::NULL.with("ncx_settings_modal"))
-        .order(egui::Order::Middle)
-        .fixed_pos(modal_pos)
+    let modal_frame = Frame::NONE
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.0, p.border_strong))
+        .corner_radius(CornerRadius::same(14))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 12],
+            blur: 32,
+            spread: 2,
+            color: Color32::from_black_alpha(if p.is_dark { 160 } else { 45 }),
+        })
+        .inner_margin(Margin::same(0));
+
+    let modal_resp = egui::Modal::new(egui::Id::NULL.with("ncx_settings_modal"))
+        .backdrop_color(backdrop_col)
+        .frame(modal_frame)
         .show(ctx, |ui| {
-            Frame::NONE
-                .fill(p.bg_surface)
-                .stroke(Stroke::new(1.0, p.border_strong))
-                .corner_radius(CornerRadius::same(14))
-                .shadow(egui::epaint::Shadow {
-                    offset: [0, 12],
-                    blur: 32,
-                    spread: 2,
-                    color: Color32::from_black_alpha(if p.is_dark { 160 } else { 45 }),
-                })
-                .inner_margin(Margin::same(0))
-                .show(ui, |ui| {
-                    ui.set_min_size(egui::vec2(modal_w, modal_h));
-                    ui.set_max_size(egui::vec2(modal_w, modal_h));
+            ui.set_min_size(egui::vec2(modal_w, modal_h));
+            ui.set_max_size(egui::vec2(modal_w, modal_h));
 
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
-                        // LEFT NAVIGATION RAIL (204px) — explicit vertical layout inside Frame!
-                        let rail_w = 204.0;
-                        Frame::NONE
-                            .fill(p.bg_sidebar)
-                            .corner_radius(CornerRadius {
-                                nw: 14,
-                                sw: 14,
-                                ne: 0,
-                                se: 0,
-                            })
-                            .inner_margin(Margin::same(12))
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_width(rail_w - 24.0);
-                                    ui.set_height(modal_h - 24.0);
-                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                                    render_settings_sidebar(app, ui);
-                                });
-                            });
-
-                        // Vertical 1px divider between rail and content
-                        let (div_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(1.0, modal_h), egui::Sense::hover());
-                        ui.painter().line_segment(
-                            [div_rect.center_top(), div_rect.center_bottom()],
-                            Stroke::new(1.0, p.border_subtle),
-                        );
-
-                        // RIGHT CONTENT PANE — explicit vertical layout inside Frame!
-                        let right_w = (modal_w - rail_w - 1.0).max(320.0);
-                        Frame::NONE
-                            .fill(p.bg_surface)
-                            .corner_radius(CornerRadius {
-                                nw: 0,
-                                sw: 0,
-                                ne: 14,
-                                se: 14,
-                            })
-                            .inner_margin(Margin::symmetric(28, 22))
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_width(right_w - 56.0);
-                                    ui.set_height(modal_h - 44.0);
-                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-
-                                    // Header row: Tab Title + Subtitle + Close X button
-                                    let (title, subtitle) = tab_header(app.settings_tab);
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 2.0;
-                                            ui.label(
-                                                RichText::new(title)
-                                                    .size(18.0)
-                                                    .strong()
-                                                    .color(p.text_primary),
-                                            );
-                                            ui.label(
-                                                RichText::new(subtitle)
-                                                    .size(12.5)
-                                                    .color(p.text_secondary),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::TOP),
-                                            |ui| {
-                                                if icon_button(
-                                                    ui,
-                                                    Icon::Close,
-                                                    14.0,
-                                                    p.text_secondary,
-                                                    p.bg_hover,
-                                                    "Close Settings (Esc)",
-                                                )
-                                                .clicked()
-                                                {
-                                                    close_requested = true;
-                                                }
-                                            },
-                                        );
-                                    });
-
-                                    ui.add_space(16.0);
-
-                                    // Scrollable Settings Body
-                                    egui::ScrollArea::vertical()
-                                        .id_salt(("settings_body", app.settings_tab))
-                                        .auto_shrink([false, false])
-                                        .show(ui, |ui| {
-                                            let body_w = ui.available_width();
-                                            ui.set_width(body_w);
-                                            match app.settings_tab {
-                                                SettingsTab::General => {
-                                                    render_general_tab(app, ui, &mut config_dirty);
-                                                }
-                                                SettingsTab::Connection => {
-                                                    render_connection_tab(
-                                                        app,
-                                                        ui,
-                                                        &mut config_dirty,
-                                                    );
-                                                }
-                                                SettingsTab::Models => {
-                                                    render_models_tab(app, ui, &mut config_dirty);
-                                                }
-                                                SettingsTab::Security => {
-                                                    render_security_tab(app, ui, &mut config_dirty);
-                                                }
-                                                SettingsTab::Appearance => {
-                                                    render_appearance_tab(
-                                                        app,
-                                                        ctx,
-                                                        ui,
-                                                        &mut config_dirty,
-                                                    );
-                                                }
-                                                SettingsTab::About => {
-                                                    render_about_tab(app, ui);
-                                                }
-                                            }
-                                            ui.add_space(12.0);
-                                        });
-                                });
-                            });
+                // LEFT NAVIGATION RAIL (204px) — explicit vertical layout inside Frame!
+                let rail_w = 204.0;
+                Frame::NONE
+                    .fill(p.bg_sidebar)
+                    .corner_radius(CornerRadius {
+                        nw: 14,
+                        sw: 14,
+                        ne: 0,
+                        se: 0,
+                    })
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(rail_w - 24.0);
+                            ui.set_height(modal_h - 24.0);
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                            render_settings_sidebar(app, ui);
+                        });
                     });
-                });
+
+                // Vertical 1px divider between rail and content
+                let (div_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(1.0, modal_h), egui::Sense::hover());
+                ui.painter().line_segment(
+                    [div_rect.center_top(), div_rect.center_bottom()],
+                    Stroke::new(1.0, p.border_subtle),
+                );
+
+                // RIGHT CONTENT PANE — explicit vertical layout inside Frame!
+                let right_w = (modal_w - rail_w - 1.0).max(320.0);
+                Frame::NONE
+                    .fill(p.bg_surface)
+                    .corner_radius(CornerRadius {
+                        nw: 0,
+                        sw: 0,
+                        ne: 14,
+                        se: 14,
+                    })
+                    .inner_margin(Margin::symmetric(28, 22))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(right_w - 56.0);
+                            ui.set_height(modal_h - 44.0);
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+
+                            // Header row: Tab Title + Subtitle + Close X button
+                            let (title, subtitle) = tab_header(app.settings_tab);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(
+                                        RichText::new(title)
+                                            .size(18.0)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new(subtitle).size(12.5).color(p.text_secondary),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::TOP),
+                                    |ui| {
+                                        if icon_button(
+                                            ui,
+                                            Icon::Close,
+                                            14.0,
+                                            p.text_secondary,
+                                            p.bg_hover,
+                                            "Close Settings (Esc)",
+                                        )
+                                        .clicked()
+                                        {
+                                            close_requested = true;
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.add_space(16.0);
+
+                            // Scrollable Settings Body
+                            egui::ScrollArea::vertical()
+                                .id_salt(("settings_body", app.settings_tab))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let body_w = ui.available_width();
+                                    ui.set_width(body_w);
+                                    match app.settings_tab {
+                                        SettingsTab::General => {
+                                            render_general_tab(app, ui, &mut config_dirty);
+                                        }
+                                        SettingsTab::Connection => {
+                                            render_connection_tab(app, ui, &mut config_dirty);
+                                        }
+                                        SettingsTab::Models => {
+                                            render_models_tab(app, ui, &mut config_dirty);
+                                        }
+                                        SettingsTab::Security => {
+                                            render_security_tab(app, ui, &mut config_dirty);
+                                        }
+                                        SettingsTab::Appearance => {
+                                            render_appearance_tab(app, ctx, ui, &mut config_dirty);
+                                        }
+                                        SettingsTab::About => {
+                                            render_about_tab(app, ui);
+                                        }
+                                    }
+                                    ui.add_space(12.0);
+                                });
+                        });
+                    });
+            });
         });
+
+    if modal_resp.should_close() {
+        close_requested = true;
+    }
 
     if config_dirty {
         app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
@@ -1878,4 +1857,195 @@ fn render_about_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
             });
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_input_with(screen: egui::Rect, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shield_click_opens_settings_above_backdrop_and_stays_interactive() {
+        let ctx = egui::Context::default();
+        let mut app = NcxAgentApp::new_for_test(&ctx);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+
+        let run_frame = |app: &mut NcxAgentApp, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(raw_input_with(screen, events), |ui| {
+                let c = ui.ctx().clone();
+                egui::Panel::top("test_top")
+                    .exact_size(44.0)
+                    .show(ui, |ui| {
+                        crate::views::show_top_bar(app, &c, ui);
+                    });
+                if app.show_settings_modal {
+                    show_modal(app, &c);
+                }
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        let find_text_center = |out: &egui::FullOutput, needle: &str| -> Option<egui::Pos2> {
+            for clipped in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &clipped.shape
+                    && t.galley.text().contains(needle)
+                {
+                    let r = t.galley.rect.translate(t.pos.to_vec2());
+                    return Some(r.center());
+                }
+            }
+            None
+        };
+
+        // Frame 1: initial layout so we locate the exact rendered `Shield: Redact` pill center.
+        let frame1 = run_frame(&mut app, vec![]);
+        let shield_pos =
+            find_text_center(&frame1, "Shield: Redact").expect("Shield: Redact pill should render");
+
+        // Frame 2 & 3: real mouse click on `Shield: Redact` -> opens Settings (Security & Privacy).
+        let _ = run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(shield_pos),
+                egui::Event::PointerButton {
+                    pos: shield_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: shield_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            app.show_settings_modal,
+            "clicking Shield must open Settings modal"
+        );
+        assert_eq!(app.settings_tab, SettingsTab::Security);
+
+        // Frame 4: settle frame after opening — verify modal card paints STRICTLY AFTER backdrop!
+        let out = run_frame(&mut app, vec![egui::Event::PointerMoved(shield_pos)]);
+        assert!(
+            app.show_settings_modal,
+            "Settings modal must stay open after pointer release on Shield pill"
+        );
+
+        fn flatten_shapes<'a>(
+            shape: &'a egui::epaint::Shape,
+            out: &mut Vec<&'a egui::epaint::Shape>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Vec(children) => {
+                    for c in children {
+                        flatten_shapes(c, out);
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+
+        let mut flat = Vec::new();
+        for clipped in &out.shapes {
+            flatten_shapes(&clipped.shape, &mut flat);
+        }
+
+        let mut backdrop_idx: Option<usize> = None;
+        let mut header_text_idx: Option<usize> = None;
+        for (idx, shape) in flat.iter().enumerate() {
+            match shape {
+                egui::epaint::Shape::Rect(r)
+                    if r.rect.width() >= 1200.0 && r.rect.height() >= 760.0 && r.fill.a() > 0 =>
+                {
+                    backdrop_idx = Some(idx);
+                }
+                egui::epaint::Shape::Text(t) if t.galley.text().contains("Security & Privacy") => {
+                    header_text_idx = Some(idx);
+                }
+                _ => {}
+            }
+        }
+        let b_idx = backdrop_idx.expect("dimmed backdrop rect should be painted");
+        let h_idx = header_text_idx.expect("Security & Privacy header should be painted");
+        assert!(
+            h_idx > b_idx,
+            "Settings modal content (shape #{h_idx}) MUST paint strictly AFTER dimmed backdrop (shape #{b_idx})"
+        );
+
+        // Frame 5 & 6: click `Strict` INSIDE the opened Settings modal to prove clicks are NOT blocked!
+        let strict_pos =
+            find_text_center(&out, "Strict").expect("Strict button should render inside Settings");
+        let _ = run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(strict_pos),
+                egui::Event::PointerButton {
+                    pos: strict_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: strict_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            app.config.inference.privacy_shield,
+            PrivacyShieldMode::Strict,
+            "clicking Strict inside Settings modal must update PrivacyShieldMode"
+        );
+        assert!(
+            app.show_settings_modal,
+            "clicking inside Settings modal must NOT close it"
+        );
+
+        // Frame 7 & 8: clicking outside the Settings modal on the dimmed backdrop closes it cleanly.
+        let outside = egui::pos2(12.0, 12.0);
+        let _ = run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(outside),
+                egui::Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            !app.show_settings_modal,
+            "clicking dimmed backdrop outside Settings modal must close it"
+        );
+    }
 }

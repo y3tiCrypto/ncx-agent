@@ -265,6 +265,66 @@ impl NcxAgentApp {
         }
     }
 
+    #[cfg(test)]
+    pub fn new_for_test(ctx: &egui::Context) -> Self {
+        let default_mode = ThemeMode::Dark;
+        let palette = apply_theme(ctx, default_mode);
+        Self {
+            runtime: None,
+            logs_dir: std::env::temp_dir(),
+            app_icon_tex: None,
+            config: AppConfig::default(),
+            applied_theme: default_mode,
+            palette,
+            active_tab: ActiveTab::Chat,
+            sidebar_collapsed: false,
+            show_sidebar_search: false,
+            show_settings_modal: false,
+            settings_tab: SettingsTab::General,
+            settings_search: String::new(),
+            has_api_key: false,
+            status_snap: ConnectionStatusSnapshot::default(),
+            models: Arc::from(Vec::new()),
+            summaries: Vec::new(),
+            active_conversation: Conversation::new(),
+            skills: Vec::new(),
+            inspected_skill: None,
+            mcp_servers: Vec::new(),
+            pending_approvals: Vec::new(),
+            queued_prompts: Vec::new(),
+            workspace_files: Arc::from(Vec::new()),
+            git_status: None,
+            pending_attachments: Vec::new(),
+            connection_probe: None,
+            testing_connection: false,
+            update_status: None,
+            markdown_cache: CommonMarkCache::default(),
+            composer_text: String::new(),
+            chat_search: String::new(),
+            model_search: String::new(),
+            show_model_picker: false,
+            show_command_palette: false,
+            command_palette_query: String::new(),
+            editing_turn: None,
+            expanded_review_turns: HashSet::new(),
+            copied_tag: None,
+            focus_composer_requested: false,
+            auto_scroll_chat: false,
+            api_key_input: String::new(),
+            mcp_vault_name_input: String::new(),
+            mcp_vault_secret_input: String::new(),
+            new_profile_name: String::new(),
+            new_profile_url: String::new(),
+            new_profile_is_on_prem: true,
+            show_add_profile_form: false,
+            confirm_wipe_local_data: false,
+            new_skill: NewSkillDraft::default(),
+            new_mcp: NewMcpDraft::default(),
+            usage_ui: UsageUiState::default(),
+            toasts: Vec::new(),
+        }
+    }
+
     pub fn send(&self, cmd: UiCommand) {
         if let Some(rt) = &self.runtime {
             let _ = rt.send(cmd);
@@ -663,7 +723,8 @@ impl NcxAgentApp {
         }
         let p = &self.palette;
         egui::Area::new(egui::Id::NULL.with("ncx_toasts"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Tooltip)
+            .interactable(false)
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 52.0))
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
@@ -713,7 +774,7 @@ impl eframe::App for NcxAgentApp {
             )
         });
 
-        if esc {
+        if esc && !egui::Popup::is_any_open(ctx) {
             if self.show_command_palette {
                 self.show_command_palette = false;
             } else if self.show_settings_modal {

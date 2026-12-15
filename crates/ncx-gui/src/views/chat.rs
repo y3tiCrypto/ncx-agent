@@ -1611,120 +1611,119 @@ pub fn render_command_palette_modal(app: &mut NcxAgentApp, ctx: &egui::Context) 
     let screen = ctx.content_rect();
     let mut close = false;
 
-    egui::Area::new(egui::Id::NULL.with("ncx_cmd_palette_backdrop"))
-        .order(egui::Order::Middle)
-        .fixed_pos(screen.min)
+    let pal_w = 520.0_f32.min(screen.width() - 40.0);
+    let mut chosen_action: Option<&'static str> = None;
+
+    let pal_frame = Frame::NONE
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.0, p.border_strong))
+        .corner_radius(CornerRadius::same(12))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 10],
+            blur: 28,
+            spread: 2,
+            color: Color32::from_black_alpha(if p.is_dark { 150 } else { 40 }),
+        })
+        .inner_margin(Margin::same(12));
+
+    let modal_id = egui::Id::NULL.with("ncx_cmd_palette");
+    let modal_area =
+        egui::Modal::default_area(modal_id).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 92.0));
+
+    let modal_resp = egui::Modal::new(modal_id)
+        .area(modal_area)
+        .backdrop_color(Color32::from_black_alpha(if p.is_dark { 130 } else { 65 }))
+        .frame(pal_frame)
         .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-            ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
-            if resp.clicked() {
-                close = true;
+            ui.set_width(pal_w - 24.0);
+            Frame::NONE
+                .fill(p.bg_code)
+                .stroke(Stroke::new(1.0, p.border_subtle))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        paint_icon(ui, Icon::Search, 13.0, p.text_muted);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut app.command_palette_query)
+                                .hint_text("Type a command...")
+                                .frame(Frame::NONE)
+                                .desired_width(ui.available_width()),
+                        );
+                        resp.request_focus();
+                    });
+                });
+
+            ui.add_space(8.0);
+
+            let actions: &[(&'static str, &'static str, &'static str)] = &[
+                ("new_chat", "New Conversation", "Ctrl+N"),
+                ("switch_model", "Switch Live NCX Model...", ""),
+                ("open_settings", "Open Settings", "Ctrl+,"),
+                ("open_connection", "Configure NCX Cloud / On-Prem", ""),
+                ("toggle_theme", "Toggle Dark / Light Theme", ""),
+                ("open_usage", "Open Usage, Billing & Fleet Telemetry", ""),
+                ("open_skills", "Open Skills (SKILL.md)", ""),
+                ("open_mcp", "Open MCP Servers", ""),
+                ("toggle_sidebar", "Toggle Sidebar", "Ctrl+B"),
+                ("toggle_inspector", "Toggle Context Inspector", ""),
+                ("compact_chat", "Compact Conversation Memory", "/compact"),
+                ("mode_agent", "Switch to Agent Mode", "/agent"),
+                ("mode_plan", "Switch to Plan (Read-Only) Mode", "/plan"),
+                ("mode_chat", "Switch to Direct Chat Mode", "/chat"),
+            ];
+
+            let q = app.command_palette_query.trim().to_ascii_lowercase();
+            let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+            let mut first_id: Option<&'static str> = None;
+
+            egui::ScrollArea::vertical()
+                .id_salt("cmd_pal_list")
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for &(id, label, shortcut) in actions {
+                        if !q.is_empty() && !label.to_ascii_lowercase().contains(&q) {
+                            continue;
+                        }
+                        if first_id.is_none() {
+                            first_id = Some(id);
+                        }
+                        let row_w = ui.available_width();
+                        let (rect, resp) =
+                            ui.allocate_exact_size(egui::vec2(row_w, 30.0), egui::Sense::click());
+                        if resp.hovered() || first_id == Some(id) && !q.is_empty() {
+                            ui.painter().rect_filled(rect, 7.0, p.bg_active_row);
+                        }
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 10.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            egui::FontId::proportional(13.0),
+                            p.text_primary,
+                        );
+                        if !shortcut.is_empty() {
+                            ui.painter().text(
+                                egui::pos2(rect.right() - 10.0, rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                shortcut,
+                                egui::FontId::monospace(11.0),
+                                p.text_muted,
+                            );
+                        }
+                        if resp.clicked() {
+                            chosen_action = Some(id);
+                        }
+                    }
+                });
+
+            if enter_pressed && chosen_action.is_none() {
+                chosen_action = first_id;
             }
         });
 
-    let pal_w = 520.0_f32.min(screen.width() - 40.0);
-    let pal_pos = egui::pos2(screen.center().x - pal_w * 0.5, screen.top() + 92.0);
-    let mut chosen_action: Option<&'static str> = None;
-
-    egui::Area::new(egui::Id::NULL.with("ncx_cmd_palette"))
-        .order(egui::Order::Middle)
-        .fixed_pos(pal_pos)
-        .show(ctx, |ui| {
-            Frame::NONE
-                .fill(p.bg_surface)
-                .stroke(Stroke::new(1.0, p.border_strong))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::same(12))
-                .show(ui, |ui| {
-                    ui.set_width(pal_w - 24.0);
-                    Frame::NONE
-                        .fill(p.bg_code)
-                        .stroke(Stroke::new(1.0, p.border_subtle))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                paint_icon(ui, Icon::Search, 13.0, p.text_muted);
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut app.command_palette_query)
-                                        .hint_text("Type a command...")
-                                        .frame(Frame::NONE)
-                                        .desired_width(ui.available_width()),
-                                );
-                                resp.request_focus();
-                            });
-                        });
-
-                    ui.add_space(8.0);
-
-                    let actions: &[(&'static str, &'static str, &'static str)] = &[
-                        ("new_chat", "New Conversation", "Ctrl+N"),
-                        ("switch_model", "Switch Live NCX Model...", ""),
-                        ("open_settings", "Open Settings", "Ctrl+,"),
-                        ("open_connection", "Configure NCX Cloud / On-Prem", ""),
-                        ("toggle_theme", "Toggle Dark / Light Theme", ""),
-                        ("open_usage", "Open Usage, Billing & Fleet Telemetry", ""),
-                        ("open_skills", "Open Skills (SKILL.md)", ""),
-                        ("open_mcp", "Open MCP Servers", ""),
-                        ("toggle_sidebar", "Toggle Sidebar", "Ctrl+B"),
-                        ("toggle_inspector", "Toggle Context Inspector", ""),
-                        ("compact_chat", "Compact Conversation Memory", "/compact"),
-                        ("mode_agent", "Switch to Agent Mode", "/agent"),
-                        ("mode_plan", "Switch to Plan (Read-Only) Mode", "/plan"),
-                        ("mode_chat", "Switch to Direct Chat Mode", "/chat"),
-                    ];
-
-                    let q = app.command_palette_query.trim().to_ascii_lowercase();
-                    let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                    let mut first_id: Option<&'static str> = None;
-
-                    egui::ScrollArea::vertical()
-                        .id_salt("cmd_pal_list")
-                        .max_height(320.0)
-                        .show(ui, |ui| {
-                            for &(id, label, shortcut) in actions {
-                                if !q.is_empty() && !label.to_ascii_lowercase().contains(&q) {
-                                    continue;
-                                }
-                                if first_id.is_none() {
-                                    first_id = Some(id);
-                                }
-                                let row_w = ui.available_width();
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    egui::vec2(row_w, 30.0),
-                                    egui::Sense::click(),
-                                );
-                                if resp.hovered() || first_id == Some(id) && !q.is_empty() {
-                                    ui.painter().rect_filled(rect, 7.0, p.bg_active_row);
-                                }
-                                ui.painter().text(
-                                    egui::pos2(rect.left() + 10.0, rect.center().y),
-                                    egui::Align2::LEFT_CENTER,
-                                    label,
-                                    egui::FontId::proportional(13.0),
-                                    p.text_primary,
-                                );
-                                if !shortcut.is_empty() {
-                                    ui.painter().text(
-                                        egui::pos2(rect.right() - 10.0, rect.center().y),
-                                        egui::Align2::RIGHT_CENTER,
-                                        shortcut,
-                                        egui::FontId::monospace(11.0),
-                                        p.text_muted,
-                                    );
-                                }
-                                if resp.clicked() {
-                                    chosen_action = Some(id);
-                                }
-                            }
-                        });
-
-                    if enter_pressed && chosen_action.is_none() {
-                        chosen_action = first_id;
-                    }
-                });
-        });
+    if modal_resp.should_close() {
+        close = true;
+    }
 
     if let Some(act) = chosen_action {
         close = true;
