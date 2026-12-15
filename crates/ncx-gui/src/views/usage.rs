@@ -6,8 +6,8 @@ use ncx_core::{StatsMetricsResponse, UiCommand, UsageQuery};
 use crate::app::{NcxAgentApp, SettingsTab, UsagePeriodTab};
 use crate::icons::{Icon, icon_button, paint_icon};
 use crate::theme::{
-    ThemePalette, format_tokens_short, full_width_card, hairline_divider, pill_badge,
-    segmented_control, status_dot,
+    BTN_HEIGHT_MD, BTN_HEIGHT_SM, ButtonTone, ThemePalette, format_tokens_short, full_width_card,
+    hairline_divider, pill_badge, segmented_control, status_dot, styled_button,
 };
 
 const PAGE_MAX_WIDTH: f32 = 960.0;
@@ -168,14 +168,13 @@ fn render_account_usage_card(
                         egui::TextEdit::singleline(&mut app.usage_ui.month_input)
                             .desired_width(100.0),
                     );
-                    let btn = egui::Button::new(
-                        RichText::new("Reconcile Month")
-                            .size(12.0)
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(p.accent)
-                    .corner_radius(CornerRadius::same(7));
+                    let btn = styled_button(
+                        p,
+                        "Reconcile Month",
+                        ButtonTone::Primary,
+                        128.0,
+                        BTN_HEIGHT_MD,
+                    );
                     if ui.add(btn).clicked() {
                         trigger_usage_query(app);
                     }
@@ -193,14 +192,8 @@ fn render_account_usage_card(
                     ui.add(
                         egui::TextEdit::singleline(&mut app.usage_ui.to_input).desired_width(105.0),
                     );
-                    let btn = egui::Button::new(
-                        RichText::new("Query Range")
-                            .size(12.0)
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(p.accent)
-                    .corner_radius(CornerRadius::same(7));
+                    let btn =
+                        styled_button(p, "Query Range", ButtonTone::Primary, 128.0, BTN_HEIGHT_MD);
                     if ui.add(btn).clicked() {
                         trigger_usage_query(app);
                     }
@@ -341,13 +334,13 @@ fn render_account_usage_card(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let cfg_btn = egui::Button::new(
-                                            RichText::new("Configure API Key")
-                                                .size(12.0)
-                                                .color(p.text_primary),
-                                        )
-                                        .fill(p.bg_active_row)
-                                        .corner_radius(CornerRadius::same(7));
+                                        let cfg_btn = styled_button(
+                                            p,
+                                            "Configure API Key",
+                                            ButtonTone::Subtle,
+                                            136.0,
+                                            BTN_HEIGHT_MD,
+                                        );
                                         if ui.add(cfg_btn).clicked() {
                                             *open_conn_settings = true;
                                         }
@@ -391,14 +384,13 @@ fn render_receipt_card(app: &mut NcxAgentApp, ui: &mut Ui, p: &ThemePalette) {
                     .hint_text("Paste X-Request-Id, chatcmpl-swarm-..., or receipt_hash")
                     .desired_width(input_w),
             );
-            let verify_btn = egui::Button::new(
-                RichText::new("Verify Receipt")
-                    .size(12.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            )
-            .fill(p.accent)
-            .corner_radius(CornerRadius::same(7));
+            let verify_btn = styled_button(
+                p,
+                "Verify Receipt",
+                ButtonTone::Primary,
+                120.0,
+                BTN_HEIGHT_MD,
+            );
             if ui.add(verify_btn).clicked() && !app.usage_ui.receipt_input.trim().is_empty() {
                 app.usage_ui.loading_receipt = true;
                 app.send(UiCommand::LookupReceipt(
@@ -845,7 +837,16 @@ fn render_platform_status_card(app: &mut NcxAgentApp, ui: &mut Ui, p: &ThemePale
             pill_badge(ui, "GET /api/v1/status", p.bg_elevated, p.text_muted);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Refresh").clicked() {
+                if ui
+                    .add(styled_button(
+                        p,
+                        "Refresh",
+                        ButtonTone::Secondary,
+                        84.0,
+                        BTN_HEIGHT_SM,
+                    ))
+                    .clicked()
+                {
                     app.usage_ui.loading_status = true;
                     app.send(UiCommand::FetchPlatformStatus);
                 }

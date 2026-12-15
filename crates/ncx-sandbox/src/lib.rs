@@ -231,6 +231,88 @@ impl ProcessConfinement {
     }
 }
 
+/// Outcome of attempting to acquire NCX-Agent's OS single-instance lock.
+pub enum SingleInstanceOutcome {
+    /// This process is the primary running instance; keep the guard alive until exit.
+    Primary(SingleInstanceGuard),
+    /// Another NCX-Agent instance is already running for this user session.
+    AlreadyRunning,
+}
+
+/// RAII handle holding NCX-Agent's OS-level single-instance lock.
+///
+/// - **Windows**: session-local Win32 named mutex (`Local\<name>`); automatically released
+///   by the OS kernel even on unexpected termination. If another instance is already running,
+///   its existing top-level window matching `window_title_prefix` is restored and focused.
+/// - **macOS & Linux**: exclusive non-blocking kernel file lock (`File::try_lock`) on a
+///   user-private `0o600` lock file inside `lock_dir`; automatically released by the kernel
+///   on exit or crash.
+pub struct SingleInstanceGuard {
+    #[cfg(target_os = "windows")]
+    _inner: windows_impl::Win32MutexGuard,
+    #[cfg(not(target_os = "windows"))]
+    _lock_file: std::fs::File,
+}
+
+impl SingleInstanceGuard {
+    /// Acquires NCX-Agent's default single-instance lock and focuses any existing `NCX-Agent`
+    /// window on Windows if another copy is already running.
+    pub fn acquire(lock_dir: &Path) -> std::io::Result<SingleInstanceOutcome> {
+        Self::acquire_named(
+            lock_dir,
+            "NCX-Agent-SingleInstance-Zioteria-v1",
+            Some("NCX-Agent"),
+        )
+    }
+
+    /// Acquires a uniquely named single-instance lock (also used by unit tests).
+    pub fn acquire_named(
+        lock_dir: &Path,
+        name: &str,
+        window_title_prefix: Option<&str>,
+    ) -> std::io::Result<SingleInstanceOutcome> {
+        let safe_name: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .take(96)
+            .collect();
+        let safe_name = if safe_name.is_empty() {
+            "ncx-agent-instance".to_owned()
+        } else {
+            safe_name
+        };
+
+        #[cfg(target_os = "windows")]
+        {
+            let _ = lock_dir;
+            match windows_impl::Win32MutexGuard::acquire(&safe_name, window_title_prefix)? {
+                Some(guard) => Ok(SingleInstanceOutcome::Primary(Self { _inner: guard })),
+                None => Ok(SingleInstanceOutcome::AlreadyRunning),
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = window_title_prefix;
+            std::fs::create_dir_all(lock_dir)?;
+            let lock_path = lock_dir.join(format!("{safe_name}.lock"));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let file = opts.open(&lock_path)?;
+            match file.try_lock() {
+                Ok(()) => Ok(SingleInstanceOutcome::Primary(Self { _lock_file: file })),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(SingleInstanceOutcome::AlreadyRunning),
+                Err(std::fs::TryLockError::Error(err)) => Err(err),
+            }
+        }
+    }
+}
+
 /// Applies Linux Landlock filesystem confinement inside a child process (`pre_exec` hook).
 /// Safe to invoke on older kernels — degrades gracefully if Landlock is unsupported.
 #[cfg(target_os = "linux")]
@@ -246,7 +328,9 @@ mod windows_impl {
     use std::ptr::null_mut;
     use std::sync::OnceLock;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LocalFree,
+    };
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows_sys::Win32::System::JobObjects::{
@@ -255,8 +339,139 @@ mod windows_impl {
         JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+        PROCESS_SET_QUOTA, PROCESS_TERMINATE,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    use windows_sys::core::BOOL;
+
+    pub struct Win32MutexGuard {
+        handle: HANDLE,
+    }
+
+    // SAFETY: Win32 kernel Mutex handles are process-global opaque handles that can safely be
+    // transferred between threads and closed via `CloseHandle`.
+    unsafe impl Send for Win32MutexGuard {}
+    unsafe impl Sync for Win32MutexGuard {}
+
+    impl Win32MutexGuard {
+        pub fn acquire(
+            safe_name: &str,
+            window_title_prefix: Option<&str>,
+        ) -> std::io::Result<Option<Self>> {
+            let mut wide: Vec<u16> = format!("Local\\{safe_name}").encode_utf16().collect();
+            wide.push(0);
+
+            // SAFETY: `wide` is a valid NUL-terminated UTF-16 string; null security attributes use
+            // the current user's default DACL in the session-local `Local\` kernel namespace.
+            let handle = unsafe { CreateMutexW(null_mut(), 0, wide.as_ptr()) };
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            // SAFETY: `GetLastError` immediately inspects whether `CreateMutexW` opened an
+            // already-existing named mutex owned by a live NCX-Agent instance.
+            let last_err = unsafe { GetLastError() };
+            if last_err == ERROR_ALREADY_EXISTS {
+                // SAFETY: Release our duplicate handle immediately so the primary process remains
+                // sole owner of the kernel object.
+                unsafe {
+                    CloseHandle(handle);
+                }
+                if let Some(prefix) = window_title_prefix
+                    && !prefix.is_empty()
+                {
+                    focus_existing_window(prefix);
+                }
+                return Ok(None);
+            }
+
+            Ok(Some(Self { handle }))
+        }
+    }
+
+    impl Drop for Win32MutexGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: `self.handle` is uniquely owned by this guard and closed exactly once.
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = null_mut();
+            }
+        }
+    }
+
+    struct FocusSearch {
+        current_pid: u32,
+        prefix_utf16: Vec<u16>,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if lparam == 0 {
+            return 0;
+        }
+        // SAFETY: `lparam` points to the live `FocusSearch` struct on the stack of
+        // `focus_existing_window` for the entire synchronous duration of `EnumWindows`.
+        let search = unsafe { &mut *(lparam as *mut FocusSearch) };
+
+        let mut pid: u32 = 0;
+        // SAFETY: Queries the owning PID of a valid top-level HWND provided by `EnumWindows`.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &raw mut pid);
+        }
+        if pid == 0 || pid == search.current_pid {
+            return 1;
+        }
+
+        // SAFETY: Querying visibility / minimized state of a valid HWND.
+        let visible_or_minimized = unsafe { IsWindowVisible(hwnd) != 0 || IsIconic(hwnd) != 0 };
+        if !visible_or_minimized {
+            return 1;
+        }
+
+        let mut title_buf = [0u16; 256];
+        // SAFETY: `title_buf` has exact length 256 u16 elements and `GetWindowTextW` writes at
+        // most `len - 1` characters plus NUL.
+        let n = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+        if n <= 0 {
+            return 1;
+        }
+        let title_slice = &title_buf[..(n as usize).min(title_buf.len())];
+        if title_slice.starts_with(&search.prefix_utf16) {
+            search.found = hwnd;
+            return 0; // Stop enumeration once primary window is located.
+        }
+        1
+    }
+
+    fn focus_existing_window(title_prefix: &str) {
+        // SAFETY: `GetCurrentProcessId` is always safe to call.
+        let current_pid = unsafe { GetCurrentProcessId() };
+        let mut search = FocusSearch {
+            current_pid,
+            prefix_utf16: title_prefix.encode_utf16().collect(),
+            found: null_mut(),
+        };
+        // SAFETY: `EnumWindows` synchronously invokes `enum_windows_cb` on this thread while
+        // `search` stays pinned on the stack.
+        unsafe {
+            EnumWindows(Some(enum_windows_cb), (&raw mut search) as LPARAM);
+        }
+        if !search.found.is_null() {
+            // SAFETY: Restoring and focusing the discovered primary NCX-Agent top-level window.
+            unsafe {
+                if IsIconic(search.found) != 0 {
+                    ShowWindow(search.found, SW_RESTORE);
+                }
+                SetForegroundWindow(search.found);
+            }
+        }
+    }
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     static CURRENT_USER_SID: OnceLock<Option<String>> = OnceLock::new();
@@ -599,5 +814,36 @@ mod tests {
         let dir = std::env::temp_dir();
         let mut conf = ProcessConfinement::new(&dir);
         conf.terminate_all();
+    }
+
+    #[test]
+    fn single_instance_guard_blocks_duplicate_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join("ncx-agent-single-instance-test");
+        let name = format!("ncx-agent-test-lock-{}", std::process::id());
+
+        let first = SingleInstanceGuard::acquire_named(&dir, &name, None)
+            .expect("primary single-instance lock acquisition should succeed");
+        assert!(
+            matches!(first, SingleInstanceOutcome::Primary(_)),
+            "first acquisition must become Primary"
+        );
+
+        let second = SingleInstanceGuard::acquire_named(&dir, &name, None)
+            .expect("second single-instance check should not error");
+        assert!(
+            matches!(second, SingleInstanceOutcome::AlreadyRunning),
+            "second acquisition while primary is alive must report AlreadyRunning"
+        );
+
+        drop(first);
+
+        let third = SingleInstanceGuard::acquire_named(&dir, &name, None)
+            .expect("lock acquisition after drop should succeed");
+        assert!(
+            matches!(third, SingleInstanceOutcome::Primary(_)),
+            "lock must be released cleanly when primary guard drops"
+        );
+        drop(third);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

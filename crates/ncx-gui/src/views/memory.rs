@@ -5,8 +5,8 @@ use uuid::Uuid;
 use crate::app::{MemoryScopeFilter, NcxAgentApp, SettingsTab};
 use crate::icons::{Icon, paint_icon};
 use crate::theme::{
-    ThemePalette, format_tokens_short, full_width_card, hairline_divider, pill_badge,
-    segmented_control,
+    BTN_HEIGHT_MD, BTN_HEIGHT_SM, ButtonTone, ThemePalette, format_tokens_short, full_width_card,
+    hairline_divider, pill_badge, segmented_control, styled_button,
 };
 
 const PAGE_MAX_WIDTH: f32 = 960.0;
@@ -63,18 +63,17 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                         });
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let add_btn = egui::Button::new(
-                                RichText::new(if app.memory_ui.editor_open {
+                            let add_btn = styled_button(
+                                &p,
+                                if app.memory_ui.editor_open {
                                     "Close Editor"
                                 } else {
                                     "+ Add Memory"
-                                })
-                                .size(12.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                            )
-                            .fill(p.accent)
-                            .corner_radius(CornerRadius::same(7));
+                                },
+                                ButtonTone::Primary,
+                                124.0,
+                                BTN_HEIGHT_MD,
+                            );
                             if ui.add(add_btn).clicked() {
                                 if app.memory_ui.editor_open {
                                     app.memory_ui.close_editor();
@@ -165,7 +164,16 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("Configure in Settings").clicked() {
+                                    if ui
+                                        .add(styled_button(
+                                            &p,
+                                            "Configure in Settings",
+                                            ButtonTone::Secondary,
+                                            150.0,
+                                            BTN_HEIGHT_SM,
+                                        ))
+                                        .clicked()
+                                    {
                                         open_memory_settings = true;
                                     }
                                 },
@@ -194,14 +202,13 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            let en_btn = egui::Button::new(
-                                                RichText::new("Enable Memory")
-                                                    .size(12.0)
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(p.accent)
-                                            .corner_radius(CornerRadius::same(7));
+                                            let en_btn = styled_button(
+                                                &p,
+                                                "Enable Memory",
+                                                ButtonTone::Primary,
+                                                124.0,
+                                                BTN_HEIGHT_MD,
+                                            );
                                             if ui.add(en_btn).clicked() {
                                                 app.config.memory.enabled = true;
                                                 save_config = true;
@@ -249,14 +256,13 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                let btn = egui::Button::new(
-                                                    RichText::new("Trust Repo Memory")
-                                                        .size(12.0)
-                                                        .strong()
-                                                        .color(Color32::WHITE),
-                                                )
-                                                .fill(p.warning)
-                                                .corner_radius(CornerRadius::same(7));
+                                                let btn = styled_button(
+                                                    &p,
+                                                    "Trust Repo Memory",
+                                                    ButtonTone::WarningSolid,
+                                                    138.0,
+                                                    BTN_HEIGHT_MD,
+                                                );
                                                 if ui.add(btn).clicked() {
                                                     trust_repo_path = Some(path.clone());
                                                 }
@@ -388,14 +394,13 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
 
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
-                                let save_btn = egui::Button::new(
-                                    RichText::new("Save Memory")
-                                        .size(12.0)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(p.accent)
-                                .corner_radius(CornerRadius::same(7));
+                                let save_btn = styled_button(
+                                    &p,
+                                    "Save Memory",
+                                    ButtonTone::Primary,
+                                    112.0,
+                                    BTN_HEIGHT_MD,
+                                );
                                 if ui.add(save_btn).clicked()
                                     && !app.memory_ui.draft_content.trim().is_empty()
                                 {
@@ -420,7 +425,16 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                     upsert_entry = Some(entry);
                                     app.memory_ui.close_editor();
                                 }
-                                if ui.button("Cancel").clicked() {
+                                if ui
+                                    .add(styled_button(
+                                        &p,
+                                        "Cancel",
+                                        ButtonTone::Secondary,
+                                        112.0,
+                                        BTN_HEIGHT_MD,
+                                    ))
+                                    .clicked()
+                                {
                                     app.memory_ui.close_editor();
                                 }
                             });
@@ -441,13 +455,22 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                             ],
                         );
                         ui.add_space(8.0);
+                        let right_reserve = if app.memories.is_empty() { 116.0 } else { 324.0 };
                         ui.add(
                             egui::TextEdit::singleline(&mut app.memory_ui.search_query)
                                 .hint_text("Filter memories by title, content, or tag...")
-                                .desired_width((ui.available_width() - 280.0).max(150.0)),
+                                .desired_width((ui.available_width() - right_reserve).max(150.0)),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Import JSON").clicked()
+                            if ui
+                                .add(styled_button(
+                                    &p,
+                                    "Import JSON",
+                                    ButtonTone::Secondary,
+                                    96.0,
+                                    BTN_HEIGHT_MD,
+                                ))
+                                .clicked()
                                 && let Some(src) = rfd::FileDialog::new()
                                     .add_filter("JSON", &["json"])
                                     .pick_file()
@@ -455,7 +478,15 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                 app.send(UiCommand::ImportMemories { path: src });
                             }
                             if !app.memories.is_empty() {
-                                if ui.small_button("Export MD").clicked()
+                                if ui
+                                    .add(styled_button(
+                                        &p,
+                                        "Export MD",
+                                        ButtonTone::Secondary,
+                                        96.0,
+                                        BTN_HEIGHT_MD,
+                                    ))
+                                    .clicked()
                                     && let Some(dest) = rfd::FileDialog::new()
                                         .set_file_name("ncx-memories.md")
                                         .add_filter("Markdown", &["md"])
@@ -466,7 +497,15 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                         markdown: true,
                                     });
                                 }
-                                if ui.small_button("Export JSON").clicked()
+                                if ui
+                                    .add(styled_button(
+                                        &p,
+                                        "Export JSON",
+                                        ButtonTone::Secondary,
+                                        96.0,
+                                        BTN_HEIGHT_MD,
+                                    ))
+                                    .clicked()
                                     && let Some(dest) = rfd::FileDialog::new()
                                         .set_file_name("ncx-memories.json")
                                         .add_filter("JSON", &["json"])
@@ -580,18 +619,40 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if ui
-                                                .small_button(
-                                                    RichText::new("Delete").color(p.danger),
-                                                )
+                                                .add(styled_button(
+                                                    &p,
+                                                    "Delete",
+                                                    ButtonTone::Danger,
+                                                    66.0,
+                                                    BTN_HEIGHT_SM,
+                                                ))
                                                 .clicked()
                                             {
                                                 delete_target = Some((entry.scope, entry.id));
                                             }
-                                            if ui.small_button("Edit").clicked() {
+                                            if ui
+                                                .add(styled_button(
+                                                    &p,
+                                                    "Edit",
+                                                    ButtonTone::Secondary,
+                                                    66.0,
+                                                    BTN_HEIGHT_SM,
+                                                ))
+                                                .clicked()
+                                            {
                                                 app.memory_ui.open_edit(entry);
                                             }
                                             let pin_lbl = if entry.pinned { "Unpin" } else { "Pin" };
-                                            if ui.small_button(pin_lbl).clicked() {
+                                            if ui
+                                                .add(styled_button(
+                                                    &p,
+                                                    pin_lbl,
+                                                    ButtonTone::Secondary,
+                                                    66.0,
+                                                    BTN_HEIGHT_SM,
+                                                ))
+                                                .clicked()
+                                            {
                                                 toggle_pin_target =
                                                     Some((entry.scope, entry.id, !entry.pinned));
                                             }
@@ -638,20 +699,26 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                 |ui| {
                                     if app.memory_stats.global_entries > 0
                                         && ui
-                                            .small_button(
-                                                RichText::new("Clear Global Memories")
-                                                    .color(p.danger),
-                                            )
+                                            .add(styled_button(
+                                                &p,
+                                                "Clear Global Memories",
+                                                ButtonTone::Danger,
+                                                184.0,
+                                                BTN_HEIGHT_MD,
+                                            ))
                                             .clicked()
                                     {
                                         clear_scope = Some(MemoryScope::Global);
                                     }
                                     if app.memory_stats.workspace_entries > 0
                                         && ui
-                                            .small_button(
-                                                RichText::new("Clear Workspace Memories")
-                                                    .color(p.danger),
-                                            )
+                                            .add(styled_button(
+                                                &p,
+                                                "Clear Workspace Memories",
+                                                ButtonTone::Danger,
+                                                184.0,
+                                                BTN_HEIGHT_MD,
+                                            ))
                                             .clicked()
                                     {
                                         clear_scope = Some(MemoryScope::Workspace);
@@ -766,18 +833,64 @@ mod tests {
 
         let mut saw_title = false;
         let mut saw_entry = false;
+        let mut rects = Vec::new();
+        let mut texts = Vec::new();
+        fn collect(
+            shape: &egui::epaint::Shape,
+            rects: &mut Vec<egui::Rect>,
+            texts: &mut Vec<(String, egui::Rect)>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, rects, texts);
+                    }
+                }
+                egui::epaint::Shape::Rect(r) => rects.push(r.rect),
+                egui::epaint::Shape::Text(t) => {
+                    let r = t.galley.rect.translate(t.pos.to_vec2());
+                    texts.push((t.galley.text().to_owned(), r));
+                }
+                _ => {}
+            }
+        }
         for clipped in &out.shapes {
-            if let egui::epaint::Shape::Text(t) = &clipped.shape {
-                let s = t.galley.text();
-                if s.contains("Persistent Memory") {
-                    saw_title = true;
-                }
-                if s.contains("Concise Output") {
-                    saw_entry = true;
-                }
+            collect(&clipped.shape, &mut rects, &mut texts);
+        }
+        for (s, _) in &texts {
+            if s.contains("Persistent Memory") {
+                saw_title = true;
+            }
+            if s.contains("Concise Output") {
+                saw_entry = true;
             }
         }
         assert!(saw_title, "Memory page heading should render");
         assert!(saw_entry, "Stored memory card should render");
+
+        // Verify previously zero-padded `small_button` controls now have full vertical & horizontal padding.
+        for label in ["Configure in Settings", "Import JSON"] {
+            let (_, text_rect) = texts
+                .iter()
+                .find(|(s, _)| s.contains(label))
+                .unwrap_or_else(|| panic!("expected button '{label}' to render"));
+            let btn_rect = rects
+                .iter()
+                .copied()
+                .filter(|r| r.contains(text_rect.center()) && r.height() <= 48.0)
+                .min_by(|a, b| a.area().total_cmp(&b.area()))
+                .unwrap_or_else(|| panic!("expected button frame for '{label}'"));
+            assert!(
+                btn_rect.height() >= 25.5,
+                "Button '{label}' must have full vertical padding (height >= 25.5, got {})",
+                btn_rect.height()
+            );
+            assert!(
+                btn_rect.width() >= text_rect.width() + 16.0,
+                "Button '{label}' must have generous horizontal padding (btn_w={} vs text_w={})",
+                btn_rect.width(),
+                text_rect.width()
+            );
+        }
     }
 }

@@ -22,12 +22,29 @@ fn main() -> eframe::Result {
         .with_target(false)
         .try_init();
 
+    // Enforce a single running instance per user session. When a second copy is launched,
+    // any existing NCX-Agent window is restored and focused on Windows and this process exits.
+    let mut single_instance_warn: Option<String> = None;
+    let single_instance_guard = match ncx_core::acquire_single_instance() {
+        Ok(ncx_core::SingleInstanceOutcome::Primary(guard)) => Some(guard),
+        Ok(ncx_core::SingleInstanceOutcome::AlreadyRunning) => return Ok(()),
+        Err(err) => {
+            single_instance_warn = Some(format!(
+                "single-instance lock check failed ({err}); continuing startup"
+            ));
+            None
+        }
+    };
+
     let storage = AppStorage::default_location().unwrap_or_else(|_| {
         let fallback = std::env::temp_dir().join("ncx-agent-data");
         AppStorage::at_dir(fallback).expect("failed to initialize local storage")
     });
     let logs_dir = storage.logs_dir();
     ncx_core::install_crash_hook(logs_dir.clone());
+    if let Some(msg) = single_instance_warn {
+        ncx_core::append_rotating_log(&logs_dir, "WARN", &msg);
+    }
     let vault: Arc<dyn SecretVault> = Arc::new(OsKeyringVault::new());
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -49,7 +66,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let run_result = eframe::run_native(
         "NCX-Agent",
         native_options,
         Box::new(move |cc| {
@@ -68,5 +85,7 @@ fn main() -> eframe::Result {
                 logs_dir,
             )))
         }),
-    )
+    );
+    drop(single_instance_guard);
+    run_result
 }

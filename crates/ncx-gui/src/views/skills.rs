@@ -1,9 +1,12 @@
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
+use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::{SkillSource, UiCommand};
 
 use crate::app::NcxAgentApp;
 use crate::icons::{Icon, icon_button, paint_icon};
-use crate::theme::{full_width_card, hairline_divider, pill_badge};
+use crate::theme::{
+    BTN_HEIGHT_MD, BTN_HEIGHT_SM, ButtonTone, full_width_card, hairline_divider, pill_badge,
+    styled_button,
+};
 
 const PAGE_MAX_WIDTH: f32 = 960.0;
 
@@ -49,28 +52,28 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                         });
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let create_btn = egui::Button::new(
-                                RichText::new(if app.new_skill.open {
+                            let create_btn = styled_button(
+                                &p,
+                                if app.new_skill.open {
                                     "Close Form"
                                 } else {
                                     "+ New Skill"
-                                })
-                                .size(12.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                            )
-                            .fill(p.accent)
-                            .corner_radius(CornerRadius::same(7));
+                                },
+                                ButtonTone::Primary,
+                                110.0,
+                                BTN_HEIGHT_MD,
+                            );
                             if ui.add(create_btn).clicked() {
                                 app.new_skill.open = !app.new_skill.open;
                             }
 
-                            let reload_btn = egui::Button::new(
-                                RichText::new("Reload").size(12.0).color(p.text_primary),
-                            )
-                            .fill(p.bg_elevated)
-                            .stroke(Stroke::new(1.0, p.border_subtle))
-                            .corner_radius(CornerRadius::same(7));
+                            let reload_btn = styled_button(
+                                &p,
+                                "Reload",
+                                ButtonTone::Secondary,
+                                110.0,
+                                BTN_HEIGHT_MD,
+                            );
                             if ui.add(reload_btn).clicked() {
                                 app.send(UiCommand::RefreshSkills);
                             }
@@ -138,14 +141,13 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                             );
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
-                                let save_btn = egui::Button::new(
-                                    RichText::new("Create Skill")
-                                        .size(12.0)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(p.accent)
-                                .corner_radius(CornerRadius::same(7));
+                                let save_btn = styled_button(
+                                    &p,
+                                    "Create Skill",
+                                    ButtonTone::Primary,
+                                    112.0,
+                                    BTN_HEIGHT_MD,
+                                );
                                 if ui.add(save_btn).clicked() {
                                     app.send(UiCommand::CreateSkill {
                                         workspace: app.new_skill.workspace,
@@ -156,7 +158,16 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                     });
                                     app.new_skill = Default::default();
                                 }
-                                if ui.button("Cancel").clicked() {
+                                if ui
+                                    .add(styled_button(
+                                        &p,
+                                        "Cancel",
+                                        ButtonTone::Secondary,
+                                        112.0,
+                                        BTN_HEIGHT_MD,
+                                    ))
+                                    .clicked()
+                                {
                                     app.new_skill.open = false;
                                 }
                             });
@@ -226,39 +237,42 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui.button("Inspect").clicked() {
+                                            if ui
+                                                .add(styled_button(
+                                                    &p,
+                                                    "Inspect",
+                                                    ButtonTone::Secondary,
+                                                    88.0,
+                                                    BTN_HEIGHT_SM,
+                                                ))
+                                                .clicked()
+                                            {
                                                 inspect_path = Some(skill.path.clone());
                                             }
                                             if !skill.trusted {
-                                                let btn = egui::Button::new(
-                                                    RichText::new("Trust Skill")
-                                                        .size(12.0)
-                                                        .strong()
-                                                        .color(Color32::WHITE),
-                                                )
-                                                .fill(p.warning)
-                                                .corner_radius(CornerRadius::same(7));
+                                                let btn = styled_button(
+                                                    &p,
+                                                    "Trust Skill",
+                                                    ButtonTone::WarningSolid,
+                                                    88.0,
+                                                    BTN_HEIGHT_SM,
+                                                );
                                                 if ui.add(btn).clicked() {
                                                     trust_path = Some(skill.path.clone());
                                                 }
                                             } else {
-                                                let label =
-                                                    if skill.enabled { "Disable" } else { "Enable" };
-                                                let btn = egui::Button::new(
-                                                    RichText::new(label).size(12.0).color(
-                                                        if skill.enabled {
-                                                            p.text_secondary
-                                                        } else {
-                                                            Color32::WHITE
-                                                        },
-                                                    ),
-                                                )
-                                                .fill(if skill.enabled {
-                                                    p.bg_elevated
+                                                let (label, tone) = if skill.enabled {
+                                                    ("Disable", ButtonTone::Secondary)
                                                 } else {
-                                                    p.accent
-                                                })
-                                                .corner_radius(CornerRadius::same(7));
+                                                    ("Enable", ButtonTone::Primary)
+                                                };
+                                                let btn = styled_button(
+                                                    &p,
+                                                    label,
+                                                    tone,
+                                                    88.0,
+                                                    BTN_HEIGHT_SM,
+                                                );
                                                 if ui.add(btn).clicked() {
                                                     toggle_skill = Some((
                                                         skill.name.to_string(),

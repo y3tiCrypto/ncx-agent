@@ -1,7 +1,7 @@
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::config::{CLOUD_GATEWAY_PRESETS, ROUTING_MODES};
 use ncx_core::{
-    AgentMode, ApprovalPolicy, ConnectionProfile, MAX_NUM_CTX, MemoryBudgetPreset,
+    AgentMode, ApprovalPolicy, ConnectionProfile, MAX_NUM_CTX, MIN_NUM_CTX, MemoryBudgetPreset,
     MemorySavePolicy, PrivacyShieldMode, ProfileKind, ReasoningEffort, SecretString, ThemeMode,
     ToastLevel, UiCommand,
 };
@@ -10,8 +10,8 @@ use uuid::Uuid;
 use crate::app::{NcxAgentApp, SettingsTab};
 use crate::icons::{Icon, icon_button, paint_icon};
 use crate::theme::{
-    hairline_divider, pill_badge, segmented_control, selectable_option_card, sidebar_nav_row,
-    status_dot,
+    BTN_HEIGHT_MD, BTN_HEIGHT_SM, ButtonTone, format_tokens_short, hairline_divider, pill_badge,
+    segmented_control, selectable_option_card, sidebar_nav_row, status_dot, styled_button,
 };
 
 struct SettingsNavEntry {
@@ -166,27 +166,20 @@ pub fn show_about_popup(app: &mut NcxAgentApp, ctx: &egui::Context) {
 
             // Footer Actions
             ui.horizontal(|ui| {
-                let details_btn = egui::Button::new(
-                    RichText::new("Diagnostics & Details")
-                        .size(12.0)
-                        .color(p.text_secondary),
-                )
-                .fill(p.bg_elevated)
-                .stroke(Stroke::new(1.0, p.border_subtle))
-                .corner_radius(CornerRadius::same(7));
+                let details_btn = styled_button(
+                    &p,
+                    "Diagnostics & Details",
+                    ButtonTone::Secondary,
+                    148.0,
+                    BTN_HEIGHT_MD,
+                );
                 if ui.add(details_btn).clicked() {
                     open_full_about = true;
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let close_btn = egui::Button::new(
-                        RichText::new("Close")
-                            .size(12.0)
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(p.accent)
-                    .corner_radius(CornerRadius::same(7));
+                    let close_btn =
+                        styled_button(&p, "Close", ButtonTone::Primary, 96.0, BTN_HEIGHT_MD);
                     if ui.add(close_btn).clicked() {
                         close_requested = true;
                     }
@@ -692,7 +685,16 @@ fn render_general_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut boo
             },
             |ui| {
                 if is_cloud {
-                    if ui.button("Check Now").clicked() {
+                    if ui
+                        .add(styled_button(
+                            &p,
+                            "Check Now",
+                            ButtonTone::Secondary,
+                            96.0,
+                            BTN_HEIGHT_MD,
+                        ))
+                        .clicked()
+                    {
                         app.send(UiCommand::CheckForUpdates);
                     }
                     if segmented_control(
@@ -830,35 +832,33 @@ fn render_connection_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut 
                 .color(p.text_primary),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let test_btn = egui::Button::new(
-                RichText::new(if app.testing_connection {
+            let test_btn = styled_button(
+                &p,
+                if app.testing_connection {
                     "Testing..."
                 } else {
                     "Test Connection"
-                })
-                .size(12.0)
-                .strong()
-                .color(Color32::WHITE),
-            )
-            .fill(p.accent)
-            .corner_radius(CornerRadius::same(7));
+                },
+                ButtonTone::Primary,
+                128.0,
+                BTN_HEIGHT_MD,
+            );
             if ui.add(test_btn).clicked() && !app.testing_connection {
                 app.testing_connection = true;
                 app.send(UiCommand::TestConnection);
             }
 
-            let add_btn = egui::Button::new(
-                RichText::new(if app.show_add_profile_form {
+            let add_btn = styled_button(
+                &p,
+                if app.show_add_profile_form {
                     "Close Form"
                 } else {
                     "+ New Profile"
-                })
-                .size(12.0)
-                .color(p.text_primary),
-            )
-            .fill(p.bg_elevated)
-            .stroke(Stroke::new(1.0, p.border_subtle))
-            .corner_radius(CornerRadius::same(7));
+                },
+                ButtonTone::Secondary,
+                128.0,
+                BTN_HEIGHT_MD,
+            );
             if ui.add(add_btn).clicked() {
                 app.show_add_profile_form = !app.show_add_profile_form;
             }
@@ -947,14 +947,8 @@ fn render_connection_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut 
                     egui::TextEdit::singleline(&mut app.new_profile_url)
                         .desired_width((ui.available_width() - 135.0).max(160.0)),
                 );
-                let create_btn = egui::Button::new(
-                    RichText::new("Create")
-                        .size(12.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(p.accent)
-                .corner_radius(CornerRadius::same(7));
+                let create_btn =
+                    styled_button(&p, "Create", ButtonTone::Primary, 88.0, BTN_HEIGHT_MD);
                 if ui.add(create_btn).clicked() && !app.new_profile_name.trim().is_empty() {
                     let id = Uuid::new_v4();
                     let kind = if app.new_profile_is_on_prem {
@@ -1004,10 +998,7 @@ fn render_connection_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut 
             |ui| {
                 if app.config.profiles.len() > 1 {
                     let del_btn =
-                        egui::Button::new(RichText::new("Delete").size(12.0).color(p.danger))
-                            .fill(p.bg_elevated)
-                            .stroke(Stroke::new(1.0, p.border_subtle))
-                            .corner_radius(CornerRadius::same(7));
+                        styled_button(&p, "Delete", ButtonTone::Danger, 78.0, BTN_HEIGHT_SM);
                     if ui.add(del_btn).clicked() {
                         let del_id = app.config.active_profile_id;
                         app.config.profiles.retain(|pr| pr.id != del_id);
@@ -1123,11 +1114,29 @@ fn render_connection_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut 
                                     .to_owned()
                             }),
                         |ui| {
-                            if custom_ca_pem_path.is_some() && ui.button("Clear").clicked() {
+                            if custom_ca_pem_path.is_some()
+                                && ui
+                                    .add(styled_button(
+                                        &p,
+                                        "Clear",
+                                        ButtonTone::Secondary,
+                                        96.0,
+                                        BTN_HEIGHT_SM,
+                                    ))
+                                    .clicked()
+                            {
                                 *custom_ca_pem_path = None;
                                 *config_dirty = true;
                             }
-                            if ui.button("Select PEM...").clicked()
+                            if ui
+                                .add(styled_button(
+                                    &p,
+                                    "Select PEM...",
+                                    ButtonTone::Secondary,
+                                    108.0,
+                                    BTN_HEIGHT_SM,
+                                ))
+                                .clicked()
                                 && let Some(file) = rfd::FileDialog::new()
                                     .add_filter("PEM Certificate", &["pem", "crt", "cer"])
                                     .pick_file()
@@ -1234,21 +1243,20 @@ fn render_connection_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let input_w =
-                (ui.available_width() - if app.has_api_key { 215.0 } else { 125.0 }).max(180.0);
+                (ui.available_width() - if app.has_api_key { 236.0 } else { 126.0 }).max(180.0);
             ui.add(
                 egui::TextEdit::singleline(&mut app.api_key_input)
                     .password(true)
                     .hint_text("sk-mf-... or sk-ncx-... (never written to config.json)")
                     .desired_width(input_w),
             );
-            let save_btn = egui::Button::new(
-                RichText::new("Save to Vault")
-                    .size(12.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            )
-            .fill(p.accent)
-            .corner_radius(CornerRadius::same(7));
+            let save_btn = styled_button(
+                &p,
+                "Save to Vault",
+                ButtonTone::Primary,
+                108.0,
+                BTN_HEIGHT_MD,
+            );
             if ui.add(save_btn).clicked() && !app.api_key_input.trim().is_empty() {
                 let key = SecretString::new(std::mem::take(&mut app.api_key_input));
                 app.send(UiCommand::SetProfileApiKey {
@@ -1257,10 +1265,7 @@ fn render_connection_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut 
                 });
             }
             if app.has_api_key {
-                let rm_btn = egui::Button::new(RichText::new("Remove").size(12.0).color(p.danger))
-                    .fill(p.bg_elevated)
-                    .stroke(Stroke::new(1.0, p.border_subtle))
-                    .corner_radius(CornerRadius::same(7));
+                let rm_btn = styled_button(&p, "Remove", ButtonTone::Danger, 108.0, BTN_HEIGHT_MD);
                 if ui.add(rm_btn).clicked() {
                     app.send(UiCommand::ClearProfileApiKey(active_id));
                 }
@@ -1353,54 +1358,116 @@ fn render_models_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool
         hairline_divider(ui, &p);
         ui.add_space(10.0);
 
-        setting_row(
-            ui,
-            &p,
-            "Context Window (num_ctx)",
-            "Requested token window allocated on the NCX worker (4K up to 1M tokens for long-context models).",
-            |ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        for (val, label) in [
-                            (16_384u32, "16K"),
-                            (65_536, "64K"),
-                            (131_072, "128K"),
-                            (262_144, "256K"),
-                            (MAX_NUM_CTX, "1M"),
-                        ] {
-                            let active = app.config.inference.num_ctx == val;
-                            let btn = egui::Button::new(RichText::new(label).size(11.0).color(
-                                if active {
-                                    Color32::WHITE
-                                } else {
-                                    p.text_secondary
-                                },
-                            ))
+        let active_model_info = app
+            .active_model()
+            .map(|m| (m.display_name().to_owned(), m.effective_context_window()));
+        let active_max_ctx = active_model_info
+            .as_ref()
+            .and_then(|(_, limit)| *limit)
+            .map(|c| c.clamp(MIN_NUM_CTX, MAX_NUM_CTX))
+            .unwrap_or(MAX_NUM_CTX);
+        let ctx_desc = match &active_model_info {
+            Some((name, Some(limit))) => format!(
+                "Requested token window on the NCX worker (max {} for {name}). Automatically clamped when switching to smaller models.",
+                format_tokens_short(*limit as u64)
+            ),
+            _ => "Requested token window allocated on the NCX worker (up to 1M tokens for long-context models).".to_owned(),
+        };
+        let slider_min = if active_max_ctx > 4096 {
+            4096
+        } else {
+            MIN_NUM_CTX.min(active_max_ctx)
+        };
+
+        setting_row(ui, &p, "Context Window (num_ctx)", &ctx_desc, |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for (val, label) in [
+                        (16_384u32, "16K"),
+                        (65_536, "64K"),
+                        (131_072, "128K"),
+                        (262_144, "256K"),
+                        (MAX_NUM_CTX, "1M"),
+                    ] {
+                        let allowed = val <= active_max_ctx;
+                        let active = app.config.inference.num_ctx == val && allowed;
+                        let btn =
+                            egui::Button::new(RichText::new(label).size(11.5).color(if active {
+                                Color32::WHITE
+                            } else if allowed {
+                                p.text_secondary
+                            } else {
+                                p.text_muted
+                            }))
                             .fill(if active { p.accent } else { p.bg_elevated })
                             .stroke(Stroke::new(1.0, p.border_subtle))
-                            .corner_radius(CornerRadius::same(6));
-                            if ui.add(btn).clicked() {
-                                app.config.inference.num_ctx = val;
-                                *config_dirty = true;
-                            }
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(egui::vec2(46.0, BTN_HEIGHT_SM));
+                        let resp = ui.add_enabled(allowed, btn);
+                        if !allowed {
+                            resp.on_disabled_hover_text(format!(
+                                "Exceeds active model max context window ({} tokens)",
+                                format_tokens_short(active_max_ctx as u64)
+                            ));
+                        } else if resp.clicked() {
+                            app.config.inference.num_ctx = val;
+                            *config_dirty = true;
                         }
-                    });
+                    }
+                    let at_max = app.config.inference.num_ctx == active_max_ctx;
+                    let max_btn =
+                        egui::Button::new(RichText::new("Max").size(11.5).color(if at_max {
+                            Color32::WHITE
+                        } else {
+                            p.accent
+                        }))
+                        .fill(if at_max { p.accent } else { p.accent_card_bg })
+                        .stroke(Stroke::new(1.0, p.accent_card_border))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(egui::vec2(46.0, BTN_HEIGHT_SM));
+                    if ui
+                        .add(max_btn)
+                        .on_hover_text(format!(
+                            "Set to active model maximum ({} tokens)",
+                            format_tokens_short(active_max_ctx as u64)
+                        ))
+                        .clicked()
+                    {
+                        app.config.inference.num_ctx = active_max_ctx;
+                        *config_dirty = true;
+                    }
+                });
+                if active_max_ctx > slider_min {
+                    let step = if active_max_ctx >= 16_384 {
+                        4096.0
+                    } else {
+                        512.0
+                    };
                     if ui
                         .add(
                             egui::Slider::new(
                                 &mut app.config.inference.num_ctx,
-                                4096..=MAX_NUM_CTX,
+                                slider_min..=active_max_ctx,
                             )
                             .logarithmic(true)
-                            .step_by(4096.0),
+                            .step_by(step),
                         )
                         .changed()
                     {
+                        app.config.inference.num_ctx =
+                            app.config.inference.num_ctx.min(active_max_ctx);
                         *config_dirty = true;
                     }
-                });
-            },
-        );
+                } else {
+                    ui.label(
+                        RichText::new(format!("Fixed at {active_max_ctx} tokens for active model"))
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                }
+            });
+        });
 
         ui.add_space(10.0);
         hairline_divider(ui, &p);
@@ -1815,7 +1882,15 @@ fn render_security_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bo
             "Export Local Conversations",
             "Save all local conversations to portable JSON or readable Markdown.",
             |ui| {
-                if ui.button("Export Markdown...").clicked()
+                if ui
+                    .add(styled_button(
+                        &p,
+                        "Export Markdown...",
+                        ButtonTone::Secondary,
+                        136.0,
+                        BTN_HEIGHT_MD,
+                    ))
+                    .clicked()
                     && let Some(dest) = rfd::FileDialog::new()
                         .set_file_name("ncx-conversations.md")
                         .add_filter("Markdown", &["md"])
@@ -1826,7 +1901,15 @@ fn render_security_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bo
                         markdown: true,
                     });
                 }
-                if ui.button("Export JSON...").clicked()
+                if ui
+                    .add(styled_button(
+                        &p,
+                        "Export JSON...",
+                        ButtonTone::Secondary,
+                        136.0,
+                        BTN_HEIGHT_MD,
+                    ))
+                    .clicked()
                     && let Some(dest) = rfd::FileDialog::new()
                         .set_file_name("ncx-conversations.json")
                         .add_filter("JSON", &["json"])
@@ -1849,30 +1932,37 @@ fn render_security_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bo
             "Permanently deletes all local conversation history, persistent memories, and diagnostic logs (OS vault keys remain intact).",
             |ui| {
                 if app.confirm_wipe_local_data {
-                    if ui.button("Cancel").clicked() {
+                    if ui
+                        .add(styled_button(
+                            &p,
+                            "Cancel",
+                            ButtonTone::Secondary,
+                            112.0,
+                            BTN_HEIGHT_MD,
+                        ))
+                        .clicked()
+                    {
                         app.confirm_wipe_local_data = false;
                     }
-                    let confirm = egui::Button::new(
-                        RichText::new("Confirm Wipe")
-                            .size(12.0)
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(p.danger)
-                    .corner_radius(CornerRadius::same(7));
+                    let confirm = styled_button(
+                        &p,
+                        "Confirm Wipe",
+                        ButtonTone::DangerSolid,
+                        112.0,
+                        BTN_HEIGHT_MD,
+                    );
                     if ui.add(confirm).clicked() {
                         app.confirm_wipe_local_data = false;
                         app.send(UiCommand::WipeLocalData);
                     }
                 } else {
-                    let wipe_btn = egui::Button::new(
-                        RichText::new("Wipe History & Logs")
-                            .size(12.0)
-                            .color(p.danger),
-                    )
-                    .fill(p.bg_elevated)
-                    .stroke(Stroke::new(1.0, p.border_subtle))
-                    .corner_radius(CornerRadius::same(7));
+                    let wipe_btn = styled_button(
+                        &p,
+                        "Wipe History & Logs",
+                        ButtonTone::Danger,
+                        152.0,
+                        BTN_HEIGHT_MD,
+                    );
                     if ui.add(wipe_btn).clicked() {
                         app.confirm_wipe_local_data = true;
                     }
@@ -1965,7 +2055,16 @@ fn render_appearance_tab(
             "UI Zoom Scale",
             "Scale typography and spacing between 85% and 150% for visual comfort.",
             |ui| {
-                if ui.button("100%").clicked() {
+                if ui
+                    .add(styled_button(
+                        &p,
+                        "100%",
+                        ButtonTone::Secondary,
+                        56.0,
+                        BTN_HEIGHT_SM,
+                    ))
+                    .clicked()
+                {
                     app.config.ui_scale = 1.0;
                     crate::theme::apply_accessibility(
                         ctx,
@@ -2094,14 +2193,13 @@ fn render_about_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let btn = egui::Button::new(
-                    RichText::new("Copy Diagnostics")
-                        .size(12.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(p.accent)
-                .corner_radius(CornerRadius::same(7));
+                let btn = styled_button(
+                    &p,
+                    "Copy Diagnostics",
+                    ButtonTone::Primary,
+                    136.0,
+                    BTN_HEIGHT_MD,
+                );
                 if ui.add(btn).clicked() {
                     let bundle = ncx_core::build_redacted_diagnostics_bundle(
                         app.status_snap.profile_name.as_ref(),

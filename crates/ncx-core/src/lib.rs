@@ -28,9 +28,9 @@ pub use agent::{
 };
 pub use config::{
     AgentMode, AppConfig, ApprovalPolicy, CURRENT_SCHEMA_VERSION, ConnectionProfile,
-    InferenceDefaults, MAX_NUM_CTX, McpServerConfig, McpTransportConfig, MemoryBudgetPreset,
-    MemoryConfig, MemorySavePolicy, ModelSortOrder, PrivacyShieldMode, ProfileKind,
-    ReasoningEffort, ThemeMode,
+    InferenceDefaults, MAX_NUM_CTX, MIN_NUM_CTX, McpServerConfig, McpTransportConfig,
+    MemoryBudgetPreset, MemoryConfig, MemorySavePolicy, ModelSortOrder, PrivacyShieldMode,
+    ProfileKind, ReasoningEffort, ThemeMode,
 };
 pub use crypto::{
     ENVELOPE_ALG_V1, ENVELOPE_VERSION_V1, EncryptedEnvelope, LOCAL_MASTER_KEY_VAULT_ACCOUNT,
@@ -55,7 +55,17 @@ pub use ncx::{
     ResponseMeta, StatsMetricsResponse, TlsPqStatus, TokenUsage, ToolCall, ToolDefinition,
     UsageQuery, UsageReport, compare_models, ensure_pq_tls_provider, sort_models,
 };
-pub use ncx_sandbox::{SandboxKind, SandboxStatus, active_sandbox_status};
+pub use ncx_sandbox::{
+    SandboxKind, SandboxStatus, SingleInstanceGuard, SingleInstanceOutcome, active_sandbox_status,
+};
+
+/// Acquires NCX-Agent's OS-level single-instance lock for the current user session.
+pub fn acquire_single_instance() -> std::io::Result<SingleInstanceOutcome> {
+    let lock_dir = dirs::config_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("ncx-agent");
+    SingleInstanceGuard::acquire(&lock_dir)
+}
 pub use runtime::{
     ConnectionStatusSnapshot, CoreEvent, NcxRuntime, QueuedPrompt, ToastLevel, UiCommand,
 };

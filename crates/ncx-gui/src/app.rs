@@ -478,14 +478,21 @@ impl NcxAgentApp {
         }
     }
 
-    pub fn active_context_budget(&self) -> ncx_core::ContextBudget {
-        let model_ctx = self
-            .config
+    pub fn active_model(&self) -> Option<&ModelInfo> {
+        self.config
             .selected_model_id
             .as_ref()
             .and_then(|id| self.models.iter().find(|m| &m.id == id))
             .or_else(|| self.models.first())
-            .and_then(|m| m.effective_context_window());
+    }
+
+    pub fn active_model_max_ctx(&self) -> Option<u32> {
+        self.active_model()
+            .and_then(|m| m.effective_context_window())
+    }
+
+    pub fn active_context_budget(&self) -> ncx_core::ContextBudget {
+        let model_ctx = self.active_model_max_ctx();
         let active_skills = self
             .skills
             .iter()

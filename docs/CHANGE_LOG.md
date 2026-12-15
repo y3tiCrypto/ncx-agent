@@ -8,7 +8,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.1.1` enhancements.
+- Post-`1.1.2` enhancements.
+
+---
+
+## [1.1.2] - 2026-12-15
+
+Patch release adding single-instance enforcement, automatic context-window clamping on model changes, and unified button sizing and padding across every screen.
+
+### Added
+- **Single-Instance Application Lock (`crates/ncx-sandbox/src/lib.rs`, `ncx-core`, `ncx-gui/src/main.rs`)**:
+  - Enforces a single running NCX-Agent instance per user session without stale lock files (`Local\` Win32 named mutex on Windows; `0o600` kernel `File::try_lock` on macOS & Linux — both automatically released by the OS on exit or crash).
+  - Launching a second copy on Windows restores and brings the existing NCX-Agent window to the foreground before exiting cleanly.
+- **Automatic Context-Window Clamping on Model Switch (`crates/ncx-core/src/config.rs`, `runtime.rs`, `ncx-gui/src/views/{chat,settings,inspector}.rs`)**:
+  - Switching to a model with a smaller maximum context window (via the Model Picker, `/model`, live catalog refresh, or request dispatch) automatically lowers `num_ctx` to that model's exact maximum CTX and displays a clear notification toast.
+  - **Settings → Models & Inference** dynamically caps the Context Window slider to the active model's maximum CTX, disables oversized preset buttons with explanatory tooltips, and adds a one-click **`Max`** button.
+  - **Context Inspector** now displays both the configured window and the active model ceiling (e.g. `262.1K / 262.1K`).
+
+### Fixed
+- **Uniform Button Sizing & Full Button Padding (`crates/ncx-gui/src/theme.rs`, `views/{inspector,memory,skills,mcp,settings,chat,usage}.rs`)**:
+  - Eliminated every zero-padded `ui.small_button` call across Persistent Memory (`Configure in Settings`, `Import JSON`, `Export MD`, `Export JSON`, `Pin`/`Edit`/`Delete`, `Clear ...`) and MCP Servers (`Attach to Chat`, `Use in Chat`).
+  - Introduced shared `styled_button` and `full_width_button` helpers (`30px` standard / `26px` compact heights, `12x6px` comfortable padding, aligned segmented-control height) and made stacked Context Inspector buttons (`Refresh NCX Models`, `Compact Conversation`, `NCX Connection Settings`) and paired action buttons across all views share uniform sizes.
 
 ---
 
@@ -385,7 +405,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.2...HEAD
+[1.1.2]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.10...v1.1.0
 [1.0.10]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.0.9...v1.0.10

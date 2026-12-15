@@ -286,7 +286,7 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> ThemePalette {
         style.visuals = visuals;
         style.url_in_tooltip = true;
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.button_padding = egui::vec2(10.0, 6.0);
+        style.spacing.button_padding = egui::vec2(12.0, 6.0);
         style.spacing.window_margin = Margin::same(14);
         style
             .text_styles
@@ -306,6 +306,86 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> ThemePalette {
     });
 
     p
+}
+
+/// Standard comfortable height for primary/secondary action buttons.
+pub const BTN_HEIGHT_MD: f32 = 30.0;
+/// Compact height for dense inline table/row action buttons (retains full horizontal & vertical padding).
+pub const BTN_HEIGHT_SM: f32 = 26.0;
+
+/// Semantic visual styles for uniformly sized, padded Antigravity-inspired buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonTone {
+    Primary,
+    Secondary,
+    Subtle,
+    Danger,
+    DangerSolid,
+    WarningSolid,
+    AccentSoft,
+}
+
+/// Consistently padded button with uniform height (`min_height`) and optional shared `min_width`
+/// so adjacent and stacked buttons align cleanly with zero cramped text.
+pub fn styled_button<'a>(
+    p: &ThemePalette,
+    label: impl Into<String>,
+    tone: ButtonTone,
+    min_width: f32,
+    min_height: f32,
+) -> egui::Button<'a> {
+    let font_size = if min_height <= BTN_HEIGHT_SM {
+        12.0
+    } else {
+        12.5
+    };
+    let mut text = RichText::new(label.into()).size(font_size);
+    let (fill, stroke) = match tone {
+        ButtonTone::Primary => {
+            text = text.strong().color(Color32::WHITE);
+            (p.accent, Stroke::NONE)
+        }
+        ButtonTone::Secondary => {
+            text = text.color(p.text_primary);
+            (p.bg_elevated, Stroke::new(1.0, p.border_subtle))
+        }
+        ButtonTone::Subtle => {
+            text = text.color(p.text_primary);
+            (p.bg_active_row, Stroke::new(1.0, p.border_subtle))
+        }
+        ButtonTone::Danger => {
+            text = text.color(p.danger);
+            (p.bg_elevated, Stroke::new(1.0, p.border_subtle))
+        }
+        ButtonTone::DangerSolid => {
+            text = text.strong().color(Color32::WHITE);
+            (p.danger, Stroke::NONE)
+        }
+        ButtonTone::WarningSolid => {
+            text = text.strong().color(Color32::WHITE);
+            (p.warning, Stroke::NONE)
+        }
+        ButtonTone::AccentSoft => {
+            text = text.color(p.accent);
+            (p.accent_card_bg, Stroke::new(1.0, p.accent_card_border))
+        }
+    };
+
+    egui::Button::new(text)
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(7))
+        .min_size(egui::vec2(min_width, min_height))
+}
+
+/// Full-width uniform action button for stacked vertical panels (e.g. Context Inspector).
+pub fn full_width_button<'a>(
+    ui: &Ui,
+    p: &ThemePalette,
+    label: impl Into<String>,
+    tone: ButtonTone,
+) -> egui::Button<'a> {
+    styled_button(p, label, tone, ui.available_width(), 32.0)
 }
 
 /// Full-width uniform Antigravity card container — always expands cleanly to `available_width`.
@@ -404,6 +484,7 @@ pub fn segmented_control<T: Copy + PartialEq>(
             let is_rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
                 let mut draw_opt = |opt_val: T, label: &str| {
                     let active = *value == opt_val;
                     let btn = egui::Button::new(RichText::new(label).size(12.0).color(if active {
@@ -421,7 +502,8 @@ pub fn segmented_control<T: Copy + PartialEq>(
                     } else {
                         Stroke::NONE
                     })
-                    .corner_radius(CornerRadius::same(6));
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(egui::vec2(0.0, 22.0));
                     if ui.add(btn).clicked() && !active {
                         *value = opt_val;
                         changed = true;

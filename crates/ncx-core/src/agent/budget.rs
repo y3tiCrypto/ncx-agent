@@ -91,7 +91,7 @@ pub fn estimate_conversation_budget_with_memory(
     }
 
     let estimated_tokens = (chars / 4).saturating_add(image_tokens);
-    let configured = configured_num_ctx.max(2048);
+    let configured = configured_num_ctx.max(crate::config::MIN_NUM_CTX);
     let effective_limit = match model_context_window {
         Some(model_ctx) if model_ctx > 0 => model_ctx.min(configured) as u64,
         _ => configured as u64,

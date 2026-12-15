@@ -10,6 +10,8 @@ use crate::error::{NcxError, Result};
 
 /// Current configuration & storage schema version for forward-compatible upgrades.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+/// Minimum supported context window (`512` tokens — accommodates compact / media models).
+pub const MIN_NUM_CTX: u32 = 512;
 /// Maximum supported context window (`1M` tokens — supports 1M CTX models like Qwen 4 35B).
 pub const MAX_NUM_CTX: u32 = 1_048_576;
 
@@ -622,12 +624,27 @@ impl AppConfig {
         };
         self.inference.temperature = self.inference.temperature.clamp(0.0, 2.0);
         self.inference.top_p = self.inference.top_p.clamp(0.01, 1.0);
-        self.inference.num_ctx = self.inference.num_ctx.clamp(2048, MAX_NUM_CTX);
+        self.inference.num_ctx = self.inference.num_ctx.clamp(MIN_NUM_CTX, MAX_NUM_CTX);
         self.inference.max_tokens = self.inference.max_tokens.clamp(64, 65_536);
         self.inference.max_agent_steps = self.inference.max_agent_steps.clamp(1, 50);
         self.inference.command_timeout_secs = self.inference.command_timeout_secs.clamp(5, 300);
         if self.memory.embedding_model.trim().is_empty() {
             self.memory.embedding_model = default_embedding_model();
+        }
+    }
+
+    /// Clamps `inference.num_ctx` down to the active model's maximum context window when the
+    /// currently configured window exceeds what the model supports.
+    ///
+    /// Returns `Some((previous_ctx, clamped_ctx))` when an adjustment occurred.
+    pub fn clamp_num_ctx_to_model(&mut self, model_max_ctx: Option<u32>) -> Option<(u32, u32)> {
+        let cap = model_max_ctx?.clamp(MIN_NUM_CTX, MAX_NUM_CTX);
+        if self.inference.num_ctx > cap {
+            let old = self.inference.num_ctx;
+            self.inference.num_ctx = cap;
+            Some((old, cap))
+        } else {
+            None
         }
     }
 }
@@ -739,5 +756,34 @@ mod tests {
         }"#;
         let parsed: ConnectionProfile = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.raw_base_url(), "https://192.168.1.50:8443/v1");
+    }
+
+    #[test]
+    fn clamp_num_ctx_to_model_reduces_only_when_exceeding_model_limit() {
+        let mut cfg = AppConfig::default();
+        cfg.inference.num_ctx = MAX_NUM_CTX;
+
+        // Switching to a 262K model clamps 1M -> 262K.
+        assert_eq!(
+            cfg.clamp_num_ctx_to_model(Some(262_144)),
+            Some((MAX_NUM_CTX, 262_144))
+        );
+        assert_eq!(cfg.inference.num_ctx, 262_144);
+
+        // Switching back to a 1M model preserves the user's 262K without blowing it up.
+        assert_eq!(cfg.clamp_num_ctx_to_model(Some(MAX_NUM_CTX)), None);
+        assert_eq!(cfg.inference.num_ctx, 262_144);
+
+        // Switching to a compact 1024-ctx model clamps down cleanly and sanitize() preserves it.
+        assert_eq!(
+            cfg.clamp_num_ctx_to_model(Some(1024)),
+            Some((262_144, 1024))
+        );
+        cfg.sanitize();
+        assert_eq!(cfg.inference.num_ctx, 1024);
+
+        // Unknown model CTX does not alter user preference.
+        assert_eq!(cfg.clamp_num_ctx_to_model(None), None);
+        assert_eq!(cfg.inference.num_ctx, 1024);
     }
 }

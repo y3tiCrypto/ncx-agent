@@ -528,6 +528,7 @@ impl BackendActor {
         match ev {
             InternalEvent::ModelsRefreshed(res) => match res {
                 Ok(models) => {
+                    let mut config_changed = false;
                     if self.config.selected_model_id.is_none()
                         && let Some(first_chat) = models
                             .iter()
@@ -535,11 +536,38 @@ impl BackendActor {
                             .or_else(|| models.first())
                     {
                         self.config.selected_model_id = Some(Arc::clone(&first_chat.id));
+                        config_changed = true;
+                    }
+                    let mut clamped_notice: Option<(String, u32, u32)> = None;
+                    if let Some(active_id) = self.config.selected_model_id.as_ref()
+                        && let Some(active_model) = models.iter().find(|m| &m.id == active_id)
+                        && let Some((old_ctx, new_ctx)) = self
+                            .config
+                            .clamp_num_ctx_to_model(active_model.effective_context_window())
+                    {
+                        config_changed = true;
+                        clamped_notice =
+                            Some((active_model.display_name().to_owned(), old_ctx, new_ctx));
+                    }
+                    if config_changed {
                         self.save_config_async().await;
                         self.bridge
                             .emit_async(CoreEvent::ConfigUpdated {
                                 config: Box::new(self.config.clone()),
                                 has_api_key: self.has_api_key,
+                            })
+                            .await;
+                    }
+                    if let Some((model_name, old_ctx, new_ctx)) = clamped_notice {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Info,
+                                message: format!(
+                                    "Context window adjusted from {} to {} to match {} max CTX.",
+                                    format_ctx_label(old_ctx),
+                                    format_ctx_label(new_ctx),
+                                    model_name
+                                ),
                             })
                             .await;
                     }
@@ -674,6 +702,11 @@ impl BackendActor {
             UiCommand::SaveConfig(cfg) => {
                 let mut cfg = *cfg;
                 cfg.sanitize();
+                if let Some(active_id) = cfg.selected_model_id.as_ref()
+                    && let Some(model) = self.models.iter().find(|m| &m.id == active_id)
+                {
+                    cfg.clamp_num_ctx_to_model(model.effective_context_window());
+                }
                 let workspace_changed = self.config.workspace_path != cfg.workspace_path;
                 let encrypt_changed =
                     self.config.encrypt_local_conversations != cfg.encrypt_local_conversations;
@@ -1799,12 +1832,9 @@ impl BackendActor {
             .or_else(|| self.models.first().map(|m| Arc::clone(&m.id)))
             .unwrap_or_else(|| Arc::from("Qwen/Qwen4-35B-A3B"));
 
-        let supports_system_role = self
-            .models
-            .iter()
-            .find(|m| m.id == model_id)
-            .map(|m| m.supports_system_role)
-            .unwrap_or(true);
+        let active_model = self.models.iter().find(|m| m.id == model_id);
+        let supports_system_role = active_model.map(|m| m.supports_system_role).unwrap_or(true);
+        let active_model_max_ctx = active_model.and_then(|m| m.effective_context_window());
 
         self.active_conversation
             .push_user_with_attachments(trimmed.clone(), attachments);
@@ -1892,13 +1922,21 @@ impl BackendActor {
             RecalledMemoryBundle::default()
         };
 
+        let mut effective_inference = self.config.inference.clone();
+        if let Some(cap) = active_model_max_ctx {
+            let safe_cap = cap.clamp(crate::config::MIN_NUM_CTX, crate::config::MAX_NUM_CTX);
+            if effective_inference.num_ctx > safe_cap {
+                effective_inference.num_ctx = safe_cap;
+            }
+        }
+
         let turn_cfg = AgentTurnConfig {
             profile_id: self.config.active_profile_id,
             model_id: Arc::clone(&model_id),
             supports_system_role,
             agent_mode: self.config.agent_mode,
             approval_policy: self.config.approval_policy,
-            inference: self.config.inference.clone(),
+            inference: effective_inference,
             workspace_path: self.config.workspace_path.clone(),
             loaded_skills,
             memory_config: self.config.memory.clone(),
@@ -2091,7 +2129,11 @@ impl BackendActor {
                     m.id.to_ascii_lowercase().contains(&q)
                         || m.display_name().to_ascii_lowercase().contains(&q)
                 }) {
-                    self.config.selected_model_id = Some(Arc::clone(&found.id));
+                    let found_id = Arc::clone(&found.id);
+                    let found_name = found.display_name().to_owned();
+                    let found_max_ctx = found.effective_context_window();
+                    self.config.selected_model_id = Some(found_id);
+                    let clamped = self.config.clamp_num_ctx_to_model(found_max_ctx);
                     self.save_config_async().await;
                     self.bridge
                         .emit_async(CoreEvent::ConfigUpdated {
@@ -2099,10 +2141,18 @@ impl BackendActor {
                             has_api_key: self.has_api_key,
                         })
                         .await;
+                    let msg = match clamped {
+                        Some((old_ctx, new_ctx)) => format!(
+                            "Switched active model to {found_name} (context window clamped {} → {}).",
+                            format_ctx_label(old_ctx),
+                            format_ctx_label(new_ctx),
+                        ),
+                        None => format!("Switched active model to {found_name}."),
+                    };
                     self.bridge
                         .emit_async(CoreEvent::Toast {
                             level: ToastLevel::Success,
-                            message: format!("Switched active model to {}.", found.display_name()),
+                            message: msg,
                         })
                         .await;
                 } else {
@@ -2626,6 +2676,16 @@ impl BackendActor {
             let _ = storage.write_json(&idx_path, &summaries);
         })
         .await;
+    }
+}
+
+fn format_ctx_label(ctx: u32) -> String {
+    if ctx >= 1_000_000 {
+        format!("{:.2}M", ctx as f64 / 1_000_000.0)
+    } else if ctx >= 1_000 {
+        format!("{}K", ctx / 1_000)
+    } else {
+        ctx.to_string()
     }
 }
 

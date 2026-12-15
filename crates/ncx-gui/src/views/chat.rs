@@ -4,7 +4,7 @@ use std::time::Instant;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::{
     AgentMode, ApprovalDecision, ConversationTurn, ModelSortOrder, ReasoningEffort, RiskLevel,
-    ToolStatus, UiCommand, compare_models,
+    ToastLevel, ToolStatus, UiCommand, compare_models,
 };
 use uuid::Uuid;
 
@@ -12,8 +12,8 @@ use crate::app::{ActiveTab, NcxAgentApp, SettingsTab};
 use crate::highlight::render_rich_markdown;
 use crate::icons::{Icon, draw_icon_in_rect, icon_button, paint_icon};
 use crate::theme::{
-    format_ctx_short, format_tokens_short, hairline_divider, pill_badge, render_diff_block,
-    segmented_control, status_dot,
+    BTN_HEIGHT_MD, BTN_HEIGHT_SM, ButtonTone, format_ctx_short, format_tokens_short,
+    hairline_divider, pill_badge, render_diff_block, segmented_control, status_dot, styled_button,
 };
 
 const CHAT_MAX_WIDTH: f32 = 780.0;
@@ -154,11 +154,13 @@ fn render_empty_hero(
                             .color(p.text_secondary),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let btn = egui::Button::new(
-                                RichText::new("Configure").size(12.0).color(p.text_primary),
-                            )
-                            .fill(p.bg_active_row)
-                            .corner_radius(CornerRadius::same(7));
+                            let btn = styled_button(
+                                &p,
+                                "Configure",
+                                ButtonTone::Subtle,
+                                96.0,
+                                BTN_HEIGHT_MD,
+                            );
                             if ui.add(btn).clicked() {
                                 *open_conn_settings = true;
                             }
@@ -180,7 +182,8 @@ fn render_empty_hero(
                 )
                 .fill(p.bg_surface)
                 .stroke(Stroke::new(1.0, p.border_subtle))
-                .corner_radius(CornerRadius::same(18));
+                .corner_radius(CornerRadius::same(18))
+                .min_size(egui::vec2(0.0, 32.0));
                 if ui.add(chip).clicked() {
                     *starter_prompt = Some(prompt.to_owned());
                 }
@@ -234,18 +237,26 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                                 );
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
-                                    let save_btn = egui::Button::new(
-                                        RichText::new("Save & Fork")
-                                            .size(12.0)
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(p.accent)
-                                    .corner_radius(CornerRadius::same(7));
+                                    let save_btn = styled_button(
+                                        &p,
+                                        "Save & Fork",
+                                        ButtonTone::Primary,
+                                        102.0,
+                                        BTN_HEIGHT_SM,
+                                    );
                                     if ui.add(save_btn).clicked() && !draft.trim().is_empty() {
                                         commit_fork = Some((turn_idx, draft.clone()));
                                     }
-                                    if ui.button("Cancel").clicked() {
+                                    if ui
+                                        .add(styled_button(
+                                            &p,
+                                            "Cancel",
+                                            ButtonTone::Secondary,
+                                            102.0,
+                                            BTN_HEIGHT_SM,
+                                        ))
+                                        .clicked()
+                                    {
                                         cancel_edit = true;
                                     }
                                 });
@@ -366,14 +377,13 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if is_running_cmd {
-                                            let stop = egui::Button::new(
-                                                RichText::new("Stop")
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(p.danger)
-                                            .corner_radius(CornerRadius::same(6));
+                                            let stop = styled_button(
+                                                &p,
+                                                "Stop",
+                                                ButtonTone::DangerSolid,
+                                                64.0,
+                                                BTN_HEIGHT_SM,
+                                            );
                                             if ui.add(stop).clicked() {
                                                 cancel_running_cmd = true;
                                             }
@@ -514,18 +524,13 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let rev_btn = egui::Button::new(
-                                            RichText::new(if review_open {
-                                                "Hide Diffs"
-                                            } else {
-                                                "Review"
-                                            })
-                                            .size(11.5)
-                                            .color(p.text_primary),
-                                        )
-                                        .fill(p.bg_elevated)
-                                        .stroke(Stroke::new(1.0, p.border_subtle))
-                                        .corner_radius(CornerRadius::same(6));
+                                        let rev_btn = styled_button(
+                                            &p,
+                                            if review_open { "Hide Diffs" } else { "Review" },
+                                            ButtonTone::Secondary,
+                                            82.0,
+                                            BTN_HEIGHT_SM,
+                                        );
                                         if ui.add(rev_btn).clicked() {
                                             toggle_review_id = Some(a.id);
                                         }
@@ -853,14 +858,13 @@ fn render_pending_approval_card(app: &mut NcxAgentApp, ui: &mut Ui) {
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let approve_btn = egui::Button::new(
-                    RichText::new("Approve Once")
-                        .size(12.5)
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(p.accent)
-                .corner_radius(CornerRadius::same(8));
+                let approve_btn = styled_button(
+                    &p,
+                    "Approve Once",
+                    ButtonTone::Primary,
+                    120.0,
+                    BTN_HEIGHT_MD,
+                );
                 if ui.add(approve_btn).clicked() {
                     app.pending_approvals.remove(0);
                     app.send(UiCommand::ResolveApproval {
@@ -870,14 +874,13 @@ fn render_pending_approval_card(app: &mut NcxAgentApp, ui: &mut Ui) {
                 }
 
                 if req.risk != RiskLevel::HighRisk && req.tool_name != "run_command" {
-                    let sess_btn = egui::Button::new(
-                        RichText::new("Allow for Session")
-                            .size(12.5)
-                            .color(p.text_primary),
-                    )
-                    .fill(p.bg_elevated)
-                    .stroke(Stroke::new(1.0, p.border_subtle))
-                    .corner_radius(CornerRadius::same(8));
+                    let sess_btn = styled_button(
+                        &p,
+                        "Allow for Session",
+                        ButtonTone::Secondary,
+                        120.0,
+                        BTN_HEIGHT_MD,
+                    );
                     if ui.add(sess_btn).clicked() {
                         app.pending_approvals.remove(0);
                         app.send(UiCommand::ResolveApproval {
@@ -888,10 +891,7 @@ fn render_pending_approval_card(app: &mut NcxAgentApp, ui: &mut Ui) {
                 }
 
                 let reject_btn =
-                    egui::Button::new(RichText::new("Reject").size(12.5).color(p.danger))
-                        .fill(p.bg_elevated)
-                        .stroke(Stroke::new(1.0, p.border_subtle))
-                        .corner_radius(CornerRadius::same(8));
+                    styled_button(&p, "Reject", ButtonTone::Danger, 120.0, BTN_HEIGHT_MD);
                 if ui.add(reject_btn).clicked() {
                     app.pending_approvals.remove(0);
                     app.send(UiCommand::ResolveApproval {
@@ -993,15 +993,13 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let compact_btn = egui::Button::new(
-                                        RichText::new("Compact")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(p.text_primary),
-                                    )
-                                    .fill(p.bg_elevated)
-                                    .stroke(Stroke::new(1.0, p.border_subtle))
-                                    .corner_radius(CornerRadius::same(6));
+                                    let compact_btn = styled_button(
+                                        &p,
+                                        "Compact",
+                                        ButtonTone::Secondary,
+                                        80.0,
+                                        BTN_HEIGHT_SM,
+                                    );
                                     if ui.add(compact_btn).clicked() {
                                         app.send(UiCommand::CompactConversation);
                                     }
@@ -1530,7 +1528,16 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
                             );
                         });
                     });
-                if ui.button("Refresh").clicked() {
+                if ui
+                    .add(styled_button(
+                        &p,
+                        "Refresh",
+                        ButtonTone::Secondary,
+                        84.0,
+                        BTN_HEIGHT_MD,
+                    ))
+                    .clicked()
+                {
                     trigger_refresh = true;
                 }
             });
@@ -1722,7 +1729,24 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
         app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
     }
     if let Some(model_id) = chosen_model {
+        let chosen_meta = app
+            .models
+            .iter()
+            .find(|m| m.id == model_id)
+            .map(|m| (m.display_name().to_owned(), m.effective_context_window()));
         app.config.selected_model_id = Some(model_id);
+        if let Some((model_name, model_ctx)) = chosen_meta
+            && let Some((old_ctx, new_ctx)) = app.config.clamp_num_ctx_to_model(model_ctx)
+        {
+            app.push_toast(
+                ToastLevel::Info,
+                format!(
+                    "Context window adjusted from {} to {} (max for {model_name}).",
+                    format_tokens_short(old_ctx as u64),
+                    format_tokens_short(new_ctx as u64),
+                ),
+            );
+        }
         app.show_model_picker = false;
         app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
     }

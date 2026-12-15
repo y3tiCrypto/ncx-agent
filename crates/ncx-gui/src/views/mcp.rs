@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
+use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::{
     McpServerConfig, McpServerState, McpTransportConfig, SecretString, ToastLevel, UiCommand,
     ncx_official_mcp_preset,
@@ -8,7 +8,10 @@ use ncx_core::{
 
 use crate::app::{NcxAgentApp, parse_env_lines};
 use crate::icons::{Icon, paint_icon};
-use crate::theme::{full_width_card, hairline_divider, pill_badge, segmented_control, status_dot};
+use crate::theme::{
+    BTN_HEIGHT_MD, BTN_HEIGHT_SM, ButtonTone, full_width_card, hairline_divider, pill_badge,
+    segmented_control, status_dot, styled_button,
+};
 
 const PAGE_MAX_WIDTH: f32 = 960.0;
 
@@ -59,30 +62,28 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                         });
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let add_btn = egui::Button::new(
-                                RichText::new(if app.new_mcp.open {
+                            let add_btn = styled_button(
+                                &p,
+                                if app.new_mcp.open {
                                     "Close Form"
                                 } else {
                                     "+ Add Server"
-                                })
-                                .size(12.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                            )
-                            .fill(p.accent)
-                            .corner_radius(CornerRadius::same(7));
+                                },
+                                ButtonTone::Primary,
+                                136.0,
+                                BTN_HEIGHT_MD,
+                            );
                             if ui.add(add_btn).clicked() {
                                 app.new_mcp.open = !app.new_mcp.open;
                             }
 
-                            let preset_btn = egui::Button::new(
-                                RichText::new("+ NCX MCP Preset")
-                                    .size(12.0)
-                                    .color(p.text_primary),
-                            )
-                            .fill(p.bg_elevated)
-                            .stroke(Stroke::new(1.0, p.border_subtle))
-                            .corner_radius(CornerRadius::same(7));
+                            let preset_btn = styled_button(
+                                &p,
+                                "+ NCX MCP Preset",
+                                ButtonTone::Secondary,
+                                136.0,
+                                BTN_HEIGHT_MD,
+                            );
                             if ui.add(preset_btn).clicked() {
                                 let base = app.status_snap.endpoint_url.to_string();
                                 let mut list: Vec<McpServerConfig> =
@@ -210,14 +211,13 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
 
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
-                                let save_btn = egui::Button::new(
-                                    RichText::new("Save Server")
-                                        .size(12.0)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(p.accent)
-                                .corner_radius(CornerRadius::same(7));
+                                let save_btn = styled_button(
+                                    &p,
+                                    "Save Server",
+                                    ButtonTone::Primary,
+                                    112.0,
+                                    BTN_HEIGHT_MD,
+                                );
                                 if ui.add(save_btn).clicked() && !app.new_mcp.name.trim().is_empty()
                                 {
                                     let transport = if app.new_mcp.is_http {
@@ -263,7 +263,16 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                     app.send(UiCommand::SaveMcpServers(list));
                                     app.new_mcp = Default::default();
                                 }
-                                if ui.button("Cancel").clicked() {
+                                if ui
+                                    .add(styled_button(
+                                        &p,
+                                        "Cancel",
+                                        ButtonTone::Secondary,
+                                        112.0,
+                                        BTN_HEIGHT_MD,
+                                    ))
+                                    .clicked()
+                                {
                                     app.new_mcp.open = false;
                                 }
                             });
@@ -295,22 +304,21 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                     .desired_width(165.0),
                             );
                             ui.label(RichText::new("Secret").size(12.0).color(p.text_secondary));
-                            let extra_btn_w = if app.has_api_key { 148.0 } else { 0.0 };
-                            let sec_w = (ui.available_width() - 140.0 - extra_btn_w).max(120.0);
+                            let btn_reserve = if app.has_api_key { 316.0 } else { 160.0 };
+                            let sec_w = (ui.available_width() - btn_reserve).max(120.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut app.mcp_vault_secret_input)
                                     .password(true)
                                     .hint_text("Stored only in OS Keychain")
                                     .desired_width(sec_w),
                             );
-                            let store_btn = egui::Button::new(
-                                RichText::new("Store in Vault")
-                                    .size(12.0)
-                                    .color(p.text_primary),
-                            )
-                            .fill(p.bg_elevated)
-                            .stroke(Stroke::new(1.0, p.border_subtle))
-                            .corner_radius(CornerRadius::same(7));
+                            let store_btn = styled_button(
+                                &p,
+                                "Store in Vault",
+                                ButtonTone::Secondary,
+                                144.0,
+                                BTN_HEIGHT_MD,
+                            );
                             if ui.add(store_btn).clicked()
                                 && !app.mcp_vault_name_input.trim().is_empty()
                                 && !app.mcp_vault_secret_input.trim().is_empty()
@@ -324,14 +332,13 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                 });
                             }
                             if app.has_api_key {
-                                let use_key_btn = egui::Button::new(
-                                    RichText::new("Use Active NCX Key")
-                                        .size(12.0)
-                                        .color(p.accent),
-                                )
-                                .fill(p.accent_card_bg)
-                                .stroke(Stroke::new(1.0, p.border_subtle))
-                                .corner_radius(CornerRadius::same(7));
+                                let use_key_btn = styled_button(
+                                    &p,
+                                    "Use Active NCX Key",
+                                    ButtonTone::AccentSoft,
+                                    144.0,
+                                    BTN_HEIGHT_MD,
+                                );
                                 if ui
                                     .add(use_key_btn)
                                     .on_hover_text(
@@ -413,44 +420,50 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            let rm_btn = egui::Button::new(
-                                                RichText::new("Remove")
-                                                    .size(12.0)
-                                                    .color(p.danger),
-                                            )
-                                            .fill(p.bg_elevated)
-                                            .stroke(Stroke::new(1.0, p.border_subtle))
-                                            .corner_radius(CornerRadius::same(7));
+                                            let rm_btn = styled_button(
+                                                &p,
+                                                "Remove",
+                                                ButtonTone::Danger,
+                                                96.0,
+                                                BTN_HEIGHT_SM,
+                                            );
                                             if ui.add(rm_btn).clicked() {
                                                 remove_name = Some(snap.config.name.clone());
                                             }
 
                                             if matches!(snap.state, McpServerState::Connected) {
-                                                if ui.button("Disconnect").clicked() {
+                                                if ui
+                                                    .add(styled_button(
+                                                        &p,
+                                                        "Disconnect",
+                                                        ButtonTone::Secondary,
+                                                        96.0,
+                                                        BTN_HEIGHT_SM,
+                                                    ))
+                                                    .clicked()
+                                                {
                                                     disconnect_name =
                                                         Some(snap.config.name.clone());
                                                 }
                                             } else if snap.config.trusted {
-                                                let btn = egui::Button::new(
-                                                    RichText::new("Connect")
-                                                        .size(12.0)
-                                                        .strong()
-                                                        .color(Color32::WHITE),
-                                                )
-                                                .fill(p.accent)
-                                                .corner_radius(CornerRadius::same(7));
+                                                let btn = styled_button(
+                                                    &p,
+                                                    "Connect",
+                                                    ButtonTone::Primary,
+                                                    96.0,
+                                                    BTN_HEIGHT_SM,
+                                                );
                                                 if ui.add(btn).clicked() {
                                                     connect_name = Some(snap.config.name.clone());
                                                 }
                                             } else {
-                                                let btn = egui::Button::new(
-                                                    RichText::new("Trust Server")
-                                                        .size(12.0)
-                                                        .strong()
-                                                        .color(Color32::WHITE),
-                                                )
-                                                .fill(p.warning)
-                                                .corner_radius(CornerRadius::same(7));
+                                                let btn = styled_button(
+                                                    &p,
+                                                    "Trust Server",
+                                                    ButtonTone::WarningSolid,
+                                                    96.0,
+                                                    BTN_HEIGHT_SM,
+                                                );
                                                 if ui.add(btn).clicked() {
                                                     let mut next = all_configs.clone();
                                                     next[idx].trusted = true;
@@ -521,18 +534,17 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                                         .size(12.0)
                                                         .color(p.text_secondary),
                                                     );
-                                                    let install_btn = egui::Button::new(
-                                                        RichText::new(if app.installing_ncx_mcp {
+                                                    let install_btn = styled_button(
+                                                        &p,
+                                                        if app.installing_ncx_mcp {
                                                             "Installing ncx-sdk..."
                                                         } else {
                                                             "Install ncx-sdk"
-                                                        })
-                                                        .size(12.0)
-                                                        .strong()
-                                                        .color(Color32::WHITE),
-                                                    )
-                                                    .fill(p.accent)
-                                                    .corner_radius(CornerRadius::same(7));
+                                                        },
+                                                        ButtonTone::Primary,
+                                                        136.0,
+                                                        BTN_HEIGHT_SM,
+                                                    );
                                                     if ui
                                                         .add_enabled(
                                                             !app.installing_ncx_mcp,
@@ -542,27 +554,25 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                                     {
                                                         trigger_install_ncx_sdk = true;
                                                     }
-                                                    let copy_btn = egui::Button::new(
-                                                        RichText::new("Copy pip command")
-                                                            .size(12.0)
-                                                            .color(p.text_primary),
-                                                    )
-                                                    .fill(p.bg_elevated)
-                                                    .stroke(Stroke::new(1.0, p.border_subtle))
-                                                    .corner_radius(CornerRadius::same(7));
+                                                    let copy_btn = styled_button(
+                                                        &p,
+                                                        "Copy pip command",
+                                                        ButtonTone::Secondary,
+                                                        136.0,
+                                                        BTN_HEIGHT_SM,
+                                                    );
                                                     if ui.add(copy_btn).clicked() {
                                                         copy_pip_cmd = true;
                                                     }
                                                 }
                                                 if err_missing_vault && app.has_api_key {
-                                                    let key_btn = egui::Button::new(
-                                                        RichText::new("Use Active NCX Key")
-                                                            .size(12.0)
-                                                            .strong()
-                                                            .color(Color32::WHITE),
-                                                    )
-                                                    .fill(p.accent)
-                                                    .corner_radius(CornerRadius::same(7));
+                                                    let key_btn = styled_button(
+                                                        &p,
+                                                        "Use Active NCX Key",
+                                                        ButtonTone::Primary,
+                                                        136.0,
+                                                        BTN_HEIGHT_SM,
+                                                    );
                                                     if ui.add(key_btn).clicked() {
                                                         copy_active_key_account =
                                                             Some("mcp_ncx_api_key".to_owned());
@@ -632,7 +642,16 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                                         .size(11.5)
                                                         .color(p.accent),
                                                 );
-                                                if ui.small_button("Attach to Chat").clicked() {
+                                                if ui
+                                                    .add(styled_button(
+                                                        &p,
+                                                        "Attach to Chat",
+                                                        ButtonTone::Secondary,
+                                                        108.0,
+                                                        BTN_HEIGHT_SM,
+                                                    ))
+                                                    .clicked()
+                                                {
                                                     attach_resource = Some((
                                                         snap.config.name.clone(),
                                                         r.uri.clone(),
@@ -663,7 +682,16 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                                         .size(11.5)
                                                         .color(p.success),
                                                 );
-                                                if ui.small_button("Use in Chat").clicked() {
+                                                if ui
+                                                    .add(styled_button(
+                                                        &p,
+                                                        "Use in Chat",
+                                                        ButtonTone::Secondary,
+                                                        108.0,
+                                                        BTN_HEIGHT_SM,
+                                                    ))
+                                                    .clicked()
+                                                {
                                                     invoke_prompt = Some((
                                                         snap.config.name.clone(),
                                                         pr.name.clone(),
