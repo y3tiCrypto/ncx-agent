@@ -13,11 +13,13 @@ use crate::theme::{
 /// Antigravity-style 5-tab right-hand workspace drawer (`Changes`, `Files`, `Swarm`, `Web`, `Context`).
 pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
     let p = app.palette;
+    let panel_w = ui.available_width().max(240.0);
+    ui.set_max_width(panel_w);
     let mut close_panel = false;
 
     // Top 5-Tab Navigation Bar + Close Button
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = 3.0;
         let tabs = [
             (RightPanelTab::Changes, "Changes"),
             (RightPanelTab::Files, "Files"),
@@ -28,7 +30,7 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
         for (tab, label) in tabs {
             let active = app.right_panel_tab == tab;
             let btn =
-                egui::Button::new(RichText::new(label).size(11.5).strong().color(if active {
+                egui::Button::new(RichText::new(label).size(11.0).strong().color(if active {
                     p.text_primary
                 } else {
                     p.text_secondary
@@ -44,7 +46,7 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                     Stroke::NONE
                 })
                 .corner_radius(CornerRadius::same(6))
-                .min_size(egui::vec2(48.0, 26.0));
+                .min_size(egui::vec2(42.0, 26.0));
             if ui.add(btn).clicked() {
                 app.right_panel_tab = tab;
                 if tab == RightPanelTab::Changes && app.workspace_git_diff.is_none() {
@@ -127,6 +129,7 @@ fn render_changes_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
 
     egui::ScrollArea::vertical()
         .id_salt("right_changes_scroll")
+        .max_width(ui.available_width())
         .auto_shrink([false, false])
         .show(ui, |ui| match app.changes_filter {
             ChangesFilter::ActiveTurn => {
@@ -344,13 +347,14 @@ fn render_files_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
+            let search_w = (ui.available_width() - 24.0).max(80.0);
             ui.horizontal(|ui| {
                 paint_icon(ui, Icon::Search, 12.0, p.text_muted);
                 ui.add(
                     egui::TextEdit::singleline(&mut app.files_panel_search)
                         .hint_text("Filter files...")
                         .frame(Frame::NONE)
-                        .desired_width(ui.available_width()),
+                        .desired_width(search_w),
                 );
             });
         });
@@ -376,6 +380,7 @@ fn render_files_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
 
     egui::ScrollArea::vertical()
         .id_salt("right_files_scroll")
+        .max_width(ui.available_width())
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if candidate_files.is_empty() {
@@ -393,33 +398,34 @@ fn render_files_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                     "Files created or modified by NCX appear here automatically. Click any file to inspect its syntax-highlighted preview.",
                 );
             } else {
+                let row_w = (ui.available_width() - 4.0).max(120.0);
                 for rel in &candidate_files {
                     let selected = app
                         .file_preview
                         .as_ref()
                         .is_some_and(|(cur, _)| cur == rel);
-                    ui.horizontal(|ui| {
-                        let row_btn = egui::Button::new(
-                            RichText::new(rel)
-                                .monospace()
-                                .size(11.5)
-                                .color(if selected {
-                                    p.accent
-                                } else {
-                                    p.text_primary
-                                }),
-                        )
-                        .fill(if selected {
-                            p.bg_elevated
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(5));
-                        if ui.add(row_btn).clicked() {
-                            select_file = Some(rel.clone());
-                        }
-                    });
+                    let row_btn = egui::Button::new(
+                        RichText::new(rel)
+                            .monospace()
+                            .size(11.5)
+                            .color(if selected {
+                                p.accent
+                            } else {
+                                p.text_primary
+                            }),
+                    )
+                    .truncate()
+                    .fill(if selected {
+                        p.bg_elevated
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(egui::vec2(row_w, 24.0));
+                    if ui.add_sized([row_w, 24.0], row_btn).on_hover_text(rel).clicked() {
+                        select_file = Some(rel.clone());
+                    }
                 }
             }
 
@@ -429,13 +435,17 @@ fn render_files_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                 hairline_divider(ui, &p);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(rel_path)
-                            .monospace()
-                            .strong()
-                            .size(11.5)
-                            .color(p.accent),
-                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(rel_path)
+                                .monospace()
+                                .strong()
+                                .size(11.5)
+                                .color(p.accent),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(rel_path);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(styled_button(
@@ -484,8 +494,8 @@ fn render_files_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                             ui,
                             &mut cache,
                             &p,
+                            rel_path.as_str(),
                             &fenced,
-                            &format!("file_prev_{rel_path}"),
                             None,
                             &mut block_copy,
                         );
@@ -526,6 +536,7 @@ fn render_swarm_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
 
     egui::ScrollArea::vertical()
         .id_salt("right_swarm_scroll")
+        .max_width(ui.available_width())
         .auto_shrink([false, false])
         .show(ui, |ui| {
             // Live Swarm Session Monitor (Coordinator + Workers + Shared @mention Board)
@@ -821,7 +832,7 @@ fn render_swarm_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                 if snap.status.is_active() {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 56.0).max(120.0);
+                        let w = (ui.available_width() - 72.0).max(80.0);
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut app.swarm_board_input)
                                 .hint_text("@coordinator or @worker steer...")
@@ -901,7 +912,7 @@ fn render_swarm_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                         egui::TextEdit::multiline(&mut app.swarm_goal_draft)
                             .hint_text("Describe a multi-file goal to run with /swarm...")
                             .desired_rows(3)
-                            .desired_width(ui.available_width()),
+                            .desired_width((ui.available_width() - 16.0).max(100.0)),
                     );
                     ui.add_space(6.0);
                     let swarm_busy = app
@@ -1016,7 +1027,7 @@ fn render_web_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                 navigate_to = Some(u);
             }
         }
-        let go_w = (ui.available_width() - 48.0).max(110.0);
+        let go_w = (ui.available_width() - 64.0).max(80.0);
         let resp = ui.add(
             egui::TextEdit::singleline(&mut app.web_panel.url_input)
                 .hint_text("https://nucomputex.com")
@@ -1060,6 +1071,7 @@ fn render_web_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
 
     egui::ScrollArea::vertical()
         .id_salt("right_web_scroll")
+        .max_width(ui.available_width())
         .auto_shrink([false, false])
         .show(ui, |ui| match &app.web_panel.current {
             None => {
@@ -1175,15 +1187,18 @@ fn render_web_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                     )
                     .id_salt(("web_links", &page.url))
                     .show(ui, |ui| {
-                        for link in &page.links {
-                            if ui
-                                .link(RichText::new(&link.text).size(11.5).color(p.accent))
-                                .on_hover_text(&link.url)
-                                .clicked()
-                            {
-                                navigate_to = Some(link.url.clone());
+                        ui.scope(|ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            for link in &page.links {
+                                if ui
+                                    .link(RichText::new(&link.text).size(11.5).color(p.accent))
+                                    .on_hover_text(&link.url)
+                                    .clicked()
+                                {
+                                    navigate_to = Some(link.url.clone());
+                                }
                             }
-                        }
+                        });
                     });
                 }
 
@@ -1196,19 +1211,23 @@ fn render_web_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
                             .size(11.0)
                             .color(p.text_muted),
                     );
-                    for hist_url in app.web_panel.history.iter().rev().take(8) {
-                        if ui
-                            .link(
-                                RichText::new(hist_url)
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(p.text_secondary),
-                            )
-                            .clicked()
-                        {
-                            navigate_to = Some(hist_url.clone());
+                    ui.scope(|ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        for hist_url in app.web_panel.history.iter().rev().take(8) {
+                            if ui
+                                .link(
+                                    RichText::new(hist_url)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(p.text_secondary),
+                                )
+                                .on_hover_text(hist_url)
+                                .clicked()
+                            {
+                                navigate_to = Some(hist_url.clone());
+                            }
                         }
-                    }
+                    });
                 }
             }
         });
@@ -1237,6 +1256,7 @@ fn render_web_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
 
 fn render_context_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
     let p = app.palette;
+    let panel_w = ui.available_width().max(200.0);
     let mut toggle_job: Option<(Uuid, bool)> = None;
     let mut run_job_now: Option<Uuid> = None;
     let mut delete_job: Option<Uuid> = None;
@@ -1244,151 +1264,181 @@ fn render_context_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
 
     egui::ScrollArea::vertical()
         .id_salt("right_context_scroll")
+        .max_width(panel_w)
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.set_max_width(panel_w);
             crate::views::inspector::show_body(app, ui);
 
-            ui.add_space(14.0);
-            hairline_divider(ui, &p);
             ui.add_space(10.0);
 
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Scheduled Automations ({})",
-                        app.scheduled_jobs.len()
-                    ))
-                    .size(11.5)
-                    .strong()
-                    .color(p.text_muted),
-                );
-            });
-            ui.add_space(6.0);
+            // Compact Collapsible Scheduled Automations Card (collapsed when empty so Context stays sleek)
+            Frame::NONE
+                .fill(p.bg_surface)
+                .stroke(Stroke::new(1.0, p.border_subtle))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    let card_inner_w = (panel_w - 22.0).max(160.0);
+                    ui.set_width(card_inner_w);
+                    ui.set_max_width(card_inner_w);
 
-            if app.scheduled_jobs.is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "No schedules yet. Use `/schedule 15m <task>` or `/schedule \"*/30 * * * *\" <task>` (runs in read-only safety mode).",
-                        )
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!(
+                            "Scheduled Automations ({})",
+                            app.scheduled_jobs.len()
+                        ))
                         .size(11.5)
+                        .strong()
                         .color(p.text_muted),
                     )
-                    .wrap(),
-                );
-            } else {
-                for job in &app.scheduled_jobs {
-                    Frame::NONE
-                        .fill(p.bg_surface)
-                        .stroke(Stroke::new(1.0, p.border_subtle))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.set_width((ui.available_width() - 16.0).max(150.0));
-                            ui.horizontal(|ui| {
-                                status_dot(
-                                    ui,
-                                    if job.paused { p.text_muted } else { p.success },
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&job.name)
-                                            .size(12.0)
-                                            .strong()
-                                            .color(p.text_primary),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                pill_badge(
-                                    ui,
-                                    &job.schedule.display_label(),
-                                    p.bg_elevated,
-                                    p.accent,
-                                );
-                                ui.label(
-                                    RichText::new(format!("{} run(s)", job.run_count))
-                                        .size(10.5)
-                                        .color(p.text_muted),
-                                );
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(styled_button(
-                                        &p,
-                                        if job.paused { "Resume" } else { "Pause" },
-                                        ButtonTone::Secondary,
-                                        62.0,
-                                        24.0,
-                                    ))
-                                    .clicked()
-                                {
-                                    toggle_job = Some((job.id, !job.paused));
-                                }
-                                if ui
-                                    .add(styled_button(
-                                        &p,
-                                        "Run Now",
-                                        ButtonTone::AccentSoft,
-                                        66.0,
-                                        24.0,
-                                    ))
-                                    .clicked()
-                                {
-                                    run_job_now = Some(job.id);
-                                }
-                                if ui
-                                    .add(styled_button(
-                                        &p,
-                                        "Delete",
-                                        ButtonTone::Danger,
-                                        56.0,
-                                        24.0,
-                                    ))
-                                    .clicked()
-                                {
-                                    delete_job = Some(job.id);
-                                }
-                            });
-                        });
-                    ui.add_space(6.0);
-                }
-            }
+                    .id_salt("context_scheduled_automations")
+                    .default_open(!app.scheduled_jobs.is_empty())
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        let inner_w = ui.available_width().min(card_inner_w).max(140.0);
+                        ui.set_max_width(inner_w);
 
-            // Quick Inline Schedule Creator
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.new_schedule_spec)
-                        .hint_text("15m or */30 * * * *")
-                        .desired_width(116.0),
-                );
-                let prompt_w = (ui.available_width() - 52.0).max(90.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.new_schedule_prompt)
-                        .hint_text("Instruction...")
-                        .desired_width(prompt_w),
-                );
-                if ui
-                    .add(styled_button(
-                        &p,
-                        "+ Add",
-                        ButtonTone::Primary,
-                        46.0,
-                        BTN_HEIGHT_SM,
-                    ))
-                    .clicked()
-                    && !app.new_schedule_spec.trim().is_empty()
-                    && !app.new_schedule_prompt.trim().is_empty()
-                {
-                    create_job = Some((
-                        app.new_schedule_spec.trim().to_owned(),
-                        app.new_schedule_prompt.trim().to_owned(),
-                    ));
-                }
-            });
+                        if app.scheduled_jobs.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "No schedules yet. Use /schedule 15m <task> (read-only).",
+                                    )
+                                    .size(11.0)
+                                    .color(p.text_muted),
+                                )
+                                .wrap(),
+                            );
+                        } else {
+                            for job in &app.scheduled_jobs {
+                                Frame::NONE
+                                    .fill(p.bg_elevated)
+                                    .stroke(Stroke::new(1.0, p.border_subtle))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        let job_w = (inner_w - 18.0).max(120.0);
+                                        ui.set_width(job_w);
+                                        ui.set_max_width(job_w);
+                                        ui.horizontal(|ui| {
+                                            status_dot(
+                                                ui,
+                                                if job.paused { p.text_muted } else { p.success },
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&job.name)
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            pill_badge(
+                                                ui,
+                                                &job.schedule.display_label(),
+                                                p.bg_surface,
+                                                p.accent,
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("{} run(s)", job.run_count))
+                                                    .size(10.5)
+                                                    .color(p.text_muted),
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui
+                                                .add(styled_button(
+                                                    &p,
+                                                    if job.paused { "Resume" } else { "Pause" },
+                                                    ButtonTone::Secondary,
+                                                    58.0,
+                                                    24.0,
+                                                ))
+                                                .clicked()
+                                            {
+                                                toggle_job = Some((job.id, !job.paused));
+                                            }
+                                            if ui
+                                                .add(styled_button(
+                                                    &p,
+                                                    "Run Now",
+                                                    ButtonTone::AccentSoft,
+                                                    62.0,
+                                                    24.0,
+                                                ))
+                                                .clicked()
+                                            {
+                                                run_job_now = Some(job.id);
+                                            }
+                                            if ui
+                                                .add(styled_button(
+                                                    &p,
+                                                    "Delete",
+                                                    ButtonTone::Danger,
+                                                    52.0,
+                                                    24.0,
+                                                ))
+                                                .clicked()
+                                            {
+                                                delete_job = Some(job.id);
+                                            }
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        }
+
+                        // Compact 2-Row Stacked Schedule Creator (never forces SidePanel wider)
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let spec_w = (inner_w - 72.0).max(80.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut app.new_schedule_spec)
+                                    .hint_text("15m or */30 * * * *")
+                                    .desired_width(spec_w),
+                            );
+                            if ui
+                                .add(styled_button(
+                                    &p,
+                                    "+ Add",
+                                    ButtonTone::Primary,
+                                    48.0,
+                                    BTN_HEIGHT_SM,
+                                ))
+                                .clicked()
+                                && !app.new_schedule_spec.trim().is_empty()
+                                && !app.new_schedule_prompt.trim().is_empty()
+                            {
+                                create_job = Some((
+                                    app.new_schedule_spec.trim().to_owned(),
+                                    app.new_schedule_prompt.trim().to_owned(),
+                                ));
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let prompt_w = (inner_w - 16.0).max(80.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut app.new_schedule_prompt)
+                                .hint_text("Task instruction (read-only)...")
+                                .desired_width(prompt_w),
+                        );
+                        if resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && !app.new_schedule_spec.trim().is_empty()
+                            && !app.new_schedule_prompt.trim().is_empty()
+                        {
+                            create_job = Some((
+                                app.new_schedule_spec.trim().to_owned(),
+                                app.new_schedule_prompt.trim().to_owned(),
+                            ));
+                        }
+                    });
+                });
         });
 
     if let Some((id, paused)) = toggle_job {
@@ -1508,6 +1558,100 @@ mod tests {
                 },
             );
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn right_panel_never_auto_expands_across_all_five_tabs() {
+        let ctx = egui::Context::default();
+        let mut app = NcxAgentApp::new_for_test(&ctx);
+        app.config.workspace_path = Some(PathBuf::from("workspace").join("demo-repo"));
+        app.active_conversation.record_touched_file(
+            "crates/ncx-core/src/very/deeply/nested/workspace/module_file_name.rs",
+        );
+        app.scheduled_jobs.push(
+            ncx_core::ScheduledJob::from_spec(
+                "*/30 * * * *",
+                "Inspect repository health and summarize any lint warnings",
+                jiff::Timestamp::now(),
+            )
+            .expect("valid cron schedule"),
+        );
+        app.web_panel.history = vec![
+            "https://nucomputex.com/documentation/very/long/reference/path/that/must/truncate/cleanly".to_owned(),
+            "https://ncx.one/api-docs".to_owned(),
+        ];
+        app.web_panel.current = Some(Ok(ncx_core::WebPageSnapshot {
+            url: "https://ncx.one/api-docs".to_owned(),
+            status: 200,
+            content_type: "text/html".to_owned(),
+            title: Some("NCX API Documentation".to_owned()),
+            description: Some("Unified AI compute inference & storage API.".to_owned()),
+            body: "Detailed reference content.".to_owned(),
+            links: vec![ncx_core::WebPageLink {
+                text: "A very long navigation link title that must truncate instead of widening the side panel".to_owned(),
+                url: "https://ncx.one/models".to_owned(),
+            }],
+            fetched_utc: "2026-12-16T00:00:00Z".to_owned(),
+        }));
+        app.swarm_snapshot = Some(ncx_core::SwarmSnapshot {
+            run_id: Uuid::new_v4(),
+            title: "Build & Review".to_owned(),
+            goal: "Implement module".to_owned(),
+            status: SwarmRunStatus::Running,
+            max_concurrent_workers: 4,
+            spend_cap_usd: 1.0,
+            total_tokens: 1200,
+            total_cost_usd: 0.012,
+            workers: vec![],
+            board: vec![],
+            final_report: None,
+        });
+
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        for tab in [
+            RightPanelTab::Context,
+            RightPanelTab::Changes,
+            RightPanelTab::Files,
+            RightPanelTab::Swarm,
+            RightPanelTab::Web,
+            RightPanelTab::Context,
+        ] {
+            app.right_panel_tab = tab;
+            let mut measured_w = 0.0f32;
+            for _frame in 0..10 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let resp = egui::Panel::right("ncx_workspace_panel_v2")
+                            .resizable(true)
+                            .default_size(340.0)
+                            .min_size(300.0)
+                            .max_size(560.0)
+                            .frame(
+                                Frame::NONE
+                                    .fill(app.palette.bg_sidebar)
+                                    .stroke(Stroke::new(1.0, app.palette.border_subtle))
+                                    .inner_margin(Margin::same(12)),
+                            )
+                            .show(ui, |ui| {
+                                show(&mut app, ui);
+                            });
+                        measured_w = resp.response.rect.width();
+                        egui::CentralPanel::default().show(ui, |_ui| {});
+                    },
+                );
+                out.textures_delta.clear();
+            }
+            assert!(
+                measured_w <= 342.0,
+                "Right workspace panel auto-expanded on tab {:?}: width={}px (expected <= 342px)",
+                tab,
+                measured_w
+            );
         }
     }
 }

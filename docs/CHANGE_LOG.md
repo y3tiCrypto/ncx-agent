@@ -8,7 +8,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.4.2` enhancements.
+- Post-`1.4.3` enhancements.
+
+---
+
+## [1.4.3] - 2026-12-16
+
+UI layout polish patch eliminating automatic right-hand workspace panel widening across all 5 tabs and redesigning the **`Context`** tab into a compact, balanced card layout.
+
+### Fixed
+- **Right-Hand Workspace Panel Auto-Expansion (`crates/ncx-gui/src/app.rs`, `views/workspace_panel.rs`)**:
+  - Eliminated the `TextEdit::desired_width` per-frame feedback loop in the **`Context`** (`Scheduled Automations`), **`Swarm`**, **`Web`**, and **`Files`** tabs that caused the right-hand `SidePanel` to automatically stretch to `680px` wide upon switching tabs.
+  - Lowered default right-panel width to a sleek **`340px`** (`300px`–`560px` manual resize range, fresh panel state ID `ncx_workspace_panel_v2` so previously inflated panel widths reset cleanly), clamped every tab's `ScrollArea` and `TextEdit` widths strictly inside the panel bounds, and truncated long file paths / URLs with full hover tooltips.
+  - Fixed a swapped argument order in the **`Files`** tab inline syntax-highlighted preview (`render_rich_markdown`) so clicked files render their full highlighted source cleanly.
+- **Compact `Context` Tab Layout (`crates/ncx-gui/src/views/inspector.rs`, `views/workspace_panel.rs`)**:
+  - Grouped **`Session Usage`** (with top-right session spend and combined `Prompt / Completion`), **`Context Budget`** (with inline `Compact` button when eligible), and **`Runtime`** (with a compact clickable `Files Touched` link straight to the dedicated **`Files`** tab) into clean bordered cards.
+  - Replaced tall stacked full-width action bars with a single compact, uniform-height 2-column row (**`Refresh Models`** + **`Connection`**).
+  - Moved **`Scheduled Automations`** into a tidy collapsible card (collapsed by default when empty) using a clean 2-row stacked schedule creator instead of a wide 3-control horizontal row.
+  - Added a 60-frame headless `egui::Panel::right` width-stability regression test verifying zero auto-expansion across all 5 tabs.
 
 ---
 
@@ -572,7 +589,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.2...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.3...HEAD
+[1.4.3]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.2...v1.4.3
 [1.4.2]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.3.1...v1.4.0

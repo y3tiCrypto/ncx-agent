@@ -378,16 +378,6 @@ pub fn styled_button<'a>(
         .min_size(egui::vec2(min_width, min_height))
 }
 
-/// Full-width uniform action button for stacked vertical panels (e.g. Context Inspector).
-pub fn full_width_button<'a>(
-    ui: &Ui,
-    p: &ThemePalette,
-    label: impl Into<String>,
-    tone: ButtonTone,
-) -> egui::Button<'a> {
-    styled_button(p, label, tone, ui.available_width(), 32.0)
-}
-
 /// Full-width uniform Antigravity card container — always expands cleanly to `available_width`.
 pub fn full_width_card<R>(
     ui: &mut Ui,

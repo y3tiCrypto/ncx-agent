@@ -1475,11 +1475,11 @@ impl eframe::App for NcxAgentApp {
                 .fill(self.palette.bg_sidebar)
                 .stroke(Stroke::new(1.0, self.palette.border_subtle))
                 .inner_margin(Margin::same(12));
-            egui::Panel::right("ncx_workspace_panel")
+            egui::Panel::right("ncx_workspace_panel_v2")
                 .resizable(true)
-                .default_size(400.0)
+                .default_size(340.0)
                 .min_size(300.0)
-                .max_size(680.0)
+                .max_size(560.0)
                 .frame(insp_frame)
                 .show(ui, |ui| {
                     views::workspace_panel::show(self, ui);
