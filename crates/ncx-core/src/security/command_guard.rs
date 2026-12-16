@@ -275,8 +275,29 @@ pub async fn run_sandboxed_command_streaming(
             }
         }
     };
-    let (stdout_bytes, out_trunc) = out_task.await.unwrap_or_default();
-    let (stderr_bytes, err_trunc) = err_task.await.unwrap_or_default();
+    // Bound post-exit pipe drain so detached background grandchildren cannot keep pipes open
+    // indefinitely after the shell exits; if they do, terminate the Job Object / process tree.
+    let mut out_task = out_task;
+    let mut err_task = err_task;
+    let drain_limit = Duration::from_secs(5);
+    let (stdout_bytes, out_trunc) = match tokio::time::timeout(drain_limit, &mut out_task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => (Vec::new(), false),
+        Err(_) => {
+            confinement.terminate_all();
+            out_task.abort();
+            (Vec::new(), true)
+        }
+    };
+    let (stderr_bytes, err_trunc) = match tokio::time::timeout(drain_limit, &mut err_task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => (Vec::new(), false),
+        Err(_) => {
+            confinement.terminate_all();
+            err_task.abort();
+            (Vec::new(), true)
+        }
+    };
     let _ = confinement;
 
     Ok(CommandOutput {
@@ -403,5 +424,36 @@ mod tests {
         let combined = streamed.lock().unwrap().clone();
         assert!(combined.contains("line-one"));
         assert!(combined.contains("line-two"));
+    }
+
+    #[tokio::test]
+    async fn runs_concurrent_commands_without_stdin_deadlock() {
+        let dir = std::env::temp_dir();
+        let make_cmd = |idx: usize| {
+            #[cfg(target_os = "windows")]
+            {
+                format!("Write-Output 'worker-{idx}'")
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                format!("echo worker-{idx}")
+            }
+        };
+        let c0 = make_cmd(0);
+        let c1 = make_cmd(1);
+        let c2 = make_cmd(2);
+        let c3 = make_cmd(3);
+        let cancel = CancellationToken::new();
+        let (r0, r1, r2, r3) = tokio::join!(
+            run_sandboxed_command(&dir, &c0, 60, &cancel),
+            run_sandboxed_command(&dir, &c1, 60, &cancel),
+            run_sandboxed_command(&dir, &c2, 60, &cancel),
+            run_sandboxed_command(&dir, &c3, 60, &cancel),
+        );
+        for (idx, res) in [r0, r1, r2, r3].into_iter().enumerate() {
+            let out = res.expect("concurrent sandboxed command must not deadlock or time out");
+            assert_eq!(out.exit_code, Some(0));
+            assert_eq!(out.stdout.trim(), format!("worker-{idx}"));
+        }
     }
 }

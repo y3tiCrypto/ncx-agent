@@ -8,7 +8,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.4.1` enhancements.
+- Post-`1.4.2` enhancements.
+
+---
+
+## [1.4.2] - 2026-12-15
+
+Reliability patch fixing an intermittent Windows PowerShell 5.1 headless `stdin` deadlock in `run_command` / sandboxed command execution that caused Windows release tests to hit `Timeout(60)`.
+
+### Fixed
+- **Windows PowerShell 5.1 Stdin Deadlock (`crates/ncx-sandbox/src/lib.rs`)**: Added `-NoLogo`, `-InputFormat None`, and `-OutputFormat Text` alongside `-NoProfile -NonInteractive -Command` when spawning `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` under `CREATE_NO_WINDOW` + `Stdio::null()`. Eliminates PowerShell 5.1's known headless stdin-redirection hang both in desktop usage and on Windows CI runners.
+- **Bounded Post-Exit Pipe Drain (`crates/ncx-core/src/security/command_guard.rs`)**: Guarded `stdout`/`stderr` reader draining after child shell exit with a 5-second timeout (terminating lingering grandchildren via Win32 Job Object / process confinement if a background child keeps pipes open), and added concurrent multi-command and Windows PowerShell flag regression tests.
 
 ---
 
@@ -562,7 +572,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.2...HEAD
+[1.4.2]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.3.0...v1.3.1

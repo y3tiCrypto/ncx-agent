@@ -133,7 +133,19 @@ pub fn build_confined_shell_command(workspace_root: &Path, command: &str) -> std
             .join("v1.0")
             .join("powershell.exe");
         let mut cmd = std::process::Command::new(ps_path);
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        // `-InputFormat None` prevents Windows PowerShell 5.1 from blocking indefinitely on
+        // redirected/NUL stdin (`Stdio::null()` + `CREATE_NO_WINDOW`) in headless/GUI processes.
+        cmd.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-InputFormat",
+            "None",
+            "-OutputFormat",
+            "Text",
+            "-Command",
+            command,
+        ]);
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd
     }
@@ -845,5 +857,30 @@ mod tests {
         );
         drop(third);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_shell_command_disables_stdin_and_interactive_prompts() {
+        let dir = std::env::temp_dir();
+        let cmd = build_confined_shell_command(&dir, "Write-Output ok");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-InputFormat",
+                "None",
+                "-OutputFormat",
+                "Text",
+                "-Command",
+                "Write-Output ok",
+            ]
+        );
     }
 }
