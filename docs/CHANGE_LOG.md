@@ -8,7 +8,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.4.4` enhancements.
+- Post-`1.4.5` enhancements.
+
+---
+
+## [1.4.5] - 2026-12-16
+
+Windows shell confinement reliability release resolving intermittent 60-second Windows PowerShell 5.1 (`.NET 4.8` / `conhost.exe`) hangs on headless Windows Server 2025 CI runners and Windows desktops.
+
+### Fixed
+- **Windows Shell Confinement Prefers Trusted PowerShell 7 (`crates/ncx-sandbox/src/lib.rs`, `crates/ncx-core/src/security/command_guard.rs`)**:
+  - Updated `build_confined_shell_command` on Windows to prefer admin-owned `%ProgramFiles%\PowerShell\7\pwsh.exe` when installed (fast .NET Core startup, zero legacy Windows PowerShell 5.1 `.NET 4.8` / `conhost.exe` COM 60s hang, never searches `%PATH%` or user-writable folders), cleanly falling back to `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` when PowerShell 7 is absent.
+  - Added non-secret Windows system environment variables (`OS`, `COMPUTERNAME`, `COMMONPROGRAMFILES`, `COMMONPROGRAMFILES(X86)`, `ALLUSERSPROFILE`, `PUBLIC`) plus `POWERSHELL_TELEMETRY_OPTOUT=1`, `POWERSHELL_UPDATECHECK=Off`, and `DOTNET_CLI_TELEMETRY_OPTOUT=1` so sandboxed Windows shells run strictly offline with zero telemetry or update-check stalls.
 
 ---
 
@@ -606,7 +617,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.4...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.5...HEAD
+[1.4.5]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.4...v1.4.5
 [1.4.4]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.3...v1.4.4
 [1.4.3]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.2...v1.4.3
 [1.4.2]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.1...v1.4.2

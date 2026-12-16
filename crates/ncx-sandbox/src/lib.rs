@@ -114,8 +114,11 @@ pub fn macos_sandbox_exec_path() -> Option<&'static Path> {
 
 /// Builds a platform-confined shell `std::process::Command` ready to wrap in `tokio::process::Command::from`.
 ///
-/// - **Windows**: invokes absolute `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`
-///   without `-ExecutionPolicy Bypass` (paired with `ProcessConfinement::attach_child_pid` for Job Object tree kill).
+/// - **Windows**: prefers trusted admin-owned `%ProgramFiles%\PowerShell\7\pwsh.exe` when installed
+///   (fast .NET Core runtime, avoids legacy Windows PowerShell 5.1 `.NET 4.8` / `conhost.exe` hangs
+///   on headless Windows Server 2025 runners), falling back to absolute
+///   `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` without `-ExecutionPolicy Bypass`
+///   (paired with `ProcessConfinement::attach_child_pid` for Job Object tree kill).
 /// - **macOS**: wraps `/bin/sh -c <command>` inside `/usr/bin/sandbox-exec -p <seatbelt_profile>` when present.
 /// - **Linux**: invokes `/bin/sh -c <command>` with a `pre_exec` hook applying Landlock LSM confinement.
 pub fn build_confined_shell_command(workspace_root: &Path, command: &str) -> std::process::Command {
@@ -124,28 +127,55 @@ pub fn build_confined_shell_command(workspace_root: &Path, command: &str) -> std
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = workspace_root;
-        let system_root = std::env::var_os("SystemRoot")
+
+        // Prefer trusted system-installed PowerShell 7 (`%ProgramFiles%\PowerShell\7\pwsh.exe`).
+        // Never searches `%PATH%` or user-writable directories.
+        let pwsh_path = std::env::var_os("ProgramFiles")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
-        let ps_path = system_root
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe");
-        let mut cmd = std::process::Command::new(ps_path);
-        // `-InputFormat None` prevents Windows PowerShell 5.1 from blocking indefinitely on
-        // redirected/NUL stdin (`Stdio::null()` + `CREATE_NO_WINDOW`) in headless/GUI processes.
-        cmd.args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-InputFormat",
-            "None",
-            "-OutputFormat",
-            "Text",
-            "-Command",
-            command,
-        ]);
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files"))
+            .join("PowerShell")
+            .join("7")
+            .join("pwsh.exe");
+
+        let mut cmd = if pwsh_path.is_file() {
+            let mut c = std::process::Command::new(pwsh_path);
+            // Note: `pwsh` 7 only accepts `Text | XML` for `-InputFormat` and handles `Stdio::null()`
+            // cleanly without Windows PowerShell 5.1's stdin deadlock.
+            c.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-OutputFormat",
+                "Text",
+                "-Command",
+                command,
+            ]);
+            c
+        } else {
+            let system_root = std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+            let ps_path = system_root
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe");
+            let mut c = std::process::Command::new(ps_path);
+            // `-InputFormat None` prevents Windows PowerShell 5.1 from blocking indefinitely on
+            // redirected/NUL stdin (`Stdio::null()` + `CREATE_NO_WINDOW`) in headless/GUI processes.
+            c.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-InputFormat",
+                "None",
+                "-OutputFormat",
+                "Text",
+                "-Command",
+                command,
+            ]);
+            c
+        };
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd
     }
@@ -864,23 +894,43 @@ mod tests {
     fn windows_shell_command_disables_stdin_and_interactive_prompts() {
         let dir = std::env::temp_dir();
         let cmd = build_confined_shell_command(&dir, "Write-Output ok");
+        let prog = cmd.get_program().to_string_lossy().to_ascii_lowercase();
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(
-            args,
-            vec![
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-InputFormat",
-                "None",
-                "-OutputFormat",
-                "Text",
-                "-Command",
-                "Write-Output ok",
-            ]
-        );
+        if prog.ends_with("pwsh.exe") {
+            assert_eq!(
+                args,
+                vec![
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-OutputFormat",
+                    "Text",
+                    "-Command",
+                    "Write-Output ok",
+                ]
+            );
+        } else {
+            assert!(
+                prog.ends_with("powershell.exe"),
+                "unexpected shell program: {prog}"
+            );
+            assert_eq!(
+                args,
+                vec![
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-InputFormat",
+                    "None",
+                    "-OutputFormat",
+                    "Text",
+                    "-Command",
+                    "Write-Output ok",
+                ]
+            );
+        }
     }
 }

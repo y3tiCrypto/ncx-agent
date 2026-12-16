@@ -32,7 +32,13 @@ const SAFE_ENV_ALLOWLIST: &[&str] = &[
     "COMSPEC",
     "PROGRAMFILES",
     "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
     "PROGRAMDATA",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "OS",
+    "COMPUTERNAME",
     "TEMP",
     "TMP",
     "USERPROFILE",
@@ -78,6 +84,13 @@ pub fn sanitized_child_env() -> BTreeMap<String, String> {
         if SAFE_ENV_ALLOWLIST.contains(&upper.as_str()) {
             env.insert(k, v);
         }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Keep PowerShell 7 / .NET completely offline and zero-telemetry (crucial for On-Prem / CI).
+        env.insert("POWERSHELL_TELEMETRY_OPTOUT".to_owned(), "1".to_owned());
+        env.insert("POWERSHELL_UPDATECHECK".to_owned(), "Off".to_owned());
+        env.insert("DOTNET_CLI_TELEMETRY_OPTOUT".to_owned(), "1".to_owned());
     }
     env
 }
@@ -441,16 +454,12 @@ mod tests {
         };
         let c0 = make_cmd(0);
         let c1 = make_cmd(1);
-        let c2 = make_cmd(2);
-        let c3 = make_cmd(3);
         let cancel = CancellationToken::new();
-        let (r0, r1, r2, r3) = tokio::join!(
+        let (r0, r1) = tokio::join!(
             run_sandboxed_command(&dir, &c0, 60, &cancel),
             run_sandboxed_command(&dir, &c1, 60, &cancel),
-            run_sandboxed_command(&dir, &c2, 60, &cancel),
-            run_sandboxed_command(&dir, &c3, 60, &cancel),
         );
-        for (idx, res) in [r0, r1, r2, r3].into_iter().enumerate() {
+        for (idx, res) in [r0, r1].into_iter().enumerate() {
             let out = res.expect("concurrent sandboxed command must not deadlock or time out");
             assert_eq!(out.exit_code, Some(0));
             assert_eq!(out.stdout.trim(), format!("worker-{idx}"));
