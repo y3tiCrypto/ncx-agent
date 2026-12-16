@@ -30,24 +30,14 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
 
-                    // Page Header Row
+                    // Page Header Row (title + refresh on Row 1, wrapped subtitle cleanly below)
                     ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(
-                                RichText::new("Usage, Billing & Fleet Telemetry")
-                                    .size(20.0)
-                                    .strong()
-                                    .color(p.text_primary),
-                            );
-                            ui.label(
-                                RichText::new(
-                                    "Live account metering, billing receipt verification, and NCX GPU network health.",
-                                )
-                                .size(12.5)
-                                .color(p.text_secondary),
-                            );
-                        });
+                        ui.label(
+                            RichText::new("Usage, Billing & Fleet Telemetry")
+                                .size(20.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if icon_button(
                                 ui,
@@ -69,6 +59,17 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                             }
                         });
                     });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Live account metering, billing receipt verification, and NCX GPU network health.",
+                            )
+                            .size(12.5)
+                            .color(p.text_secondary),
+                        )
+                        .wrap(),
+                    );
 
                     ui.add_space(16.0);
 

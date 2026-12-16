@@ -8,7 +8,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.4.3` enhancements.
+- Post-`1.4.4` enhancements.
+
+---
+
+## [1.4.4] - 2026-12-16
+
+Urgent MCP tool-calling fix ensuring connected MCP tools (such as `ncx-compute`'s 27 tools including `ncx_get_bmc_telemetry`) work reliably across all NCX Cloud & On-Prem models (including Qwen 4 / Ollama / vLLM swarm workers), plus page header and MCP Prompts visual polish.
+
+### Fixed
+- **MCP Tool Calling Reliability (`crates/ncx-core/src/mcp/{protocol,manager}.rs`, `agent/harness.rs`, `ncx/client.rs`)**:
+  - **Strict Identifier Sanitization & Unprefixed Alias Resolution**: Sanitized `mcp__<server>__<tool>` identifiers strictly to `[a-z0-9_]` (`mcp__ncx_compute__ncx_get_bmc_telemetry`) for universal OpenAI/vLLM/Qwen/Ollama compatibility, while allowing `McpManager::resolve_tool` to resolve both legacy hyphenated names and unambiguous unprefixed MCP tool names (e.g. `ncx_get_bmc_telemetry` when invoked by MCP prompts like `check-bmc-thermals`) without ever shadowing built-in harness tools (AUDIT-04).
+  - **Deterministic Live `<available_tools>` Catalog & Dual-Mode Invocation**: Assembled tools prior to building the system prompt and appended a compact, deterministically sorted `<available_tools>` catalog + dual-mode invocation protocol so models never falsely report missing MCP tools when a swarm worker drops or fails to render OpenAI `tools` schemas.
+  - **Qwen3.5/Qwen4 XML & JSON Fallback Parser + Universal Result Loop**: Upgraded `parse_fallback_tool_calls` to parse both JSON `<tool_call>` blocks and Qwen native XML `<tool_call><function=NAME><parameter=KEY>VAL</parameter></function></tool_call>` blocks (strictly outside fenced code blocks), strip raw `<tool_call>` tags from displayed output, normalize empty/`null` JSON arguments to `{}` for zero-required-arg tools, and deliver fallback `<tool_output>` turns cleanly even on backends that ignore `role: "tool"`.
+  - **Lenient Streaming & Non-Streaming `tool_calls` Parsing**: Updated `ncx/client.rs` to handle Ollama-style JSON object `function.arguments`, missing parallel `index` fields, and duplicate full-name SSE chunks without dropping tool calls.
+  - Added E2E test `e2e_mcp_tool_calling_supports_catalog_unprefixed_alias_and_qwen_fallback` plus client & harness regression tests.
+- **Page Header Subtitle Overlap & MCP Prompts Alignment (`crates/ncx-gui/src/views/{skills,mcp,memory,usage}.rs`)**:
+  - Separated page titles + right-aligned action buttons (Row 1) from wrapped full-width subtitles (Row 2) across **Skills**, **MCP Servers**, **Persistent Memory**, and **Usage & Stats**, preventing subtitle text from colliding beneath header buttons (verified by `skills_header_subtitle_never_overlaps_action_buttons`).
+  - Aligned **MCP Servers → Exposed Prompts** rows with prompt names and wrapped descriptions on the left and uniformly right-aligned **`Use in Chat`** buttons on the right.
 
 ---
 
@@ -589,7 +606,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.3...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.4...HEAD
+[1.4.4]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.3...v1.4.4
 [1.4.3]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.2...v1.4.3
 [1.4.2]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.0...v1.4.1

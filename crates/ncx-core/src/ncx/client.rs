@@ -940,21 +940,39 @@ where
             }
 
             if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-                for tc in tcs {
-                    let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                for (pos, tc) in tcs.iter().enumerate() {
+                    let idx = tc
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(pos as u64) as usize;
                     let entry = tool_acc.entry(idx).or_default();
-                    if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                    if let Some(id) = tc.get("id").and_then(Value::as_str)
+                        && !id.is_empty()
+                    {
                         entry.id = id.to_owned();
                     }
-                    if let Some(ty) = tc.get("type").and_then(Value::as_str) {
+                    if let Some(ty) = tc.get("type").and_then(Value::as_str)
+                        && !ty.is_empty()
+                    {
                         entry.call_type = ty.to_owned();
                     }
                     if let Some(func) = tc.get("function") {
-                        if let Some(name) = func.get("name").and_then(Value::as_str) {
+                        if let Some(name) = func.get("name").and_then(Value::as_str)
+                            && !name.is_empty()
+                            && entry.name != name
+                        {
                             entry.name.push_str(name);
                         }
-                        if let Some(args) = func.get("arguments").and_then(Value::as_str) {
-                            entry.arguments.push_str(args);
+                        if let Some(args_val) = func.get("arguments") {
+                            match args_val {
+                                Value::String(s) => entry.arguments.push_str(s),
+                                Value::Null => {}
+                                other => {
+                                    // Ollama / some OpenAI proxies emit `arguments` as a JSON object
+                                    // instead of a JSON-encoded string.
+                                    entry.arguments = other.to_string();
+                                }
+                            }
                         }
                     }
                 }
@@ -1059,11 +1077,11 @@ where
             {
                 on_event(ChatStreamEvent::ContentDelta(content.to_owned()));
             }
-            if let Some(tcs) = msg.get("tool_calls")
-                && let Ok(parsed_calls) = serde_json::from_value::<Vec<ToolCall>>(tcs.clone())
-                && !parsed_calls.is_empty()
-            {
-                on_event(ChatStreamEvent::ToolCalls(parsed_calls));
+            if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                let parsed_calls = parse_lenient_tool_calls(tcs);
+                if !parsed_calls.is_empty() {
+                    on_event(ChatStreamEvent::ToolCalls(parsed_calls));
+                }
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
@@ -1072,6 +1090,52 @@ where
     }
 
     Ok(())
+}
+
+/// Parses OpenAI/Ollama non-streaming `message.tool_calls` arrays leniently so both canonical
+/// stringified JSON `arguments` and Ollama-style object `arguments` succeed reliably.
+fn parse_lenient_tool_calls(tcs: &[Value]) -> Vec<ToolCall> {
+    let mut out = Vec::with_capacity(tcs.len());
+    for (idx, tc) in tcs.iter().enumerate() {
+        let Some(func) = tc.get("function").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(name) = func
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let arguments = match func.get("arguments") {
+            Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+            Some(Value::Null) | None => "{}".to_owned(),
+            Some(Value::String(_)) => "{}".to_owned(),
+            Some(other) => other.to_string(),
+        };
+        let id = tc
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("call_{idx}"));
+        let call_type = tc
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("function")
+            .to_owned();
+        out.push(ToolCall {
+            id,
+            call_type,
+            function: FunctionCall {
+                name: name.to_owned(),
+                arguments,
+            },
+        });
+    }
+    out
 }
 
 fn parse_token_usage(val: &Value) -> TokenUsage {
@@ -1521,6 +1585,65 @@ mod tests {
             !raw_req.contains("x-ncx-context-pin"),
             "X-NCX-Context-Pin must only be sent on NCX Cloud profiles"
         );
+    }
+
+    #[test]
+    fn parses_object_typed_tool_arguments_in_sse_and_non_streaming_responses() {
+        // Non-streaming Ollama-style tool_calls with JSON object `arguments` and missing `id`
+        let body = serde_json::json!({
+            "id": "chatcmpl-obj-1",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "type": "function",
+                        "function": {
+                            "name": "mcp__ncx_compute__ncx_get_bmc_telemetry",
+                            "arguments": { "include_raw_telemetry": false }
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })
+        .to_string();
+        let meta = extract_response_meta(&HeaderMap::new(), "req-obj");
+        let mut parsed = Vec::new();
+        parse_non_streaming_completion(body.as_bytes(), &meta, &mut |ev| {
+            if let ChatStreamEvent::ToolCalls(calls) = ev {
+                parsed.extend(calls);
+            }
+        })
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].function.name,
+            "mcp__ncx_compute__ncx_get_bmc_telemetry"
+        );
+        assert!(
+            parsed[0]
+                .function
+                .arguments
+                .contains("include_raw_telemetry")
+        );
+
+        // SSE streaming with object `arguments` and repeated full `name`
+        let mut acc = BTreeMap::new();
+        let mut sse_calls = Vec::new();
+        let line = br#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"ncx_get_bmc_telemetry","arguments":{"rig_id":7}}}]}}]}"#;
+        process_sse_line(line, &mut acc, &mut |_| {}).unwrap();
+        let dup_name = br#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"ncx_get_bmc_telemetry"}}]}}]}"#;
+        process_sse_line(dup_name, &mut acc, &mut |_| {}).unwrap();
+        flush_accumulated_tools(&mut acc, &mut |ev| {
+            if let ChatStreamEvent::ToolCalls(calls) = ev {
+                sse_calls.extend(calls);
+            }
+        });
+        assert_eq!(sse_calls.len(), 1);
+        assert_eq!(sse_calls[0].function.name, "ncx_get_bmc_telemetry");
+        assert!(sse_calls[0].function.arguments.contains("\"rig_id\":7"));
     }
 
     #[test]

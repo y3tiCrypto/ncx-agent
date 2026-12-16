@@ -509,7 +509,10 @@ pub async fn run_agent_turn(
         .await;
     }
 
-    let system_prompt = build_system_prompt(cfg);
+    let tools = assemble_tools(cfg, mcp).await;
+    let tools_opt = if tools.is_empty() { None } else { Some(tools) };
+
+    let system_prompt = build_system_prompt(cfg, tools_opt.as_deref().unwrap_or(&[]));
     let recalled_block = if cfg.memory_config.enabled {
         cfg.recalled_bundle.recalled_block.as_deref()
     } else {
@@ -551,9 +554,6 @@ pub async fn run_agent_turn(
         })
         .unwrap_or(false);
     let mut memories_mutated = false;
-
-    let tools = assemble_tools(cfg, mcp).await;
-    let tools_opt = if tools.is_empty() { None } else { Some(tools) };
 
     let mut total_content = String::with_capacity(2048);
     let mut total_reasoning = String::with_capacity(1024);
@@ -745,10 +745,15 @@ pub async fn run_agent_turn(
             }
         }
 
-        // Fallback parser if the model emitted XML-style `<tool_call>{...}</tool_call>` instead
+        // Fallback parser if the model emitted XML/JSON `<tool_call>...</tool_call>` instead
         // of native OpenAI tool_calls (only when tools were provided to the model).
+        let mut used_fallback_parser = false;
         if step_tool_calls.is_empty() && tools_opt.is_some() {
             step_tool_calls = parse_fallback_tool_calls(&step_content);
+            if !step_tool_calls.is_empty() {
+                used_fallback_parser = true;
+                total_content = strip_fallback_tool_call_blocks(&total_content);
+            }
         }
 
         if step_tool_calls.is_empty() {
@@ -756,16 +761,21 @@ pub async fn run_agent_turn(
         }
 
         // Record assistant message with requested tool calls into LLM context.
-        messages.push(ChatMessage::assistant(
-            if step_content.is_empty() {
-                None
-            } else {
-                Some(step_content)
-            },
-            Some(step_tool_calls.clone()),
-        ));
+        if used_fallback_parser {
+            messages.push(ChatMessage::assistant(Some(step_content), None));
+        } else {
+            messages.push(ChatMessage::assistant(
+                if step_content.is_empty() {
+                    None
+                } else {
+                    Some(step_content)
+                },
+                Some(step_tool_calls.clone()),
+            ));
+        }
 
         // Execute each requested tool sequentially with strict security policy + approval gates.
+        let mut fallback_outputs: Vec<String> = Vec::new();
         for call in step_tool_calls {
             if cancel.is_cancelled() {
                 interrupted = true;
@@ -830,7 +840,20 @@ pub async fn run_agent_turn(
             };
 
             all_tool_records.push(record);
-            messages.push(tool_msg);
+            if used_fallback_parser {
+                if let Some(crate::ncx::types::ChatMessageContent::Text(txt)) = tool_msg.content {
+                    fallback_outputs.push(txt);
+                }
+            } else {
+                messages.push(tool_msg);
+            }
+        }
+
+        if used_fallback_parser && !fallback_outputs.is_empty() {
+            messages.push(ChatMessage::user(format!(
+                "{}\n\nUse the tool output above to answer the user's request (or emit another `<tool_call>` if more information is required).",
+                fallback_outputs.join("\n\n")
+            )));
         }
 
         if interrupted {
@@ -888,7 +911,7 @@ async fn execute_web_tool_call(
     sink: &Arc<dyn AgentEventSink>,
 ) -> (ToolInvocationRecord, ChatMessage) {
     let start = Instant::now();
-    let parsed_args: Value = match serde_json::from_str(&call.function.arguments) {
+    let parsed_args: Value = match parse_tool_arguments(&call.function.arguments) {
         Ok(v) => v,
         Err(e) => {
             let msg = format!("Invalid JSON arguments for `{}`: {e}", call.function.name);
@@ -1068,7 +1091,7 @@ async fn execute_single_tool_call(
     files_changed: &mut FilesChangedSummary,
 ) -> (ToolInvocationRecord, ChatMessage) {
     let start = Instant::now();
-    let parsed_args: Value = match serde_json::from_str(&call.function.arguments) {
+    let parsed_args: Value = match parse_tool_arguments(&call.function.arguments) {
         Ok(v) => v,
         Err(e) => {
             let msg = format!("Invalid JSON tool arguments: {e}");
@@ -1516,7 +1539,7 @@ async fn execute_media_tool_call(
     touched_files: &mut Vec<String>,
 ) -> (ToolInvocationRecord, ChatMessage) {
     let start = Instant::now();
-    let parsed_args: Value = match serde_json::from_str(&call.function.arguments) {
+    let parsed_args: Value = match parse_tool_arguments(&call.function.arguments) {
         Ok(v) => v,
         Err(e) => {
             let msg = format!("Invalid JSON arguments for `{}`: {e}", call.function.name);
@@ -2130,7 +2153,7 @@ async fn execute_memory_tool_call(
     memories_mutated: &mut bool,
 ) -> (ToolInvocationRecord, ChatMessage) {
     let start = Instant::now();
-    let parsed_args: Value = match serde_json::from_str(&call.function.arguments) {
+    let parsed_args: Value = match parse_tool_arguments(&call.function.arguments) {
         Ok(v) => v,
         Err(e) => {
             let msg = format!("Invalid JSON arguments for `{}`: {e}", call.function.name);
@@ -2710,7 +2733,7 @@ async fn assemble_tools(
     }
 }
 
-fn build_system_prompt(cfg: &AgentTurnConfig) -> String {
+fn build_system_prompt(cfg: &AgentTurnConfig, tools: &[ToolDefinition]) -> String {
     let mut prompt = String::with_capacity(1024);
     prompt.push_str(
         "You are NCX-Agent, a fast, security-conscious AI software engineering assistant powered by NuCompute Exchange (NCX).\n\
@@ -2802,6 +2825,37 @@ fn build_system_prompt(cfg: &AgentTurnConfig) -> String {
         prompt.push_str("</ncx_live_models>\n");
     }
 
+    if !tools.is_empty() {
+        prompt.push_str(
+            "\nLive Tool Invocation Protocol:\n\
+             - Every tool listed inside <available_tools> IS connected, live, and callable in this session right now. NEVER claim tools or connected MCP servers are unavailable when they appear in <available_tools>.\n\
+             - Prefer your native function-calling interface when available.\n\
+             - If native function calling is not exposed by the active model worker, invoke any listed tool directly by outputting `<tool_call>{\"name\":\"<tool_name>\",\"arguments\":{...}}</tool_call>` outside Markdown code fences and stopping so the harness can execute it and return `<tool_output>`.\n\
+             <available_tools>\n",
+        );
+        for td in tools {
+            let params_summary = summarize_tool_parameters(&td.function.parameters);
+            let desc_short: String = td
+                .function
+                .description
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(140)
+                .collect();
+            if params_summary.is_empty() {
+                prompt.push_str(&format!("- {}(): {}\n", td.function.name, desc_short));
+            } else {
+                prompt.push_str(&format!(
+                    "- {}({}): {}\n",
+                    td.function.name, params_summary, desc_short
+                ));
+            }
+        }
+        prompt.push_str("</available_tools>\n");
+    }
+
     if !cfg.loaded_skills.is_empty() {
         let refs: Vec<(&SkillSummary, String)> = cfg
             .loaded_skills
@@ -2831,7 +2885,49 @@ fn parse_keep_alive(raw: &str) -> Value {
     }
 }
 
-/// Optional fallback parser for models that emit `<tool_call>{"name":"...","arguments":{...}}</tool_call>`.
+/// Parses raw tool call JSON arguments, treating empty/whitespace or `null` payloads as `{}`
+/// so zero-required-argument tools (such as `ncx_get_bmc_telemetry`) never fail decoding.
+fn parse_tool_arguments(raw: &str) -> std::result::Result<Value, serde_json::Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    let val: Value = serde_json::from_str(trimmed)?;
+    if val.is_null() {
+        Ok(serde_json::json!({}))
+    } else {
+        Ok(val)
+    }
+}
+
+fn summarize_tool_parameters(schema: &Value) -> String {
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return String::new();
+    };
+    let required: HashSet<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut keys: Vec<&String> = props.keys().collect();
+    keys.sort();
+    keys.into_iter()
+        .take(8)
+        .map(|k| {
+            if required.contains(k.as_str()) {
+                k.clone()
+            } else {
+                format!("{k}?")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Optional fallback parser for models that emit `<tool_call>...</tool_call>` blocks in plain
+/// text instead of native OpenAI `tool_calls`. Supports both JSON payloads
+/// (`<tool_call>{"name":"...","arguments":{...}}</tool_call>`) and Qwen3.5/Qwen4 XML payloads
+/// (`<tool_call><function=NAME><parameter=KEY>VAL</parameter></function></tool_call>`).
 /// Strips fenced Markdown code blocks first so quoted examples never trigger tool calls (AUDIT-04),
 /// and caps fallback calls to 4 per step.
 fn parse_fallback_tool_calls(content: &str) -> Vec<ToolCall> {
@@ -2865,10 +2961,17 @@ fn parse_fallback_tool_calls(content: &str) -> Vec<ToolCall> {
         {
             let args_val = val
                 .get("arguments")
+                .or_else(|| val.get("parameters"))
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}));
             let args_str = if let Some(s) = args_val.as_str() {
-                s.to_owned()
+                if s.trim().is_empty() {
+                    "{}".to_owned()
+                } else {
+                    s.to_owned()
+                }
+            } else if args_val.is_null() {
+                "{}".to_owned()
             } else {
                 args_val.to_string()
             };
@@ -2876,14 +2979,105 @@ fn parse_fallback_tool_calls(content: &str) -> Vec<ToolCall> {
                 id: format!("fallback_call_{idx}"),
                 call_type: "function".to_owned(),
                 function: FunctionCall {
-                    name: name.to_owned(),
+                    name: name.trim().to_owned(),
                     arguments: args_str,
+                },
+            });
+            idx += 1;
+        } else if let Some((name, args_obj)) = parse_qwen_xml_tool_call(body) {
+            out.push(ToolCall {
+                id: format!("fallback_call_{idx}"),
+                call_type: "function".to_owned(),
+                function: FunctionCall {
+                    name,
+                    arguments: args_obj.to_string(),
                 },
             });
             idx += 1;
         }
     }
     out
+}
+
+/// Parses Qwen3.5 / Qwen4 native XML tool-call bodies:
+/// `<function=tool_name><parameter=key>value</parameter></function>`.
+fn parse_qwen_xml_tool_call(body: &str) -> Option<(String, Value)> {
+    let fn_start = body.find("<function=")?;
+    let after_eq = &body[fn_start + "<function=".len()..];
+    let fn_end = after_eq.find('>')?;
+    let fn_name = after_eq[..fn_end]
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'');
+    if fn_name.is_empty() {
+        return None;
+    }
+    let mut inner = &after_eq[fn_end + 1..];
+    if let Some(close_fn) = inner.find("</function>") {
+        inner = &inner[..close_fn];
+    }
+
+    let mut params = serde_json::Map::new();
+    while let Some(p_start) = inner.find("<parameter=") {
+        let after_p = &inner[p_start + "<parameter=".len()..];
+        let Some(p_name_end) = after_p.find('>') else {
+            break;
+        };
+        let key = after_p[..p_name_end]
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_owned();
+        let after_tag = &after_p[p_name_end + 1..];
+        let Some(p_close) = after_tag.find("</parameter>") else {
+            break;
+        };
+        let raw_val = after_tag[..p_close].trim();
+        inner = &after_tag[p_close + "</parameter>".len()..];
+        if key.is_empty() {
+            continue;
+        }
+        let val = if raw_val.eq_ignore_ascii_case("true") {
+            Value::Bool(true)
+        } else if raw_val.eq_ignore_ascii_case("false") {
+            Value::Bool(false)
+        } else if let Ok(i) = raw_val.parse::<i64>() {
+            Value::from(i)
+        } else if let Ok(f) = raw_val.parse::<f64>()
+            && f.is_finite()
+        {
+            Value::from(f)
+        } else if (raw_val.starts_with('{') && raw_val.ends_with('}'))
+            || (raw_val.starts_with('[') && raw_val.ends_with(']'))
+        {
+            serde_json::from_str::<Value>(raw_val)
+                .unwrap_or_else(|_| Value::String(raw_val.to_owned()))
+        } else {
+            Value::String(raw_val.to_owned())
+        };
+        params.insert(key, val);
+    }
+
+    Some((fn_name.to_owned(), Value::Object(params)))
+}
+
+/// Removes executed `<tool_call>...</tool_call>` tags outside fenced code blocks so chat output
+/// stays clean while Tool Cards show the full structured invocation and output.
+fn strip_fallback_tool_call_blocks(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(start) = rest.find("<tool_call>") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<tool_call>".len()..];
+        if let Some(end) = after.find("</tool_call>") {
+            rest = &after[end + "</tool_call>".len()..];
+        } else {
+            rest = &rest[start..];
+            break;
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_owned()
 }
 
 #[cfg(test)]
@@ -3040,5 +3234,20 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, "read_file");
         assert!(calls[0].function.arguments.contains("README.md"));
+        assert_eq!(strip_fallback_tool_call_blocks(text), "Checking file...");
+
+        // Qwen3.5 / Qwen4 XML-style tool call format
+        let qwen_xml = "<tool_call>\n<function=mcp__ncx_compute__ncx_get_bmc_telemetry>\n<parameter=include_raw_telemetry>false</parameter>\n<parameter=rig_id>42</parameter>\n</function>\n</tool_call>";
+        let xml_calls = parse_fallback_tool_calls(qwen_xml);
+        assert_eq!(xml_calls.len(), 1);
+        assert_eq!(
+            xml_calls[0].function.name,
+            "mcp__ncx_compute__ncx_get_bmc_telemetry"
+        );
+        let parsed: Value = serde_json::from_str(&xml_calls[0].function.arguments).unwrap();
+        assert_eq!(parsed["include_raw_telemetry"], Value::Bool(false));
+        assert_eq!(parsed["rig_id"], Value::from(42));
+        assert_eq!(parse_tool_arguments("").unwrap(), serde_json::json!({}));
+        assert_eq!(parse_tool_arguments("null").unwrap(), serde_json::json!({}));
     }
 }

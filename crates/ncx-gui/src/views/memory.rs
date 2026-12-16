@@ -36,31 +36,19 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
 
-                    // 1. Page Header Row
+                    // 1. Page Header Row (title + badge + actions on Row 1, wrapped subtitle cleanly below)
                     ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Persistent Memory")
-                                        .size(20.0)
-                                        .strong()
-                                        .color(p.text_primary),
-                                );
-                                if app.config.memory.enabled {
-                                    pill_badge(ui, "Enabled", p.bg_elevated, p.success);
-                                } else {
-                                    pill_badge(ui, "Off (Opt-In)", p.bg_elevated, p.text_muted);
-                                }
-                            });
-                            ui.label(
-                                RichText::new(
-                                    "Store durable project architecture, workflows, and preferences locally to avoid burning tokens re-explaining context.",
-                                )
-                                .size(12.5)
-                                .color(p.text_secondary),
-                            );
-                        });
+                        ui.label(
+                            RichText::new("Persistent Memory")
+                                .size(20.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        if app.config.memory.enabled {
+                            pill_badge(ui, "Enabled", p.bg_elevated, p.success);
+                        } else {
+                            pill_badge(ui, "Off (Opt-In)", p.bg_elevated, p.text_muted);
+                        }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let add_btn = styled_button(
@@ -92,6 +80,17 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                             }
                         });
                     });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Store durable project architecture, workflows, and preferences locally to avoid burning tokens re-explaining context.",
+                            )
+                            .size(12.5)
+                            .color(p.text_secondary),
+                        )
+                        .wrap(),
+                    );
 
                     ui.add_space(16.0);
 

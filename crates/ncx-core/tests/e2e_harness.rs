@@ -1465,3 +1465,290 @@ async fn e2e_swarm_coordinator_spawns_parallel_workers_routes_approvals_and_synt
 
     let _ = fs::remove_dir_all(ws);
 }
+
+#[tokio::test]
+async fn e2e_mcp_tool_calling_supports_catalog_unprefixed_alias_and_qwen_fallback() {
+    use ncx_core::agent::ToolStatus;
+    use ncx_core::config::{McpServerConfig, McpTransportConfig, MemoryConfig};
+    use ncx_core::memory::RecalledMemoryBundle;
+    use ncx_core::vault::{InMemoryVault, SecretVault};
+    use std::collections::BTreeMap;
+
+    // 1. Spawn a live mock `ncx-compute` MCP HTTP server exposing `ncx_get_bmc_telemetry`.
+    let mcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_addr = mcp_listener.local_addr().unwrap();
+    let mcp_server = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = mcp_listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 32 * 1024];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            let rpc: serde_json::Value =
+                serde_json::from_str(body_str).unwrap_or_else(|_| serde_json::json!({}));
+            let id = rpc.get("id").cloned().unwrap_or(serde_json::json!(1));
+            let method = rpc.get("method").and_then(|m| m.as_str()).unwrap_or("");
+            let reply = match method {
+                "initialize" => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "ncx-compute", "version": "4.2.7" }
+                    }
+                }),
+                "tools/list" => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": [{
+                            "name": "ncx_get_bmc_telemetry",
+                            "description": "Retrieve read-only Redfish BMC Bridge hardware telemetry.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "rig_id": { "type": "integer", "description": "Optional Rig ID" }
+                                }
+                            }
+                        }]
+                    }
+                }),
+                "resources/list" => {
+                    serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [] } })
+                }
+                "prompts/list" => {
+                    serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } })
+                }
+                "tools/call" => {
+                    let tool_name = rpc
+                        .pointer("/params/name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    assert_eq!(tool_name, "ncx_get_bmc_telemetry");
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": "{\"chassis\":\"Supermicro AS-4125GS\",\"ac_watts\":1120,\"gpu0_temp_c\":61}"
+                            }],
+                            "isError": false
+                        }
+                    })
+                }
+                _ => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            };
+            let body = reply.to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(http.as_bytes()).await;
+        }
+    });
+
+    let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::new());
+    let mcp_cfg = McpServerConfig {
+        name: "ncx-compute".to_owned(),
+        enabled: true,
+        trusted: true,
+        require_approval: true,
+        transport: McpTransportConfig::Http {
+            url: format!("http://{mcp_addr}/mcp"),
+            headers: BTreeMap::new(),
+            auth_vault_key: None,
+        },
+    };
+    let mut mgr = McpManager::new(vec![mcp_cfg], vault);
+    let cancel = CancellationToken::new();
+    mgr.connect_server("ncx-compute", &cancel).await.unwrap();
+    let mcp = Arc::new(tokio::sync::RwLock::new(mgr));
+
+    // 2. Spawn a mock LLM worker simulating a Qwen4 node that uses `<tool_call>` XML with
+    //    the unprefixed alias `ncx_get_bmc_telemetry` (as prompted by `check-bmc-thermals`).
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let llm_server = tokio::spawn(async move {
+        let mut reqs = Vec::new();
+        for step in 0..2 {
+            let (mut sock, _) = llm_listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                    let cl = hdrs
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            reqs.push(String::from_utf8_lossy(&buf).into_owned());
+
+            let body = if step == 0 {
+                serde_json::json!({
+                    "id": "chatcmpl-mcp-1",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Querying BMC telemetry...\n<tool_call>\n<function=ncx_get_bmc_telemetry>\n</function>\n</tool_call>"
+                        },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string()
+            } else {
+                serde_json::json!({
+                    "id": "chatcmpl-mcp-2",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Supermicro AS-4125GS reports 1120W AC and GPU0 at 61C (healthy)."
+                        },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string()
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+        reqs
+    });
+
+    let profile = ConnectionProfile {
+        id: Uuid::new_v4(),
+        name: "Mock MCP Orchestrator".to_owned(),
+        kind: ProfileKind::OnPrem {
+            base_url: format!("http://{llm_addr}/v1"),
+            custom_ca_pem_path: None,
+            auth_optional: true,
+            tls_pin_sha256: None,
+            allowed_hosts: Vec::new(),
+        },
+    };
+    let client = NcxClient::from_profile(&profile, None).unwrap();
+    let approvals = Arc::new(ApprovalBroker::new());
+    let seen_approvals = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    struct AutoApproveMcpSink {
+        approvals: Arc<ApprovalBroker>,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+    impl AgentEventSink for AutoApproveMcpSink {
+        fn on_stream_delta(&self, _turn_id: Uuid, _content: String, _reasoning: String) {}
+        fn on_tool_update(&self, _turn_id: Uuid, _record: ToolInvocationRecord) {}
+        fn on_approval_required(&self, request: ApprovalRequest) {
+            self.seen.lock().unwrap().push(request.source_label);
+            self.approvals
+                .resolve(request.id, ApprovalDecision::ApproveOnce);
+        }
+    }
+
+    let sink: Arc<dyn AgentEventSink> = Arc::new(AutoApproveMcpSink {
+        approvals: Arc::clone(&approvals),
+        seen: Arc::clone(&seen_approvals),
+    });
+
+    let mut conv = Conversation::new();
+    conv.push_user(
+        "Inspect Redfish BMC hardware sensor telemetry. 1. Call `ncx_get_bmc_telemetry`."
+            .to_owned(),
+    );
+
+    let cfg = AgentTurnConfig {
+        profile_id: profile.id,
+        model_id: Arc::from("Qwen/Qwen4-35B-A3B"),
+        supports_system_role: true,
+        agent_mode: AgentMode::Agent,
+        approval_policy: ApprovalPolicy::default(),
+        inference: InferenceDefaults::default(),
+        workspace_path: None,
+        loaded_skills: Vec::new(),
+        memory_config: MemoryConfig::default(),
+        memory_store: None,
+        memory_master_key: None,
+        recalled_bundle: RecalledMemoryBundle::default(),
+        available_models: Arc::from([]),
+        generated_media_dir: std::env::temp_dir().join("ncx_e2e_mcp_media"),
+        forced_media_kind: None,
+    };
+
+    let res = run_agent_turn(
+        &client,
+        &mcp,
+        &approvals,
+        &Arc::new(Mutex::new(HashSet::new())),
+        &Arc::new(CheckpointStore::new()),
+        &conv,
+        Uuid::new_v4(),
+        &cfg,
+        &cancel,
+        sink,
+    )
+    .await
+    .unwrap();
+
+    let captured_reqs = llm_server.await.unwrap();
+    mcp.write().await.disconnect_all().await;
+    mcp_server.abort();
+
+    // Verify step 1 request exposed both clean underscore OpenAI tool name AND `<available_tools>` catalog!
+    assert!(
+        captured_reqs[0].contains("mcp__ncx_compute__ncx_get_bmc_telemetry"),
+        "expected sanitized underscore MCP tool name in request"
+    );
+    assert!(
+        captured_reqs[0].contains("<available_tools>"),
+        "expected live <available_tools> catalog in system prompt"
+    );
+    // Verify step 2 received real Redfish BMC output back from the mock MCP server!
+    assert!(
+        captured_reqs[1].contains("Supermicro AS-4125GS"),
+        "expected step 2 to receive MCP tool output from ncx_get_bmc_telemetry"
+    );
+    assert_eq!(res.tool_invocations.len(), 1);
+    assert_eq!(res.tool_invocations[0].status, ToolStatus::Succeeded);
+    assert!(
+        res.tool_invocations[0]
+            .output
+            .contains("Supermicro AS-4125GS")
+    );
+    assert!(res.final_content.contains("1120W AC"));
+    assert!(
+        !res.final_content.contains("<tool_call>"),
+        "raw <tool_call> XML should be stripped from displayed final_content"
+    );
+    assert!(
+        seen_approvals
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "MCP: ncx-compute")
+    );
+}

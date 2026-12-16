@@ -303,12 +303,18 @@ impl McpManager {
             .collect()
     }
 
-    /// Exports all connected MCP server tools as namespaced OpenAI tool schemas.
+    /// Exports all connected MCP server tools as namespaced OpenAI tool schemas in deterministic
+    /// `(server_name, tool_name)` order for stable KV-cache prefix reuse.
     /// Sanitizes external tool descriptions to reduce prompt-injection tag spoofing (AUDIT-04).
     pub fn openai_tool_definitions(&self) -> Vec<ToolDefinition> {
         let mut defs = Vec::new();
-        for (server_name, conn) in &self.connected {
-            for tool in &conn.tools {
+        let mut servers: Vec<(&String, &ConnectedServer)> = self.connected.iter().collect();
+        servers.sort_by(|a, b| a.0.cmp(b.0));
+
+        for (server_name, conn) in servers {
+            let mut tools: Vec<&McpToolDef> = conn.tools.iter().collect();
+            tools.sort_by(|a, b| a.name.cmp(&b.name));
+            for tool in tools {
                 let ns_name = namespaced_tool_name(server_name, &tool.name);
                 let raw_desc = tool.description.as_deref().unwrap_or("MCP server tool");
                 let clean_desc: String = raw_desc
@@ -316,35 +322,67 @@ impl McpManager {
                     .chars()
                     .take(512)
                     .collect();
-                let desc = format!("[MCP:{server_name}] {clean_desc}");
-                defs.push(ToolDefinition::function(
-                    ns_name,
-                    desc,
-                    tool.input_schema.clone(),
-                ));
+                let desc = format!("[MCP:{server_name} | alias:{}] {clean_desc}", tool.name);
+                let params = normalize_tool_parameters(&tool.input_schema);
+                defs.push(ToolDefinition::function(ns_name, desc, params));
             }
         }
         defs
     }
 
-    /// Resolves a namespaced `mcp__<server>__<tool>` back to `(server_name, original_tool_name, require_approval)`.
-    pub fn resolve_tool(&self, namespaced: &str) -> Option<(String, String, bool)> {
-        for (server_name, conn) in &self.connected {
-            let server_seg = sanitize_mcp_segment(server_name);
-            let prefix = format!("mcp__{server_seg}__");
-            if let Some(tool_seg) = namespaced.strip_prefix(&prefix) {
-                for tool in &conn.tools {
-                    if sanitize_mcp_segment(&tool.name) == tool_seg {
-                        return Some((
-                            server_name.clone(),
-                            tool.name.clone(),
-                            conn.config.require_approval,
-                        ));
+    /// Resolves either a namespaced `mcp__<server>__<tool>` (with `_` or legacy `-`) OR an
+    /// unambiguous unprefixed MCP tool name (e.g. `ncx_get_bmc_telemetry`, never shadowing
+    /// built-in harness tools) back to `(server_name, original_tool_name, require_approval)`.
+    pub fn resolve_tool(&self, requested_name: &str) -> Option<(String, String, bool)> {
+        let trimmed = requested_name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        // 1. Canonical / legacy namespaced lookup: `mcp__<server>__<tool>`
+        if let Some((raw_srv, raw_tool)) = crate::mcp::protocol::parse_namespaced_tool_name(trimmed)
+        {
+            let norm_srv = sanitize_mcp_segment(raw_srv);
+            let norm_tool = sanitize_mcp_segment(raw_tool);
+            for (server_name, conn) in &self.connected {
+                if sanitize_mcp_segment(server_name) == norm_srv {
+                    for tool in &conn.tools {
+                        if sanitize_mcp_segment(&tool.name) == norm_tool {
+                            return Some((
+                                server_name.clone(),
+                                tool.name.clone(),
+                                conn.config.require_approval,
+                            ));
+                        }
                     }
                 }
             }
+            return None;
         }
-        None
+
+        // 2. Unprefixed MCP alias lookup (e.g., models following MCP prompt instructions like
+        //    "Call `ncx_get_bmc_telemetry`"). Never allow shadowing built-in harness tools (AUDIT-04).
+        if is_reserved_builtin_tool_name(trimmed) {
+            return None;
+        }
+        let norm_req = sanitize_mcp_segment(trimmed);
+        let mut matches: Vec<(String, String, bool)> = Vec::new();
+        for (server_name, conn) in &self.connected {
+            for tool in &conn.tools {
+                if tool.name == trimmed || sanitize_mcp_segment(&tool.name) == norm_req {
+                    matches.push((
+                        server_name.clone(),
+                        tool.name.clone(),
+                        conn.config.require_approval,
+                    ));
+                }
+            }
+        }
+        if matches.len() == 1 {
+            matches.pop()
+        } else {
+            None
+        }
     }
 
     pub async fn call_tool(
@@ -526,6 +564,37 @@ fn normalize_ncx_mcp_base_url(base_url: &str) -> String {
     trimmed.to_owned()
 }
 
+fn normalize_tool_parameters(schema: &Value) -> Value {
+    let mut obj = match schema.as_object() {
+        Some(map) => map.clone(),
+        None => serde_json::Map::new(),
+    };
+    obj.entry("type".to_owned())
+        .or_insert_with(|| json!("object"));
+    obj.entry("properties".to_owned())
+        .or_insert_with(|| json!({}));
+    Value::Object(obj)
+}
+
+fn is_reserved_builtin_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "list_dir"
+            | "search_files"
+            | "write_file"
+            | "edit_file"
+            | "run_command"
+            | "fetch_url"
+            | "web_search"
+            | "memory_search"
+            | "memory_save"
+            | "memory_forget"
+            | "generate_image"
+            | "generate_video"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -642,12 +711,24 @@ mod tests {
 
         let defs = mgr.openai_tool_definitions();
         assert_eq!(defs.len(), 1);
-        assert_eq!(defs[0].function.name, "mcp__local-test__echo_ping");
+        assert_eq!(defs[0].function.name, "mcp__local_test__echo_ping");
 
-        let (srv, tool, req_app) = mgr.resolve_tool("mcp__local-test__echo_ping").unwrap();
+        // Canonical underscore-sanitized namespaced resolution
+        let (srv, tool, req_app) = mgr.resolve_tool("mcp__local_test__echo_ping").unwrap();
         assert_eq!(srv, "local-test");
         assert_eq!(tool, "echo_ping");
         assert!(req_app);
+
+        // Legacy hyphenated namespaced resolution
+        assert!(mgr.resolve_tool("mcp__local-test__echo_ping").is_some());
+
+        // Direct unprefixed MCP alias resolution (used by MCP prompts like `check-bmc-thermals`)
+        let (srv2, tool2, _) = mgr.resolve_tool("echo_ping").unwrap();
+        assert_eq!(srv2, "local-test");
+        assert_eq!(tool2, "echo_ping");
+
+        // Built-in tool names can never be shadowed by unprefixed MCP lookup
+        assert!(mgr.resolve_tool("read_file").is_none());
 
         let result = mgr
             .call_tool("local-test", "echo_ping", json!({"msg": "hello"}), &cancel)

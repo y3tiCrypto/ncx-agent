@@ -33,24 +33,14 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
 
-                    // Page Header Row
+                    // Page Header Row (title + right-aligned action buttons on Row 1, wrapped subtitle cleanly below)
                     ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(
-                                RichText::new("Skills (SKILL.md)")
-                                    .size(20.0)
-                                    .strong()
-                                    .color(p.text_primary),
-                            );
-                            ui.label(
-                                RichText::new(
-                                    "Reusable instruction modules from Global, Workspace, and the 16-skill Starter Pack (disabled by default = 0 tokens until enabled).",
-                                )
-                                .size(12.5)
-                                .color(p.text_secondary),
-                            );
-                        });
+                        ui.label(
+                            RichText::new("Skills (SKILL.md)")
+                                .size(20.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let create_btn = styled_button(
@@ -101,6 +91,17 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                             }
                         });
                     });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Reusable instruction modules from Global, Workspace, and the 16-skill Starter Pack (disabled by default = 0 tokens until enabled).",
+                            )
+                            .size(12.5)
+                            .color(p.text_secondary),
+                        )
+                        .wrap(),
+                    );
 
                     ui.add_space(12.0);
 
@@ -464,5 +465,64 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
     }
     if let Some(path) = inspect_path {
         app.send(UiCommand::InspectSkill(path));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skills_header_subtitle_never_overlaps_action_buttons() {
+        let ctx = egui::Context::default();
+        let mut app = NcxAgentApp::new_for_test(&ctx);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 720.0));
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                show(&mut app, ui);
+            },
+        );
+        out.textures_delta.clear();
+
+        fn collect_texts(shape: &egui::epaint::Shape, texts: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts(s, texts);
+                    }
+                }
+                egui::epaint::Shape::Text(t) => {
+                    let r = t.galley.rect.translate(t.pos.to_vec2());
+                    texts.push((t.galley.text().to_owned(), r));
+                }
+                _ => {}
+            }
+        }
+
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+
+        let (_, reload_rect) = texts
+            .iter()
+            .find(|(s, _)| s == "Reload")
+            .expect("Reload button text must render");
+        let (_, subtitle_rect) = texts
+            .iter()
+            .find(|(s, _)| s.contains("Reusable instruction modules"))
+            .expect("Skills subtitle must render");
+
+        assert!(
+            subtitle_rect.top() >= reload_rect.bottom(),
+            "Skills subtitle (top={}) must sit cleanly below header action buttons (bottom={})",
+            subtitle_rect.top(),
+            reload_rect.bottom()
+        );
     }
 }

@@ -134,12 +134,13 @@ fn default_text_type() -> String {
     "text".to_owned()
 }
 
-/// Sanitizes an MCP identifier segment so `mcp__<server>__<tool>` cannot collide with
-/// built-in tool names or inject delimiter tokens.
+/// Sanitizes an MCP identifier segment so `mcp__<server>__<tool>` uses strictly `[a-z0-9_]`
+/// (100% compatible with OpenAI, vLLM, Qwen, Ollama, and llama.cpp function-calling grammars)
+/// and cannot collide with built-in tool names or inject delimiter tokens.
 pub fn sanitize_mcp_segment(raw: &str) -> String {
     raw.chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
+            if c.is_ascii_alphanumeric() {
                 c.to_ascii_lowercase()
             } else {
                 '_'

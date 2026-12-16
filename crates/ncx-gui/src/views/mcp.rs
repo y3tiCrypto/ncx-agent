@@ -43,24 +43,14 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
 
-                    // Page Header Row
+                    // Page Header Row (title + right-aligned actions on Row 1, wrapped subtitle below)
                     ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(
-                                RichText::new("Model Context Protocol (MCP) Servers")
-                                    .size(20.0)
-                                    .strong()
-                                    .color(p.text_primary),
-                            );
-                            ui.label(
-                                RichText::new(
-                                    "Connect local (stdio) and remote (HTTP/SSE) tool servers with explicit Trust approval.",
-                                )
-                                .size(12.5)
-                                .color(p.text_secondary),
-                            );
-                        });
+                        ui.label(
+                            RichText::new("Model Context Protocol (MCP) Servers")
+                                .size(20.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let add_btn = styled_button(
@@ -96,6 +86,17 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                             }
                         });
                     });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Connect local (stdio) and remote (HTTP/SSE) tool servers with explicit Trust approval.",
+                            )
+                            .size(12.5)
+                            .color(p.text_secondary),
+                        )
+                        .wrap(),
+                    );
 
                     ui.add_space(16.0);
 
@@ -884,29 +885,57 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                                     )
                                     .id_salt(("mcp_prompts", &snap.config.name))
                                     .show(ui, |ui| {
-                                        for pr in &snap.prompts {
+                                        for (idx, pr) in snap.prompts.iter().enumerate() {
+                                            if idx > 0 {
+                                                ui.add_space(4.0);
+                                            }
                                             ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(&pr.name)
-                                                        .monospace()
-                                                        .size(11.5)
-                                                        .color(p.success),
+                                                let lbl_w = (ui.available_width() - 124.0).max(140.0);
+                                                ui.vertical(|ui| {
+                                                    ui.set_max_width(lbl_w);
+                                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&pr.name)
+                                                                .monospace()
+                                                                .size(11.5)
+                                                                .color(p.success),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    if let Some(desc) = &pr.description
+                                                        && !desc.trim().is_empty()
+                                                    {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(desc)
+                                                                    .size(11.0)
+                                                                    .color(p.text_muted),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    }
+                                                });
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(styled_button(
+                                                                &p,
+                                                                "Use in Chat",
+                                                                ButtonTone::Secondary,
+                                                                108.0,
+                                                                BTN_HEIGHT_SM,
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            invoke_prompt = Some((
+                                                                snap.config.name.clone(),
+                                                                pr.name.clone(),
+                                                            ));
+                                                        }
+                                                    },
                                                 );
-                                                if ui
-                                                    .add(styled_button(
-                                                        &p,
-                                                        "Use in Chat",
-                                                        ButtonTone::Secondary,
-                                                        108.0,
-                                                        BTN_HEIGHT_SM,
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    invoke_prompt = Some((
-                                                        snap.config.name.clone(),
-                                                        pr.name.clone(),
-                                                    ));
-                                                }
                                             });
                                         }
                                     });
