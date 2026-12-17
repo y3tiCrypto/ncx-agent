@@ -8,7 +8,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.4.5` enhancements.
+- Post-`1.4.6` enhancements.
+
+---
+
+## [1.4.6] - 2026-12-17
+
+MCP live-tool visibility & execution fix guaranteeing connected MCP tools (such as `ncx-compute`'s full tool catalog including `ncx_get_bmc_telemetry`, `ncx_list_farms_and_rigs`, and `ncx_list_fleet_workflows`) execute reliably across NCX Cloud & On-Prem models (including Qwen 4 / Ollama-backed swarm workers), plus live UI cleanup and redacted per-step tool diagnostic telemetry.
+
+### Fixed
+- **Live `<active_tools>` User-Turn Injection & Compact Schemas (`crates/ncx-core/src/mcp/manager.rs`, `agent/harness.rs`)**:
+  - Added `McpManager::format_live_mcp_summary` and `build_active_tools_user_block` to inject a compact, sanitized, deterministic `<active_tools source="ncx_agent_runtime" live="true">` manifest directly inside the active `role: "user"` turn context (immediately after any `<persistent_memory>` block and right before the user's prompt). Even if an upstream swarm worker or gateway drops `role: "system"` or OpenAI `tools[]`, the model sees every live connected MCP tool name & parameter signature and supersedes stale persistent-memory summaries.
+  - Compacted OpenAI `tools[]` parameter schemas (stripping `$schema`/`title` metadata and bounding verbose descriptions) and removed duplicated verbose `<available_tools>` descriptions from `role: "system"`, cutting total prompt overhead by ~1,300+ tokens while keeping every schema property and type intact.
+  - Disabled `X-NCX-Context-Pin` while dynamic MCP tool schemas are attached (`mcp_tool_count > 0`) so server-side prefix caches cannot serve a stale non-MCP context.
+  - Updated `capture_mcp_server_connected` in `crates/ncx-core/src/memory/auto_capture.rs` to point models to `<active_tools>` for the full live callable tool list.
+- **Hardened Fallback Tool Parser & Immediate UI Cleanup (`crates/ncx-core/src/agent/harness.rs`, `runtime.rs`, `crates/ncx-gui/src/app.rs`)**:
+  - Upgraded `parse_fallback_tool_calls` to support batched JSON arrays inside `<tool_call>[...]</tool_call>`, alias keys (`tool`/`function`, `args`/`parameters`), self-closing Qwen XML (`<function=NAME/>`), and up to 6 calls per step while preserving strict AUDIT-04 fenced-code-block filtering and validating every fallback call against active built-in or connected MCP tools.
+  - Added `AgentEventSink::on_content_replace` / `CoreEvent::TurnContentReplaced` so stripped raw `<tool_call>` tags disappear immediately from the live chat bubble as soon as the Approval Card appears.
+- **Redacted Per-Step Tool Diagnostics (`crates/ncx-core/src/agent/harness.rs`)**:
+  - Logged strictly prompt-free, secret-redacted `turn_step` telemetry (`step`, `model`, `mode`, `num_ctx`, `tools`, `mcp_tools`, `sys_chars`, `active_tools_chars`, `pin`, `prompt_tok`, `comp_tok`, `finish`, `native_calls`, `fallback_calls`) to `logs/ncx-agent.log` (automatically surfaced in **Settings → About → Copy Diagnostics**).
 
 ---
 
@@ -617,7 +635,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.5...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.6...HEAD
+[1.4.6]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.5...v1.4.6
 [1.4.5]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.4...v1.4.5
 [1.4.4]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.3...v1.4.4
 [1.4.3]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.2...v1.4.3

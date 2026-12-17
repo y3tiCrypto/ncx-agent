@@ -259,6 +259,10 @@ pub enum CoreEvent {
         content: String,
         reasoning: String,
     },
+    TurnContentReplaced {
+        turn_id: Uuid,
+        content: String,
+    },
     ToolCallUpdated {
         turn_id: Uuid,
         record: ToolInvocationRecord,
@@ -460,6 +464,10 @@ impl AgentEventSink for EventBridge {
             content,
             reasoning,
         });
+    }
+
+    fn on_content_replace(&self, turn_id: Uuid, content: String) {
+        self.emit(CoreEvent::TurnContentReplaced { turn_id, content });
     }
 
     fn on_tool_update(&self, turn_id: Uuid, record: ToolInvocationRecord) {

@@ -270,6 +270,7 @@ impl ApprovalBroker {
 /// Callback interface used by the agent loop to push coalesced events to the UI layer.
 pub trait AgentEventSink: Send + Sync {
     fn on_stream_delta(&self, turn_id: Uuid, content: String, reasoning: String);
+    fn on_content_replace(&self, _turn_id: Uuid, _content: String) {}
     fn on_tool_update(&self, turn_id: Uuid, record: ToolInvocationRecord);
     fn on_tool_output_delta(&self, _turn_id: Uuid, _call_id: &str, _chunk: &str) {}
     fn on_approval_required(&self, request: ApprovalRequest);
@@ -509,33 +510,63 @@ pub async fn run_agent_turn(
         .await;
     }
 
+    let (mcp_tool_count, live_mcp_summary) = if cfg.agent_mode == AgentMode::Agent {
+        let guard = mcp.read().await;
+        (
+            guard.connected_tool_count(),
+            guard.format_live_mcp_summary(),
+        )
+    } else {
+        (0, None)
+    };
     let tools = assemble_tools(cfg, mcp).await;
+    let tools_count = tools.len();
     let tools_opt = if tools.is_empty() { None } else { Some(tools) };
 
-    let system_prompt = build_system_prompt(cfg, tools_opt.as_deref().unwrap_or(&[]));
+    let system_prompt = build_system_prompt(cfg, tools_count, mcp_tool_count);
+    let active_tools_block = build_active_tools_user_block(
+        cfg,
+        live_mcp_summary.as_deref(),
+        tools_opt.as_deref().unwrap_or(&[]),
+    );
     let recalled_block = if cfg.memory_config.enabled {
         cfg.recalled_bundle.recalled_block.as_deref()
     } else {
         None
     };
+    // Place `<active_tools live="true">` directly in the active user turn context right after any
+    // `<persistent_memory>` block so models always see every live MCP & built-in tool even when
+    // an upstream swarm worker/gateway drops `role: "system"` or OpenAI `tools[]`.
+    let combined_turn_context: Option<String> =
+        match (recalled_block, active_tools_block.as_deref()) {
+            (Some(mem), Some(act)) if !mem.trim().is_empty() => Some(format!("{mem}\n\n{act}")),
+            (_, Some(act)) => Some(act.to_owned()),
+            (Some(mem), None) if !mem.trim().is_empty() => Some(mem.to_owned()),
+            _ => None,
+        };
     let (mut messages, folded_tokens_saved) = conversation.to_openai_messages_with_options(
         &system_prompt,
         cfg.supports_system_role,
-        recalled_block,
+        combined_turn_context.as_deref(),
         cfg.memory_config.fold_stale_tool_outputs,
     );
 
-    let context_pin_key =
-        if cfg.memory_config.enabled && cfg.memory_config.warm_context_pin && client.is_cloud() {
-            Some(compute_context_pin_key(
-                cfg.profile_id,
-                cfg.workspace_path.as_deref(),
-                &cfg.model_id,
-                &system_prompt,
-            ))
-        } else {
-            None
-        };
+    // Disable Cross-Node KV-Cache Context Pinning when live MCP tools are attached so server-side
+    // prefix caches never serve a stale non-MCP context (pin hash covers only static system_prompt).
+    let context_pin_key = if cfg.memory_config.enabled
+        && cfg.memory_config.warm_context_pin
+        && client.is_cloud()
+        && mcp_tool_count == 0
+    {
+        Some(compute_context_pin_key(
+            cfg.profile_id,
+            cfg.workspace_path.as_deref(),
+            &cfg.model_id,
+            &system_prompt,
+        ))
+    } else {
+        None
+    };
 
     // Track whether this turn has ingested external/untrusted content (used to unconditionally
     // escalate `memory_save` / `memory_forget` to explicit user approval against prompt injection).
@@ -606,6 +637,9 @@ pub async fn run_agent_turn(
         let mut pending_reasoning = String::with_capacity(256);
         let mut last_flush = Instant::now();
         let mut step_tool_calls: Vec<ToolCall> = Vec::new();
+        let mut step_prompt_tokens: u64 = 0;
+        let mut step_completion_tokens: u64 = 0;
+        let mut step_finish_reason: Option<String> = None;
 
         if step > 0 && !total_content.is_empty() && !total_content.ends_with('\n') {
             pending_content.push('\n');
@@ -654,6 +688,8 @@ pub async fn run_agent_turn(
                     }
                     ChatStreamEvent::Usage(u) => {
                         saw_usage = true;
+                        step_prompt_tokens += u.prompt_tokens;
+                        step_completion_tokens += u.completion_tokens;
                         cumulative_usage.prompt_tokens += u.prompt_tokens;
                         cumulative_usage.completion_tokens += u.completion_tokens;
                         cumulative_usage.total_tokens += u.total_tokens;
@@ -666,7 +702,10 @@ pub async fn run_agent_turn(
                             cumulative_usage.rate_per_1m_usd = u.rate_per_1m_usd;
                         }
                     }
-                    ChatStreamEvent::FinishReason(_) | ChatStreamEvent::Done => {}
+                    ChatStreamEvent::FinishReason(r) => {
+                        step_finish_reason = Some(r);
+                    }
+                    ChatStreamEvent::Done => {}
                 },
             )
             .await;
@@ -720,6 +759,8 @@ pub async fn run_agent_turn(
                         ChatStreamEvent::ToolCalls(calls) => step_tool_calls.extend(calls),
                         ChatStreamEvent::Usage(u) => {
                             saw_usage = true;
+                            step_prompt_tokens += u.prompt_tokens;
+                            step_completion_tokens += u.completion_tokens;
                             cumulative_usage.prompt_tokens += u.prompt_tokens;
                             cumulative_usage.completion_tokens += u.completion_tokens;
                             cumulative_usage.total_tokens += u.total_tokens;
@@ -732,7 +773,10 @@ pub async fn run_agent_turn(
                                 cumulative_usage.rate_per_1m_usd = u.rate_per_1m_usd;
                             }
                         }
-                        ChatStreamEvent::FinishReason(_) | ChatStreamEvent::Done => {}
+                        ChatStreamEvent::FinishReason(r) => {
+                            step_finish_reason = Some(r);
+                        }
+                        ChatStreamEvent::Done => {}
                     },
                 )
                 .await;
@@ -746,14 +790,65 @@ pub async fn run_agent_turn(
         }
 
         // Fallback parser if the model emitted XML/JSON `<tool_call>...</tool_call>` instead
-        // of native OpenAI tool_calls (only when tools were provided to the model).
+        // of native OpenAI tool_calls (only when tools were provided to the model and the
+        // parsed tool name resolves to an enabled built-in or connected MCP tool).
+        let native_call_count = step_tool_calls.len();
+        let mut fallback_call_count = 0usize;
         let mut used_fallback_parser = false;
-        if step_tool_calls.is_empty() && tools_opt.is_some() {
-            step_tool_calls = parse_fallback_tool_calls(&step_content);
-            if !step_tool_calls.is_empty() {
-                used_fallback_parser = true;
-                total_content = strip_fallback_tool_call_blocks(&total_content);
+        if step_tool_calls.is_empty()
+            && let Some(active_tools) = tools_opt.as_deref()
+        {
+            let parsed = parse_fallback_tool_calls(&step_content);
+            if !parsed.is_empty() {
+                let mcp_guard = mcp.read().await;
+                let valid_calls: Vec<ToolCall> = parsed
+                    .into_iter()
+                    .filter(|c| {
+                        active_tools
+                            .iter()
+                            .any(|t| t.function.name == c.function.name)
+                            || (cfg.agent_mode == AgentMode::Agent
+                                && mcp_guard.resolve_tool(&c.function.name).is_some())
+                    })
+                    .collect();
+                drop(mcp_guard);
+                if !valid_calls.is_empty() {
+                    fallback_call_count = valid_calls.len();
+                    step_tool_calls = valid_calls;
+                    used_fallback_parser = true;
+                    total_content = strip_fallback_tool_call_blocks(&total_content);
+                    sink.on_content_replace(turn_id, total_content.clone());
+                }
             }
+        }
+
+        // Redacted, prompt-free diagnostic telemetry (included in Settings -> About -> Copy Diagnostics).
+        if let Some(logs_dir) = cfg
+            .generated_media_dir
+            .parent()
+            .map(|p| p.join("logs"))
+            .filter(|p| p.is_dir())
+        {
+            let log_line = format!(
+                "turn_step step={step} model={} mode={} num_ctx={} tools={} mcp_tools={} sys_chars={} active_tools_chars={} pin={} prompt_tok={} comp_tok={} finish={} native_calls={} fallback_calls={}",
+                cfg.model_id,
+                cfg.agent_mode.label(),
+                cfg.inference.num_ctx,
+                tools_count,
+                mcp_tool_count,
+                system_prompt.len(),
+                active_tools_block.as_ref().map_or(0, String::len),
+                context_pin_key.is_some(),
+                step_prompt_tokens,
+                step_completion_tokens,
+                step_finish_reason.as_deref().unwrap_or("none"),
+                native_call_count,
+                fallback_call_count,
+            );
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::diagnostics::append_rotating_log(&logs_dir, "INFO", &log_line);
+            })
+            .await;
         }
 
         if step_tool_calls.is_empty() {
@@ -2733,7 +2828,11 @@ async fn assemble_tools(
     }
 }
 
-fn build_system_prompt(cfg: &AgentTurnConfig, tools: &[ToolDefinition]) -> String {
+fn build_system_prompt(
+    cfg: &AgentTurnConfig,
+    total_tools_count: usize,
+    mcp_tools_count: usize,
+) -> String {
     let mut prompt = String::with_capacity(1024);
     prompt.push_str(
         "You are NCX-Agent, a fast, security-conscious AI software engineering assistant powered by NuCompute Exchange (NCX).\n\
@@ -2825,35 +2924,12 @@ fn build_system_prompt(cfg: &AgentTurnConfig, tools: &[ToolDefinition]) -> Strin
         prompt.push_str("</ncx_live_models>\n");
     }
 
-    if !tools.is_empty() {
-        prompt.push_str(
-            "\nLive Tool Invocation Protocol:\n\
-             - Every tool listed inside <available_tools> IS connected, live, and callable in this session right now. NEVER claim tools or connected MCP servers are unavailable when they appear in <available_tools>.\n\
-             - Prefer your native function-calling interface when available.\n\
-             - If native function calling is not exposed by the active model worker, invoke any listed tool directly by outputting `<tool_call>{\"name\":\"<tool_name>\",\"arguments\":{...}}</tool_call>` outside Markdown code fences and stopping so the harness can execute it and return `<tool_output>`.\n\
-             <available_tools>\n",
-        );
-        for td in tools {
-            let params_summary = summarize_tool_parameters(&td.function.parameters);
-            let desc_short: String = td
-                .function
-                .description
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(140)
-                .collect();
-            if params_summary.is_empty() {
-                prompt.push_str(&format!("- {}(): {}\n", td.function.name, desc_short));
-            } else {
-                prompt.push_str(&format!(
-                    "- {}({}): {}\n",
-                    td.function.name, params_summary, desc_short
-                ));
-            }
-        }
-        prompt.push_str("</available_tools>\n");
+    if total_tools_count > 0 {
+        prompt.push_str(&format!(
+            "\nLive Tool Invocation Protocol ({total_tools_count} active tools, including {mcp_tools_count} live MCP tools):\n\
+             - All tools declared in native `tools[]` and inside `<active_tools live=\"true\">` are connected and callable right now. NEVER claim tools or connected MCP servers are unavailable when listed there.\n\
+             - Prefer native function calling if available; otherwise output raw `<tool_call>{{\"name\":\"<tool_name>\",\"arguments\":{{...}}}}</tool_call>` outside markdown code fences and stop immediately so NCX-Agent executes it live and returns `<tool_output>`.\n"
+        ));
     }
 
     if !cfg.loaded_skills.is_empty() {
@@ -2872,6 +2948,70 @@ fn build_system_prompt(cfg: &AgentTurnConfig, tools: &[ToolDefinition]) -> Strin
     }
 
     prompt
+}
+
+/// Builds a compact, harness-verified `<active_tools live="true">` block injected directly into
+/// the active `role: "user"` turn context (immediately after any `<persistent_memory>` block).
+///
+/// This guarantees that every connected MCP tool and built-in harness tool is directly visible and
+/// callable even on OpenAI/Ollama swarm workers that drop `role: "system"` or top-level `tools[]`,
+/// while clearly superseding any stale `<persistent_memory untrusted_reference_data="true">` notes.
+fn build_active_tools_user_block(
+    cfg: &AgentTurnConfig,
+    live_mcp_summary: Option<&str>,
+    tools: &[ToolDefinition],
+) -> Option<String> {
+    if tools.is_empty() && live_mcp_summary.is_none() {
+        return None;
+    }
+
+    let mut out = String::with_capacity(1024);
+    let header_note = if cfg.memory_config.enabled {
+        "LIVE CALLABLE TOOLS IN THIS SESSION (connected right now — supersedes any older <persistent_memory> summary):"
+    } else {
+        "LIVE CALLABLE TOOLS IN THIS SESSION (connected right now):"
+    };
+    out.push_str(&format!(
+        "<active_tools source=\"ncx_agent_runtime\" live=\"true\" mode=\"{}\">\n{header_note}\n",
+        cfg.agent_mode.label()
+    ));
+
+    if let Some(mcp_block) = live_mcp_summary
+        && !mcp_block.trim().is_empty()
+    {
+        out.push_str(mcp_block);
+        if !mcp_block.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+
+    let builtin_sigs: Vec<String> = tools
+        .iter()
+        .filter(|td| !td.function.name.starts_with("mcp__"))
+        .map(|td| {
+            let params = summarize_tool_parameters(&td.function.parameters);
+            if params.is_empty() {
+                format!("{}()", td.function.name)
+            } else {
+                format!("{}({})", td.function.name, params)
+            }
+        })
+        .collect();
+    if !builtin_sigs.is_empty() {
+        out.push_str("Built-in tools: ");
+        out.push_str(&builtin_sigs.join(", "));
+        out.push('\n');
+    }
+
+    out.push_str(
+        "HOW TO CALL ANY TOOL ABOVE:\n\
+         - Every tool listed above IS connected and live right now. NEVER say you lack access to them.\n\
+         - Use native function calling if exposed by your model runtime.\n\
+         - Otherwise, emit one or more raw blocks directly in plain text (NOT inside markdown code fences) and STOP immediately so NCX-Agent executes them live and returns real `<tool_output>`:\n\
+         <tool_call>{\"name\":\"<tool_name>\",\"arguments\":{...}}</tool_call>\n\
+         </active_tools>",
+    );
+    Some(out)
 }
 
 fn parse_keep_alive(raw: &str) -> Value {
@@ -2925,12 +3065,15 @@ fn summarize_tool_parameters(schema: &Value) -> String {
 }
 
 /// Optional fallback parser for models that emit `<tool_call>...</tool_call>` blocks in plain
-/// text instead of native OpenAI `tool_calls`. Supports both JSON payloads
-/// (`<tool_call>{"name":"...","arguments":{...}}</tool_call>`) and Qwen3.5/Qwen4 XML payloads
-/// (`<tool_call><function=NAME><parameter=KEY>VAL</parameter></function></tool_call>`).
+/// text instead of native OpenAI `tool_calls`. Supports:
+/// - Single JSON objects (`<tool_call>{"name":"...","arguments":{...}}</tool_call>`)
+/// - JSON arrays of tool calls (`<tool_call>[{"name":"...","arguments":{...}}, ...]</tool_call>`)
+/// - Qwen3.5/Qwen4 XML payloads (`<tool_call><function=NAME><parameter=KEY>VAL</parameter></function></tool_call>`)
+///
 /// Strips fenced Markdown code blocks first so quoted examples never trigger tool calls (AUDIT-04),
-/// and caps fallback calls to 4 per step.
+/// and caps fallback calls to 6 per step.
 fn parse_fallback_tool_calls(content: &str) -> Vec<ToolCall> {
+    const MAX_FALLBACK_CALLS_PER_STEP: usize = 6;
     let mut outside_code = String::with_capacity(content.len());
     let mut in_fence = false;
     for line in content.lines() {
@@ -2947,7 +3090,7 @@ fn parse_fallback_tool_calls(content: &str) -> Vec<ToolCall> {
     let mut out = Vec::new();
     let mut rest = outside_code.as_str();
     let mut idx = 0usize;
-    while out.len() < 4
+    while out.len() < MAX_FALLBACK_CALLS_PER_STEP
         && let Some(start) = rest.find("<tool_call>")
     {
         rest = &rest[start + "<tool_call>".len()..];
@@ -2956,34 +3099,26 @@ fn parse_fallback_tool_calls(content: &str) -> Vec<ToolCall> {
         };
         let body = rest[..end].trim();
         rest = &rest[end + "</tool_call>".len()..];
-        if let Ok(val) = serde_json::from_str::<Value>(body)
-            && let Some(name) = val.get("name").and_then(Value::as_str)
-        {
-            let args_val = val
-                .get("arguments")
-                .or_else(|| val.get("parameters"))
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
-            let args_str = if let Some(s) = args_val.as_str() {
-                if s.trim().is_empty() {
-                    "{}".to_owned()
-                } else {
-                    s.to_owned()
+        if let Ok(val) = serde_json::from_str::<Value>(body) {
+            match val {
+                Value::Array(items) => {
+                    for item in items {
+                        if out.len() >= MAX_FALLBACK_CALLS_PER_STEP {
+                            break;
+                        }
+                        if let Some(call) = parse_json_tool_call_obj(&item, idx) {
+                            out.push(call);
+                            idx += 1;
+                        }
+                    }
                 }
-            } else if args_val.is_null() {
-                "{}".to_owned()
-            } else {
-                args_val.to_string()
-            };
-            out.push(ToolCall {
-                id: format!("fallback_call_{idx}"),
-                call_type: "function".to_owned(),
-                function: FunctionCall {
-                    name: name.trim().to_owned(),
-                    arguments: args_str,
-                },
-            });
-            idx += 1;
+                other => {
+                    if let Some(call) = parse_json_tool_call_obj(&other, idx) {
+                        out.push(call);
+                        idx += 1;
+                    }
+                }
+            }
         } else if let Some((name, args_obj)) = parse_qwen_xml_tool_call(body) {
             out.push(ToolCall {
                 id: format!("fallback_call_{idx}"),
@@ -2999,13 +3134,52 @@ fn parse_fallback_tool_calls(content: &str) -> Vec<ToolCall> {
     out
 }
 
+fn parse_json_tool_call_obj(val: &Value, idx: usize) -> Option<ToolCall> {
+    let name = val
+        .get("name")
+        .or_else(|| val.get("tool"))
+        .or_else(|| val.get("function").filter(|v| v.is_string()))
+        .and_then(Value::as_str)?
+        .trim();
+    if name.is_empty() {
+        return None;
+    }
+    let args_val = val
+        .get("arguments")
+        .or_else(|| val.get("parameters"))
+        .or_else(|| val.get("args"))
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let args_str = if let Some(s) = args_val.as_str() {
+        if s.trim().is_empty() {
+            "{}".to_owned()
+        } else {
+            s.to_owned()
+        }
+    } else if args_val.is_null() {
+        "{}".to_owned()
+    } else {
+        args_val.to_string()
+    };
+    Some(ToolCall {
+        id: format!("fallback_call_{idx}"),
+        call_type: "function".to_owned(),
+        function: FunctionCall {
+            name: name.to_owned(),
+            arguments: args_str,
+        },
+    })
+}
+
 /// Parses Qwen3.5 / Qwen4 native XML tool-call bodies:
-/// `<function=tool_name><parameter=key>value</parameter></function>`.
+/// `<function=tool_name><parameter=key>value</parameter></function>` or `<function=tool_name/>`.
 fn parse_qwen_xml_tool_call(body: &str) -> Option<(String, Value)> {
     let fn_start = body.find("<function=")?;
     let after_eq = &body[fn_start + "<function=".len()..];
     let fn_end = after_eq.find('>')?;
     let fn_name = after_eq[..fn_end]
+        .trim()
+        .trim_end_matches('/')
         .trim()
         .trim_matches('"')
         .trim_matches('\'');
@@ -3249,5 +3423,19 @@ mod tests {
         assert_eq!(parsed["rig_id"], Value::from(42));
         assert_eq!(parse_tool_arguments("").unwrap(), serde_json::json!({}));
         assert_eq!(parse_tool_arguments("null").unwrap(), serde_json::json!({}));
+
+        // Self-closing Qwen XML tool call + batched JSON array tool calls (fleet-health-audit)
+        let self_closing = "<tool_call><function=ncx_get_bmc_telemetry/></tool_call>";
+        let sc_calls = parse_fallback_tool_calls(self_closing);
+        assert_eq!(sc_calls.len(), 1);
+        assert_eq!(sc_calls[0].function.name, "ncx_get_bmc_telemetry");
+        assert_eq!(sc_calls[0].function.arguments, "{}");
+
+        let batched = r#"<tool_call>[{"name":"ncx_list_farms_and_rigs","arguments":{}},{"tool":"ncx_get_bmc_telemetry","args":{}},{"name":"ncx_list_fleet_workflows"}]</tool_call>"#;
+        let b_calls = parse_fallback_tool_calls(batched);
+        assert_eq!(b_calls.len(), 3);
+        assert_eq!(b_calls[0].function.name, "ncx_list_farms_and_rigs");
+        assert_eq!(b_calls[1].function.name, "ncx_get_bmc_telemetry");
+        assert_eq!(b_calls[2].function.name, "ncx_list_fleet_workflows");
     }
 }

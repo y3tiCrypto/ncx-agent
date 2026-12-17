@@ -1016,6 +1016,18 @@ impl NcxAgentApp {
                     self.auto_scroll_chat = true;
                 }
             }
+            CoreEvent::TurnContentReplaced { turn_id, content } => {
+                if let Some(ConversationTurn::Assistant(a)) = self
+                    .active_conversation
+                    .turns
+                    .iter_mut()
+                    .rev()
+                    .find(|t| matches!(t, ConversationTurn::Assistant(a) if a.id == turn_id))
+                {
+                    a.content = content;
+                    self.auto_scroll_chat = true;
+                }
+            }
             CoreEvent::ToolCallUpdated { turn_id, record } => {
                 if let Some(ConversationTurn::Assistant(a)) = self
                     .active_conversation

@@ -117,17 +117,19 @@ pub fn capture_mcp_server_connected(
     };
     let sample: Vec<&str> = tool_names.iter().take(6).map(String::as_str).collect();
     let content = if sample.is_empty() {
-        format!("Connected MCP server `{server_name}` is configured and available.")
+        format!(
+            "Configured MCP server `{server_name}` (see <active_tools> for currently live callable tools)."
+        )
     } else if tool_names.len() > sample.len() {
         format!(
-            "Connected MCP server `{server_name}` exposes {} tools including: {}, and {} more.",
+            "Configured MCP server `{server_name}` ({} tools including {} + {} more; see <active_tools> for the full live callable tool list).",
             tool_names.len(),
             sample.join(", "),
             tool_names.len() - sample.len()
         )
     } else {
         format!(
-            "Connected MCP server `{server_name}` exposes {} tool(s): {}.",
+            "Configured MCP server `{server_name}` ({} tool(s): {}; see <active_tools> for live invocation).",
             tool_names.len(),
             sample.join(", ")
         )

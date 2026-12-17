@@ -1610,7 +1610,7 @@ async fn e2e_mcp_tool_calling_supports_catalog_unprefixed_alias_and_qwen_fallbac
                         "index": 0,
                         "message": {
                             "role": "assistant",
-                            "content": "Querying BMC telemetry...\n<tool_call>\n<function=ncx_get_bmc_telemetry>\n</function>\n</tool_call>"
+                            "content": "Querying BMC telemetry...\n<tool_call>\n<function=ncx_get_bmc_telemetry>\n</function>\n</tool_call>\n<tool_call>{\"name\":\"nonexistent_spoof_tool\",\"arguments\":{}}</tool_call>"
                         },
                         "finish_reason": "stop"
                     }]
@@ -1655,13 +1655,18 @@ async fn e2e_mcp_tool_calling_supports_catalog_unprefixed_alias_and_qwen_fallbac
     let client = NcxClient::from_profile(&profile, None).unwrap();
     let approvals = Arc::new(ApprovalBroker::new());
     let seen_approvals = Arc::new(Mutex::new(Vec::<String>::new()));
+    let replaced_contents = Arc::new(Mutex::new(Vec::<String>::new()));
 
     struct AutoApproveMcpSink {
         approvals: Arc<ApprovalBroker>,
         seen: Arc<Mutex<Vec<String>>>,
+        replaced: Arc<Mutex<Vec<String>>>,
     }
     impl AgentEventSink for AutoApproveMcpSink {
         fn on_stream_delta(&self, _turn_id: Uuid, _content: String, _reasoning: String) {}
+        fn on_content_replace(&self, _turn_id: Uuid, content: String) {
+            self.replaced.lock().unwrap().push(content);
+        }
         fn on_tool_update(&self, _turn_id: Uuid, _record: ToolInvocationRecord) {}
         fn on_approval_required(&self, request: ApprovalRequest) {
             self.seen.lock().unwrap().push(request.source_label);
@@ -1673,6 +1678,7 @@ async fn e2e_mcp_tool_calling_supports_catalog_unprefixed_alias_and_qwen_fallbac
     let sink: Arc<dyn AgentEventSink> = Arc::new(AutoApproveMcpSink {
         approvals: Arc::clone(&approvals),
         seen: Arc::clone(&seen_approvals),
+        replaced: Arc::clone(&replaced_contents),
     });
 
     let mut conv = Conversation::new();
@@ -1680,6 +1686,24 @@ async fn e2e_mcp_tool_calling_supports_catalog_unprefixed_alias_and_qwen_fallbac
         "Inspect Redfish BMC hardware sensor telemetry. 1. Call `ncx_get_bmc_telemetry`."
             .to_owned(),
     );
+
+    let tmp_root = std::env::temp_dir().join(format!("ncx_e2e_mcp_{}", Uuid::new_v4()));
+    let logs_dir = tmp_root.join("logs");
+    let media_dir = tmp_root.join("generated");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    std::fs::create_dir_all(&media_dir).unwrap();
+
+    let mem_cfg = MemoryConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let recalled_bundle = RecalledMemoryBundle {
+        recalled_block: Some(
+            "<persistent_memory untrusted_reference_data=\"true\">\n- MCP Server Connected: ncx-compute\n</persistent_memory>"
+                .to_owned(),
+        ),
+        ..Default::default()
+    };
 
     let cfg = AgentTurnConfig {
         profile_id: profile.id,
@@ -1690,12 +1714,12 @@ async fn e2e_mcp_tool_calling_supports_catalog_unprefixed_alias_and_qwen_fallbac
         inference: InferenceDefaults::default(),
         workspace_path: None,
         loaded_skills: Vec::new(),
-        memory_config: MemoryConfig::default(),
+        memory_config: mem_cfg,
         memory_store: None,
         memory_master_key: None,
-        recalled_bundle: RecalledMemoryBundle::default(),
+        recalled_bundle,
         available_models: Arc::from([]),
-        generated_media_dir: std::env::temp_dir().join("ncx_e2e_mcp_media"),
+        generated_media_dir: media_dir,
         forced_media_kind: None,
     };
 
@@ -1718,20 +1742,46 @@ async fn e2e_mcp_tool_calling_supports_catalog_unprefixed_alias_and_qwen_fallbac
     mcp.write().await.disconnect_all().await;
     mcp_server.abort();
 
-    // Verify step 1 request exposed both clean underscore OpenAI tool name AND `<available_tools>` catalog!
+    // Parse step 1 JSON payload to verify `<active_tools live="true">` is injected inside the
+    // `role: "user"` message AFTER `<persistent_memory>`, even if a backend drops `role: "system"`.
+    let req0_body = captured_reqs[0].split("\r\n\r\n").nth(1).unwrap_or("");
+    let req0_json: serde_json::Value = serde_json::from_str(req0_body).unwrap();
+    let msgs = req0_json["messages"].as_array().unwrap();
+    let user_msg = msgs
+        .iter()
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("");
+    let mem_pos = user_msg
+        .find("<persistent_memory")
+        .expect("expected recalled persistent_memory in user message");
+    let active_pos = user_msg
+        .find("<active_tools")
+        .expect("expected live <active_tools> manifest in user message");
     assert!(
-        captured_reqs[0].contains("mcp__ncx_compute__ncx_get_bmc_telemetry"),
-        "expected sanitized underscore MCP tool name in request"
+        active_pos > mem_pos,
+        "expected <active_tools> after <persistent_memory> so live tools supersede stale memory"
     );
     assert!(
-        captured_reqs[0].contains("<available_tools>"),
-        "expected live <available_tools> catalog in system prompt"
+        user_msg.contains("ncx_get_bmc_telemetry(rig_id?)"),
+        "expected unprefixed live MCP tool signature in <active_tools>"
+    );
+    assert!(
+        !captured_reqs[0]
+            .to_ascii_lowercase()
+            .contains("x-ncx-context-pin"),
+        "X-NCX-Context-Pin must be omitted when dynamic MCP tools are attached"
+    );
+    assert!(
+        captured_reqs[0].contains("mcp__ncx_compute__ncx_get_bmc_telemetry"),
+        "expected sanitized underscore MCP tool name in native tools[]"
     );
     // Verify step 2 received real Redfish BMC output back from the mock MCP server!
     assert!(
         captured_reqs[1].contains("Supermicro AS-4125GS"),
         "expected step 2 to receive MCP tool output from ncx_get_bmc_telemetry"
     );
+    // Only the real `ncx_get_bmc_telemetry` call executed; `nonexistent_spoof_tool` was filtered out!
     assert_eq!(res.tool_invocations.len(), 1);
     assert_eq!(res.tool_invocations[0].status, ToolStatus::Succeeded);
     assert!(
@@ -1745,10 +1795,32 @@ async fn e2e_mcp_tool_calling_supports_catalog_unprefixed_alias_and_qwen_fallbac
         "raw <tool_call> XML should be stripped from displayed final_content"
     );
     assert!(
+        replaced_contents
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| !c.contains("<tool_call>")),
+        "expected on_content_replace callback to strip raw <tool_call> tags from live UI"
+    );
+    assert!(
         seen_approvals
             .lock()
             .unwrap()
             .iter()
             .any(|s| s == "MCP: ncx-compute")
     );
+    // Verify redacted per-step diagnostic log line was written cleanly without prompt content.
+    let log_text = std::fs::read_to_string(logs_dir.join("ncx-agent.log")).unwrap_or_default();
+    assert!(
+        log_text.contains("turn_step step=0")
+            && log_text.contains("mcp_tools=1")
+            && log_text.contains("fallback_calls=1")
+            && log_text.contains("pin=false"),
+        "expected redacted turn_step telemetry in logs/ncx-agent.log, got: {log_text}"
+    );
+    assert!(
+        !log_text.contains("Supermicro"),
+        "diagnostic log must never include tool outputs or user prompt text"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }

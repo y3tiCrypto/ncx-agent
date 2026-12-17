@@ -303,9 +303,73 @@ impl McpManager {
             .collect()
     }
 
+    /// Total number of tools currently exposed across all connected MCP servers.
+    pub fn connected_tool_count(&self) -> usize {
+        self.connected.values().map(|c| c.tools.len()).sum()
+    }
+
+    /// Formats a compact, deterministic, sanitized summary of all live connected MCP tools
+    /// (`name(param1, param2?)`) for injection into the active turn context so models that ignore
+    /// `role: "system"` or OpenAI `tools[]` still see every live callable MCP tool right away.
+    ///
+    /// Uses unambiguous unprefixed tool names (e.g. `ncx_get_bmc_telemetry`) when safe, and falls
+    /// back to canonical `mcp__<server>__<tool>` if two servers expose the same name or collide
+    /// with a reserved built-in tool (AUDIT-04).
+    pub fn format_live_mcp_summary(&self) -> Option<String> {
+        let mut servers: Vec<(&String, &ConnectedServer)> = self
+            .connected
+            .iter()
+            .filter(|(_, conn)| !conn.tools.is_empty())
+            .collect();
+        if servers.is_empty() {
+            return None;
+        }
+        servers.sort_by(|a, b| a.0.cmp(b.0));
+
+        // Count normalized unprefixed names across connected servers to detect collisions.
+        let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, conn) in &servers {
+            for tool in &conn.tools {
+                *name_counts
+                    .entry(sanitize_mcp_segment(&tool.name))
+                    .or_insert(0) += 1;
+            }
+        }
+
+        let mut out = String::with_capacity(1024);
+        for (server_name, conn) in servers {
+            let safe_server = sanitize_inline_ident(server_name, 48);
+            let mut tools: Vec<&McpToolDef> = conn.tools.iter().collect();
+            tools.sort_by(|a, b| a.name.cmp(&b.name));
+            out.push_str(&format!(
+                "MCP server `{safe_server}` ({} live tools):\n",
+                tools.len()
+            ));
+            for tool in tools {
+                let norm = sanitize_mcp_segment(&tool.name);
+                let collides = is_reserved_builtin_tool_name(&tool.name)
+                    || is_reserved_builtin_tool_name(&norm)
+                    || name_counts.get(&norm).copied().unwrap_or(0) > 1;
+                let callable_name = if collides {
+                    namespaced_tool_name(server_name, &tool.name)
+                } else {
+                    sanitize_inline_ident(&tool.name, 64)
+                };
+                let params = summarize_mcp_schema_params(&tool.input_schema);
+                if params.is_empty() {
+                    out.push_str(&format!("- {callable_name}()\n"));
+                } else {
+                    out.push_str(&format!("- {callable_name}({params})\n"));
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// Exports all connected MCP server tools as namespaced OpenAI tool schemas in deterministic
     /// `(server_name, tool_name)` order for stable KV-cache prefix reuse.
-    /// Sanitizes external tool descriptions to reduce prompt-injection tag spoofing (AUDIT-04).
+    /// Compacts descriptions and schema metadata to stay well within swarm worker context budgets,
+    /// and sanitizes external descriptions to reduce prompt-injection tag spoofing (AUDIT-04).
     pub fn openai_tool_definitions(&self) -> Vec<ToolDefinition> {
         let mut defs = Vec::new();
         let mut servers: Vec<(&String, &ConnectedServer)> = self.connected.iter().collect();
@@ -319,8 +383,11 @@ impl McpManager {
                 let raw_desc = tool.description.as_deref().unwrap_or("MCP server tool");
                 let clean_desc: String = raw_desc
                     .replace(['<', '>'], " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
                     .chars()
-                    .take(512)
+                    .take(240)
                     .collect();
                 let desc = format!("[MCP:{server_name} | alias:{}] {clean_desc}", tool.name);
                 let params = normalize_tool_parameters(&tool.input_schema);
@@ -569,11 +636,66 @@ fn normalize_tool_parameters(schema: &Value) -> Value {
         Some(map) => map.clone(),
         None => serde_json::Map::new(),
     };
+    // Strip non-essential JSON Schema metadata that inflates token counts or upsets strict runtimes.
+    obj.remove("$schema");
+    obj.remove("title");
     obj.entry("type".to_owned())
         .or_insert_with(|| json!("object"));
-    obj.entry("properties".to_owned())
-        .or_insert_with(|| json!({}));
+    if let Some(Value::Object(props)) = obj.get_mut("properties") {
+        for prop_val in props.values_mut() {
+            if let Some(prop_obj) = prop_val.as_object_mut() {
+                prop_obj.remove("title");
+                if let Some(Value::String(desc)) = prop_obj.get_mut("description") {
+                    let compact: String = desc
+                        .replace(['<', '>'], " ")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(120)
+                        .collect();
+                    *desc = compact;
+                }
+            }
+        }
+    } else {
+        obj.insert("properties".to_owned(), json!({}));
+    }
     Value::Object(obj)
+}
+
+fn sanitize_inline_ident(raw: &str, max_len: usize) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(max_len)
+        .collect()
+}
+
+fn summarize_mcp_schema_params(schema: &Value) -> String {
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return String::new();
+    };
+    let required: std::collections::HashSet<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut keys: Vec<&String> = props.keys().collect();
+    keys.sort();
+    keys.into_iter()
+        .take(8)
+        .filter_map(|k| {
+            let safe = sanitize_inline_ident(k, 48);
+            if safe.is_empty() {
+                None
+            } else if required.contains(k.as_str()) {
+                Some(safe)
+            } else {
+                Some(format!("{safe}?"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn is_reserved_builtin_tool_name(name: &str) -> bool {
@@ -712,6 +834,10 @@ mod tests {
         let defs = mgr.openai_tool_definitions();
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].function.name, "mcp__local_test__echo_ping");
+        assert_eq!(mgr.connected_tool_count(), 1);
+        let live_summary = mgr.format_live_mcp_summary().unwrap();
+        assert!(live_summary.contains("MCP server `local-test` (1 live tools):"));
+        assert!(live_summary.contains("- echo_ping(msg?)"));
 
         // Canonical underscore-sanitized namespaced resolution
         let (srv, tool, req_app) = mgr.resolve_tool("mcp__local_test__echo_ping").unwrap();
