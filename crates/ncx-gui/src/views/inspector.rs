@@ -199,7 +199,14 @@ pub fn show_body(app: &mut NcxAgentApp, ui: &mut Ui) {
                 .color(p.text_muted),
         );
         ui.add_space(6.0);
-        kv_row(ui, &p, "Mode", app.config.agent_mode.label());
+        let mode_label = if app.config.agent_mode == ncx_core::AgentMode::Agent
+            && app.config.approval_policy.is_turbo()
+        {
+            "Agent · Turbo"
+        } else {
+            app.config.agent_mode.label()
+        };
+        kv_row(ui, &p, "Mode", mode_label);
         kv_row(ui, &p, "Context", &ctx_label);
         kv_row(ui, &p, "Routing", &app.config.inference.routing_mode);
         kv_row(ui, &p, "Models", &format!("{} live", app.models.len()));

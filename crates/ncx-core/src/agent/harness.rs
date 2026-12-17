@@ -45,6 +45,8 @@ const DELTA_COALESCE_MS: u64 = 16;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
     Mode(AgentMode),
+    /// `/turbo [on|off]` toggles Antigravity-style Turbo auto-approval mode.
+    Turbo(Option<bool>),
     /// `/plan <task>` switches to Plan mode and immediately dispatches a structured read-only plan turn.
     PlanTask(String),
     /// `/btw <question>` asks a quick concurrent side question without interrupting the main chat.
@@ -145,6 +147,12 @@ pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         }
         "/agent" => Some(SlashCommand::Mode(AgentMode::Agent)),
         "/chat" => Some(SlashCommand::Mode(AgentMode::Chat)),
+        "/turbo" => match arg.to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "enable" => Some(SlashCommand::Turbo(Some(true))),
+            "off" | "false" | "0" | "disable" => Some(SlashCommand::Turbo(Some(false))),
+            "" => Some(SlashCommand::Turbo(None)),
+            _ => None,
+        },
         "/btw" if !arg.is_empty() => Some(SlashCommand::Btw(arg.to_owned())),
         "/goal" if !arg.is_empty() => Some(SlashCommand::Goal(arg.to_owned())),
         "/schedule" => match parse_schedule_command_args(arg) {
@@ -920,6 +928,19 @@ pub async fn run_agent_turn(
                     &sink,
                 )
                 .await
+            } else if call.function.name == "read_mcp_resource" {
+                saw_untrusted_tool_output = true;
+                execute_mcp_resource_call(
+                    &call,
+                    cfg,
+                    mcp,
+                    approvals,
+                    session_approved_tools,
+                    turn_id,
+                    cancel,
+                    &sink,
+                )
+                .await
             } else {
                 saw_untrusted_tool_output = true;
                 execute_single_tool_call(
@@ -1168,6 +1189,205 @@ async fn execute_web_tool_call(
     let wrapped = format!(
         "<tool_output tool=\"{}\" status=\"{:?}\" untrusted_external_data=\"true\">\n{}\n</tool_output>",
         record.tool_name, record.status, record.output
+    );
+    (
+        record,
+        ChatMessage::tool_result(call.id.clone(), call.function.name.clone(), wrapped),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_mcp_resource_call(
+    call: &ToolCall,
+    cfg: &AgentTurnConfig,
+    mcp: &Arc<tokio::sync::RwLock<McpManager>>,
+    approvals: &Arc<ApprovalBroker>,
+    session_approved_tools: &Arc<Mutex<HashSet<String>>>,
+    turn_id: Uuid,
+    cancel: &CancellationToken,
+    sink: &Arc<dyn AgentEventSink>,
+) -> (ToolInvocationRecord, ChatMessage) {
+    let start = Instant::now();
+    let parsed_args: Value = match parse_tool_arguments(&call.function.arguments) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("Invalid JSON arguments for `read_mcp_resource`: {e}");
+            let rec = ToolInvocationRecord {
+                call_id: call.id.clone(),
+                tool_name: call.function.name.clone(),
+                source_label: "MCP Resource".to_owned(),
+                arguments_json: call.function.arguments.clone(),
+                diff_preview: None,
+                output: msg.clone(),
+                status: ToolStatus::Failed,
+                duration_ms: 0,
+            };
+            sink.on_tool_update(turn_id, rec.clone());
+            return (
+                rec,
+                ChatMessage::tool_result(call.id.clone(), call.function.name.clone(), msg),
+            );
+        }
+    };
+
+    let uri = parsed_args
+        .get("uri")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let server_hint = parsed_args
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let resolved = {
+        let guard = mcp.read().await;
+        guard.resolve_resource(server_hint.as_deref(), &uri)
+    };
+    let Some((srv, target_uri, req_app)) = resolved else {
+        let msg = format!("No connected MCP server exposes resource `{uri}`.");
+        let rec = ToolInvocationRecord {
+            call_id: call.id.clone(),
+            tool_name: call.function.name.clone(),
+            source_label: "MCP Resource".to_owned(),
+            arguments_json: call.function.arguments.clone(),
+            diff_preview: None,
+            output: msg.clone(),
+            status: ToolStatus::Failed,
+            duration_ms: 0,
+        };
+        sink.on_tool_update(turn_id, rec.clone());
+        return (
+            rec,
+            ChatMessage::tool_result(call.id.clone(), call.function.name.clone(), msg),
+        );
+    };
+
+    let session_approved = session_approved_tools
+        .lock()
+        .map(|s| s.contains(&call.function.name))
+        .unwrap_or(false);
+    let verdict = evaluate_tool_policy(
+        cfg.agent_mode,
+        cfg.approval_policy,
+        &call.function.name,
+        RiskLevel::ReadOnly,
+        true,
+        req_app,
+        session_approved,
+    );
+
+    let mut record = ToolInvocationRecord {
+        call_id: call.id.clone(),
+        tool_name: call.function.name.clone(),
+        source_label: format!("MCP: {srv}"),
+        arguments_json: call.function.arguments.clone(),
+        diff_preview: None,
+        output: String::new(),
+        status: ToolStatus::PendingApproval,
+        duration_ms: 0,
+    };
+
+    match verdict {
+        PolicyVerdict::Deny(reason) => {
+            record.status = ToolStatus::Rejected;
+            record.output = format!("Blocked by policy: {reason}");
+            sink.on_tool_update(turn_id, record.clone());
+            return (
+                record.clone(),
+                ChatMessage::tool_result(
+                    call.id.clone(),
+                    call.function.name.clone(),
+                    record.output,
+                ),
+            );
+        }
+        PolicyVerdict::RequireApproval => {
+            sink.on_tool_update(turn_id, record.clone());
+            let req_id = Uuid::new_v4();
+            let Ok(rx) = approvals.register(req_id) else {
+                record.status = ToolStatus::Failed;
+                record.output = "Internal approval broker error".to_owned();
+                sink.on_tool_update(turn_id, record.clone());
+                return (
+                    record.clone(),
+                    ChatMessage::tool_result(
+                        call.id.clone(),
+                        call.function.name.clone(),
+                        record.output,
+                    ),
+                );
+            };
+            sink.on_approval_required(ApprovalRequest {
+                id: req_id,
+                tool_name: call.function.name.clone(),
+                source_label: format!("MCP: {srv}"),
+                summary: format!("Read MCP resource `{target_uri}` from `{srv}`"),
+                risk: RiskLevel::ReadOnly,
+                warnings: vec![format!("External MCP server `{srv}` will be queried")],
+                preview: serde_json::json!({ "server": srv, "uri": target_uri }).to_string(),
+                is_diff: false,
+            });
+            let decision = tokio::select! {
+                _ = cancel.cancelled() => {
+                    approvals.cancel_pending(req_id);
+                    ApprovalDecision::Reject("Cancelled by user".to_owned())
+                }
+                res = rx => res.unwrap_or_else(|_| ApprovalDecision::Reject("Approval prompt closed".to_owned())),
+            };
+            match decision {
+                ApprovalDecision::ApproveOnce => {}
+                ApprovalDecision::ApproveSession => {
+                    if let Ok(mut set) = session_approved_tools.lock() {
+                        set.insert(call.function.name.clone());
+                    }
+                }
+                ApprovalDecision::Reject(reason) => {
+                    record.status = ToolStatus::Rejected;
+                    record.output = format!("User rejected MCP resource read: {reason}");
+                    record.duration_ms = start.elapsed().as_millis() as u64;
+                    sink.on_tool_update(turn_id, record.clone());
+                    return (
+                        record.clone(),
+                        ChatMessage::tool_result(
+                            call.id.clone(),
+                            call.function.name.clone(),
+                            record.output,
+                        ),
+                    );
+                }
+            }
+        }
+        PolicyVerdict::AllowImmediately => {}
+    }
+
+    record.status = ToolStatus::Running;
+    sink.on_tool_update(turn_id, record.clone());
+
+    let res = {
+        let guard = mcp.read().await;
+        guard.read_resource(&srv, &target_uri, cancel).await
+    };
+    record.duration_ms = start.elapsed().as_millis() as u64;
+    match res {
+        Ok(text) => {
+            record.output = text;
+            record.clamp_output_for_memory();
+            record.status = ToolStatus::Succeeded;
+        }
+        Err(e) => {
+            record.output = format!("MCP resource read failed: {e}");
+            record.status = ToolStatus::Failed;
+        }
+    }
+    sink.on_tool_update(turn_id, record.clone());
+    let bounded: String = record.output.chars().take(16_000).collect();
+    let wrapped = format!(
+        "<tool_output tool=\"{}\" status=\"{:?}\" untrusted_external_data=\"true\">\n{}\n</tool_output>",
+        record.tool_name, record.status, bounded
     );
     (
         record,
@@ -2827,6 +3047,20 @@ async fn assemble_tools(
             defs.extend(media_tool_definitions(cfg));
             let guard = mcp.read().await;
             defs.extend(guard.openai_tool_definitions());
+            if guard.has_resources() {
+                defs.push(ToolDefinition::function(
+                    "read_mcp_resource",
+                    "Read a live resource URI (e.g. `ncx://templates/docker`) exposed by a connected MCP server.",
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "uri": { "type": "string", "description": "Exact MCP resource URI to read" },
+                            "server": { "type": "string", "description": "Optional connected MCP server name" }
+                        },
+                        "required": ["uri"]
+                    }),
+                ));
+            }
             defs
         }
     }
@@ -2860,7 +3094,11 @@ fn build_system_prompt(
 
     match cfg.agent_mode {
         AgentMode::Agent => {
-            prompt.push_str("Current Mode: Agent (full workspace tools & connected MCP tools available; mutating/shell actions require user approval).\n");
+            if cfg.approval_policy.is_turbo() {
+                prompt.push_str("Current Mode: Agent · Turbo (full workspace tools & connected MCP tools auto-approved; high-risk commands and sensitive files still require explicit approval).\n");
+            } else {
+                prompt.push_str("Current Mode: Agent (full workspace tools & connected MCP tools available; mutating/shell actions require user approval).\n");
+            }
         }
         AgentMode::Plan => {
             prompt.push_str("Current Mode: Plan (Read-Only). Inspect the workspace and propose a clear step-by-step plan without modifying files or executing shell commands.\n");
@@ -3286,6 +3524,18 @@ mod tests {
         assert_eq!(
             parse_slash_command("/plan"),
             Some(SlashCommand::Mode(AgentMode::Plan))
+        );
+        assert_eq!(
+            parse_slash_command("/turbo"),
+            Some(SlashCommand::Turbo(None))
+        );
+        assert_eq!(
+            parse_slash_command("/turbo on"),
+            Some(SlashCommand::Turbo(Some(true)))
+        );
+        assert_eq!(
+            parse_slash_command("/turbo off"),
+            Some(SlashCommand::Turbo(Some(false)))
         );
         assert_eq!(
             parse_slash_command("/model qwen4"),

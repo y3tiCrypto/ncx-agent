@@ -2674,6 +2674,36 @@ impl BackendActor {
                     })
                     .await;
             }
+            SlashCommand::Turbo(explicit) => {
+                let enable = explicit.unwrap_or(!self.config.approval_policy.is_turbo());
+                self.config.approval_policy = if enable {
+                    crate::config::ApprovalPolicy::Turbo
+                } else {
+                    crate::config::ApprovalPolicy::AutoReadAskMutate
+                };
+                self.save_config_async().await;
+                self.bridge
+                    .emit_async(CoreEvent::ConfigUpdated {
+                        config: Box::new(self.config.clone()),
+                        has_api_key: self.has_api_key,
+                    })
+                    .await;
+                self.bridge
+                    .emit_async(CoreEvent::Toast {
+                        level: if enable {
+                            ToastLevel::Warning
+                        } else {
+                            ToastLevel::Info
+                        },
+                        message: if enable {
+                            "Turbo mode ON — standard edits, MCP tools, and safe shell commands auto-run (high-risk commands & sensitive files still prompt)."
+                                .to_owned()
+                        } else {
+                            "Turbo mode OFF — returned to Auto-Read approval policy.".to_owned()
+                        },
+                    })
+                    .await;
+            }
             SlashCommand::PlanTask(task) => {
                 self.config.agent_mode = crate::config::AgentMode::Plan;
                 self.save_config_async().await;

@@ -8,8 +8,8 @@ pub mod skills;
 pub mod usage;
 pub mod workspace_panel;
 
-use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
-use ncx_core::{PrivacyShieldMode, UiCommand};
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
+use ncx_core::{ApprovalPolicy, PrivacyShieldMode, UiCommand};
 
 use crate::app::{ActiveTab, NcxAgentApp, SettingsTab};
 use crate::icons::{Icon, icon_button, paint_icon};
@@ -137,6 +137,48 @@ pub fn show_top_bar(app: &mut NcxAgentApp, ctx: &egui::Context, ui: &mut Ui) {
                 .clicked()
                 {
                     app.toggle_theme(ctx);
+                }
+
+                // Active Turbo Mode Indicator Pill (visible whenever Turbo auto-approve is ON)
+                if app.config.approval_policy.is_turbo() {
+                    let turbo_bg = if p.is_dark {
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 24)
+                    } else {
+                        Color32::from_rgba_unmultiplied(217, 119, 6, 22)
+                    };
+                    let turbo_resp = Frame::NONE
+                        .fill(turbo_bg)
+                        .stroke(Stroke::new(1.0, p.warning))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(9, 4))
+                        .show(ui, |ui| {
+                            // RTL layout: label before icon renders `[Bolt] Turbo` left-to-right.
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.label(
+                                    RichText::new("Turbo")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(p.warning),
+                                );
+                                paint_icon(ui, Icon::Bolt, 12.0, p.warning);
+                            });
+                        })
+                        .response;
+                    if ui
+                        .interact(
+                            turbo_resp.rect,
+                            ui.make_persistent_id("top_turbo_btn"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_text(
+                            "Turbo Mode is ON (standard edits, MCP tools, and safe shell commands auto-run; high-risk commands & sensitive files still prompt). Click to switch back to Auto-Read.",
+                        )
+                        .clicked()
+                    {
+                        app.config.approval_policy = ApprovalPolicy::AutoReadAskMutate;
+                        app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
+                    }
                 }
 
                 // Compact Privacy Shield Indicator (opens Security Settings on click)

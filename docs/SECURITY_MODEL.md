@@ -39,8 +39,12 @@ All built-in file tools (`read_file`, `list_dir`, `search_files`, `write_file`, 
 - Canonicalizes existing paths — and the deepest existing ancestor for new file writes — verifying `canonical.starts_with(&workspace_root)` to defeat symlink escapes.
 - Flags writes to sensitive paths (`.git/`, `.env*`, `.ncx-agent/`, `.agent/`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`) as **`HighRisk`** so they always require explicit one-time approval with a unified diff preview.
 
-### Shell Execution & OS Confinement (`command_guard`, `ncx-sandbox` & Approval Broker)
-- `run_command` **unconditionally requires explicit per-call user approval** (never auto-approved even if a session rule is granted) and displays the exact command plus static risk warnings (`rm -rf`, `| sh`, `| iex`, `-EncodedCommand`, `sudo`, `curl`, `certutil`, registry writes, etc.).
+### Shell Execution, Turbo Mode & OS Confinement (`command_guard`, `ncx-sandbox` & Approval Broker)
+- Under default **`Auto-Read`** and **`Ask Always`** policies, `run_command` **unconditionally requires explicit per-call user approval** (never auto-approved even if a session rule is granted) and displays the exact command plus static risk warnings (`rm -rf`, `| sh`, `| iex`, `-EncodedCommand`, `sudo`, `curl`, `certutil`, registry writes, etc.).
+- **Opt-In Turbo Mode (`ApprovalPolicy::Turbo`, `v1.5.0`)**: When explicitly enabled by the user (composer `Turbo` pill, `/turbo`, `Ctrl+K`, or Settings), standard workspace edits (`WorkspacePathGuard`-confined with revertable checkpoints), connected trusted MCP tools & resources, and non-high-risk shell commands auto-execute without prompting. **Hard non-bypassable invariants remain active even in Turbo mode**:
+  - Any **`RiskLevel::HighRisk`** shell command (destructive deletion, privilege escalation, piped shell execution, outbound transfer tools, obfuscated commands, registry edits, `git push`, package publish) ALWAYS requires explicit user approval.
+  - Any **`RiskLevel::HighRisk`** file write (`.git/`, `.env*`, `.ncx-agent/`, `.agent/`, `*.pem`, `*.key`, SSH keys) ALWAYS requires explicit user approval.
+  - **`Plan (Read-Only)`** and **`Chat`** mode locks and post-untrusted-data Persistent Memory anti-poisoning escalations ALWAYS remain strictly enforced.
 - OS-level process confinement is applied via `crates/ncx-sandbox`:
   - **Windows**: Absolute `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` (no `-ExecutionPolicy Bypass`, `CREATE_NO_WINDOW`) attached to a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) to atomically kill entire child process trees on timeout/cancel/drop, plus user-SID NTFS ACLs on `%APPDATA%\ncx-agent`.
   - **Linux**: Kernel Landlock LSM (`landlock 0.4.8`) restricting writes to workspace + `/tmp` (best-effort degradation on older kernels) plus `0o700` storage permissions.

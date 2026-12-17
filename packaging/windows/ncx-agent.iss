@@ -1,6 +1,6 @@
 ; NCX-Agent Windows Installer Script (Inno Setup 6)
 #ifndef AppVersion
-  #define AppVersion "1.4.7"
+  #define AppVersion "1.5.0"
 #endif
 
 [Setup]

@@ -181,14 +181,23 @@ pub enum ApprovalPolicy {
     AskAlways,
     /// Allow read-only workspace tools automatically; prompt for writes, commands, and MCP calls.
     AutoReadAskMutate,
+    /// Antigravity-style Turbo mode: auto-approve standard workspace edits, trusted MCP tools,
+    /// and standard shell commands without prompting. High-risk commands (`rm -rf`, `curl`, `sudo`,
+    /// etc.), sensitive file writes (`.git`, `.env`, keys), and read-only mode locks ALWAYS enforce.
+    Turbo,
 }
 
 impl ApprovalPolicy {
     pub fn label(self) -> &'static str {
         match self {
-            Self::AskAlways => "Ask Before Every Tool",
-            Self::AutoReadAskMutate => "Auto-Read, Ask on Write/Shell/MCP (Recommended)",
+            Self::AskAlways => "Ask Always",
+            Self::AutoReadAskMutate => "Auto-Read (Default)",
+            Self::Turbo => "Turbo (Auto-Approve Safe Actions)",
         }
+    }
+
+    pub fn is_turbo(self) -> bool {
+        matches!(self, Self::Turbo)
     }
 }
 

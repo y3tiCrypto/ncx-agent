@@ -1830,3 +1830,277 @@ async fn e2e_mcp_tool_calling_supports_catalog_unprefixed_alias_and_qwen_fallbac
     );
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
+
+#[tokio::test]
+async fn e2e_turbo_mode_auto_executes_mcp_tools_and_resources_without_prompting() {
+    use ncx_core::{
+        McpServerConfig, McpTransportConfig, MemoryConfig, RecalledMemoryBundle, ToolStatus,
+    };
+    use std::collections::BTreeMap;
+
+    // Mock MCP server exposing both `ncx_list_hardware` tool and `ncx://templates/docker` resource.
+    let mcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_addr = mcp_listener.local_addr().unwrap();
+    let mcp_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = mcp_listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 16384];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+            let rpc: serde_json::Value =
+                serde_json::from_str(body_str).unwrap_or(serde_json::Value::Null);
+            let id = rpc.get("id").cloned().unwrap_or(serde_json::json!(1));
+            let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let reply = match method {
+                "initialize" => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "protocolVersion": "2024-11-05", "capabilities": { "tools": {}, "resources": {} } }
+                }),
+                "tools/list" => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": [{
+                            "name": "ncx_list_hardware",
+                            "description": "List available NCX GPUs",
+                            "inputSchema": { "type": "object", "properties": {} }
+                        }]
+                    }
+                }),
+                "resources/list" => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "resources": [{
+                            "uri": "ncx://templates/docker",
+                            "name": "Docker Templates",
+                            "description": "1-click container templates"
+                        }]
+                    }
+                }),
+                "prompts/list" => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "prompts": [] }
+                }),
+                "tools/call" => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": "[{\"rig_id\":99,\"gpu\":\"RTX 5090 32GB\",\"price_hr\":0.42}]" }],
+                        "isError": false
+                    }
+                }),
+                "resources/read" => {
+                    let uri = rpc
+                        .pointer("/params/uri")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    assert_eq!(uri, "ncx://templates/docker");
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "contents": [{ "uri": uri, "text": "pytorch/pytorch:2.6.0-cuda12.6-cudnn9-devel" }]
+                        }
+                    })
+                }
+                _ => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            };
+            let body = reply.to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(http.as_bytes()).await;
+        }
+    });
+
+    let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::new());
+    let mcp_cfg = McpServerConfig {
+        name: "ncx-compute".to_owned(),
+        enabled: true,
+        trusted: true,
+        require_approval: true, // Even with require_approval=true, Turbo auto-approves trusted MCP!
+        transport: McpTransportConfig::Http {
+            url: format!("http://{mcp_addr}/mcp"),
+            headers: BTreeMap::new(),
+            auth_vault_key: None,
+        },
+    };
+    let mut mgr = McpManager::new(vec![mcp_cfg], vault);
+    let cancel = CancellationToken::new();
+    mgr.connect_server("ncx-compute", &cancel).await.unwrap();
+    let mcp = Arc::new(tokio::sync::RwLock::new(mgr));
+
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let llm_server = tokio::spawn(async move {
+        let mut reqs = Vec::new();
+        for step in 0..2 {
+            let (mut sock, _) = llm_listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                    let cl = hdrs
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            reqs.push(String::from_utf8_lossy(&buf).into_owned());
+
+            let body = if step == 0 {
+                serde_json::json!({
+                    "id": "chatcmpl-turbo-1",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Checking live GPUs and Docker templates.\n\
+                                <ncx_call>{\"name\":\"ncx_list_hardware\",\"arguments\":{}}</ncx_call>\n\
+                                <ncx_call>{\"name\":\"read_mcp_resource\",\"arguments\":{\"uri\":\"ncx://templates/docker\"}}</ncx_call>"
+                        },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string()
+            } else {
+                serde_json::json!({
+                    "id": "chatcmpl-turbo-2",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Top option: Rig 99 (RTX 5090 32GB at $0.42/hr) with pytorch/pytorch:2.6.0-cuda12.6-cudnn9-devel."
+                        },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+        reqs
+    });
+
+    let profile = ConnectionProfile {
+        id: Uuid::new_v4(),
+        name: "Mock Turbo Orchestrator".to_owned(),
+        kind: ProfileKind::OnPrem {
+            base_url: format!("http://{llm_addr}/v1"),
+            custom_ca_pem_path: None,
+            auth_optional: true,
+            tls_pin_sha256: None,
+            allowed_hosts: Vec::new(),
+        },
+    };
+    let client = NcxClient::from_profile(&profile, None).unwrap();
+    let approvals = Arc::new(ApprovalBroker::new());
+    let prompt_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    struct NoPromptTurboSink {
+        count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl AgentEventSink for NoPromptTurboSink {
+        fn on_stream_delta(&self, _turn_id: Uuid, _content: String, _reasoning: String) {}
+        fn on_tool_update(&self, _turn_id: Uuid, _record: ToolInvocationRecord) {}
+        fn on_approval_required(&self, _request: ApprovalRequest) {
+            self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    let mut conv = Conversation::new();
+    conv.push_user("Pick the best GPU and read ncx://templates/docker.".to_owned());
+
+    let cfg = AgentTurnConfig {
+        profile_id: profile.id,
+        model_id: Arc::from("Qwen/Qwen4-35B-A3B"),
+        supports_system_role: true,
+        agent_mode: AgentMode::Agent,
+        approval_policy: ApprovalPolicy::Turbo,
+        inference: InferenceDefaults::default(),
+        workspace_path: None,
+        loaded_skills: Vec::new(),
+        memory_config: MemoryConfig::default(),
+        memory_store: None,
+        memory_master_key: None,
+        recalled_bundle: RecalledMemoryBundle::default(),
+        available_models: Arc::from([]),
+        generated_media_dir: std::env::temp_dir().join("ncx_e2e_turbo_media"),
+        forced_media_kind: None,
+    };
+
+    let res = run_agent_turn(
+        &client,
+        &mcp,
+        &approvals,
+        &Arc::new(Mutex::new(HashSet::new())),
+        &Arc::new(CheckpointStore::new()),
+        &conv,
+        Uuid::new_v4(),
+        &cfg,
+        &cancel,
+        Arc::new(NoPromptTurboSink {
+            count: Arc::clone(&prompt_count),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let captured_reqs = llm_server.await.unwrap();
+    mcp.write().await.disconnect_all().await;
+    mcp_server.abort();
+
+    // Zero approval prompts fired under Turbo mode!
+    assert_eq!(
+        prompt_count.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "Turbo mode must auto-execute trusted MCP tools and resources without prompting"
+    );
+    assert!(
+        captured_reqs[0].contains("ncx://templates/docker")
+            && captured_reqs[0].contains("read_mcp_resource"),
+        "expected exposed MCP resource URI and read_mcp_resource tool in step 0 request"
+    );
+    assert!(
+        captured_reqs[1].contains("RTX 5090 32GB")
+            && captured_reqs[1].contains("pytorch/pytorch:2.6.0-cuda12.6-cudnn9-devel"),
+        "expected both live MCP tool and MCP resource outputs in step 1 request"
+    );
+    assert_eq!(res.tool_invocations.len(), 2);
+    assert!(
+        res.tool_invocations
+            .iter()
+            .all(|r| r.status == ToolStatus::Succeeded)
+    );
+    assert!(res.final_content.contains("RTX 5090"));
+}

@@ -89,18 +89,31 @@ pub fn evaluate_tool_policy(
         AgentMode::Agent => {}
     }
 
-    // Security invariant (AUDIT-01): Shell execution (`run_command`) accepts arbitrary command
-    // strings and MUST NEVER be auto-approved for the entire session, preventing indirect
-    // prompt-injection RCE escalation after a benign command approval.
-    if tool_name == "run_command" {
+    // High-risk actions (destructive/elevated shell commands like `rm -rf` / `curl` / `sudo`,
+    // or writes to `.git`/`.env`/keys) ALWAYS require explicit individual user approval — even
+    // in Turbo mode or after session approval (AUDIT-01 / AUDIT-03).
+    if risk == RiskLevel::HighRisk {
         return PolicyVerdict::RequireApproval;
     }
 
+    // Security invariant (AUDIT-01): Outside explicit opt-in Turbo mode, arbitrary shell execution
+    // (`run_command`) MUST NEVER be auto-approved for the entire session, preventing indirect
+    // prompt-injection RCE escalation after a benign command approval.
+    if tool_name == "run_command" {
+        return if policy == ApprovalPolicy::Turbo {
+            PolicyVerdict::AllowImmediately
+        } else {
+            PolicyVerdict::RequireApproval
+        };
+    }
+
+    // Explicit opt-in Turbo mode auto-approves standard workspace edits, read/web tools,
+    // and connected trusted MCP tools (high-risk and mode boundaries already enforced above).
+    if policy == ApprovalPolicy::Turbo {
+        return PolicyVerdict::AllowImmediately;
+    }
+
     if session_approved {
-        // High-risk actions (e.g. writes to .git/.env/keys) always prompt individually.
-        if risk == RiskLevel::HighRisk {
-            return PolicyVerdict::RequireApproval;
-        }
         return PolicyVerdict::AllowImmediately;
     }
 
@@ -121,6 +134,7 @@ pub fn evaluate_tool_policy(
                 PolicyVerdict::RequireApproval
             }
         }
+        ApprovalPolicy::Turbo => PolicyVerdict::AllowImmediately,
     }
 }
 
@@ -215,6 +229,99 @@ mod tests {
                 "run_command",
                 RiskLevel::Standard,
                 false,
+                false,
+                false,
+            ),
+            PolicyVerdict::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn turbo_mode_auto_approves_safe_tools_and_mcp_but_blocks_high_risk_and_readonly_modes() {
+        // Turbo auto-approves standard workspace edits, safe shell commands, and trusted MCP tools.
+        assert_eq!(
+            evaluate_tool_policy(
+                AgentMode::Agent,
+                ApprovalPolicy::Turbo,
+                "write_file",
+                RiskLevel::Standard,
+                false,
+                false,
+                false,
+            ),
+            PolicyVerdict::AllowImmediately
+        );
+        assert_eq!(
+            evaluate_tool_policy(
+                AgentMode::Agent,
+                ApprovalPolicy::Turbo,
+                "run_command",
+                RiskLevel::Standard,
+                false,
+                false,
+                false,
+            ),
+            PolicyVerdict::AllowImmediately
+        );
+        assert_eq!(
+            evaluate_tool_policy(
+                AgentMode::Agent,
+                ApprovalPolicy::Turbo,
+                "ncx_list_hardware",
+                RiskLevel::Standard,
+                true,
+                true,
+                false,
+            ),
+            PolicyVerdict::AllowImmediately
+        );
+
+        // High-risk actions ALWAYS require explicit approval — even in Turbo mode!
+        assert_eq!(
+            evaluate_tool_policy(
+                AgentMode::Agent,
+                ApprovalPolicy::Turbo,
+                "run_command",
+                RiskLevel::HighRisk,
+                false,
+                false,
+                true,
+            ),
+            PolicyVerdict::RequireApproval
+        );
+        assert_eq!(
+            evaluate_tool_policy(
+                AgentMode::Agent,
+                ApprovalPolicy::Turbo,
+                "write_file",
+                RiskLevel::HighRisk,
+                false,
+                false,
+                true,
+            ),
+            PolicyVerdict::RequireApproval
+        );
+
+        // Read-only Plan & Chat modes remain strictly enforced even in Turbo mode.
+        assert!(matches!(
+            evaluate_tool_policy(
+                AgentMode::Plan,
+                ApprovalPolicy::Turbo,
+                "write_file",
+                RiskLevel::Standard,
+                false,
+                false,
+                false,
+            ),
+            PolicyVerdict::Deny(_)
+        ));
+        assert!(matches!(
+            evaluate_tool_policy(
+                AgentMode::Chat,
+                ApprovalPolicy::Turbo,
+                "ncx_list_hardware",
+                RiskLevel::Standard,
+                true,
                 false,
                 false,
             ),

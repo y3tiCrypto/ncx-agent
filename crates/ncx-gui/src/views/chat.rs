@@ -5,9 +5,9 @@ use std::time::Instant;
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::{
-    AgentMode, ApprovalDecision, ConversationTurn, GeneratedMedia, GeneratedMediaKind,
-    ModelCategory, ModelSortOrder, PromptAttachment, ReasoningEffort, RiskLevel, ToastLevel,
-    ToolStatus, UiCommand, compare_models,
+    AgentMode, ApprovalDecision, ApprovalPolicy, ConversationTurn, GeneratedMedia,
+    GeneratedMediaKind, ModelCategory, ModelSortOrder, PromptAttachment, ReasoningEffort,
+    RiskLevel, ToastLevel, ToolStatus, UiCommand, compare_models,
 };
 use uuid::Uuid;
 
@@ -859,12 +859,26 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                         copied_active.as_deref(),
                         &mut copy_action,
                     );
-                } else if is_active_turn {
+                }
+                // Live multi-step streaming indicator: stays visible both before first tokens
+                // arrive AND during follow-up LLM steps while analyzing completed tool outputs.
+                if is_active_turn && app.pending_approvals.is_empty() {
+                    if !a.content.is_empty() {
+                        ui.add_space(6.0);
+                    }
                     let elapsed_suffix = active_elapsed_sec
                         .map(|s| format!(" ({s:.1}s)"))
                         .unwrap_or_default();
                     let status_msg = if let Some(routed) = &app.routed_model_badge {
                         format!("Generating with {routed}...{elapsed_suffix}")
+                    } else if !a.tool_invocations.is_empty()
+                        && a.tool_invocations.iter().all(|r| {
+                            !matches!(r.status, ToolStatus::Running | ToolStatus::PendingApproval)
+                        })
+                    {
+                        format!("Analyzing tool results...{elapsed_suffix}")
+                    } else if !a.content.is_empty() {
+                        format!("Streaming...{elapsed_suffix}")
                     } else {
                         format!("Streaming response from NCX...{elapsed_suffix}")
                     };
@@ -1875,6 +1889,61 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                     if think_changed {
                         app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
                     }
+
+                    // One-click Antigravity-style Turbo mode pill (visible in Agent mode)
+                    if app.config.agent_mode == AgentMode::Agent {
+                        let is_turbo = app.config.approval_policy.is_turbo();
+                        let turbo_fill = if is_turbo {
+                            if p.is_dark {
+                                Color32::from_rgba_unmultiplied(245, 158, 11, 28)
+                            } else {
+                                Color32::from_rgba_unmultiplied(217, 119, 6, 22)
+                            }
+                        } else {
+                            p.bg_elevated
+                        };
+                        let turbo_stroke = if is_turbo { p.warning } else { p.border_subtle };
+                        let turbo_fg = if is_turbo { p.warning } else { p.text_muted };
+                        let turbo_frame = Frame::NONE
+                            .fill(turbo_fill)
+                            .stroke(Stroke::new(1.0, turbo_stroke))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                // RTL row: label first renders `[Bolt] Turbo` left-to-right cleanly.
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.label(
+                                        RichText::new(if is_turbo { "Turbo: On" } else { "Turbo" })
+                                            .size(11.5)
+                                            .color(turbo_fg),
+                                    );
+                                    paint_icon(ui, Icon::Bolt, 12.0, turbo_fg);
+                                });
+                            })
+                            .response;
+                        let turbo_tip = if is_turbo {
+                            "Turbo Mode is ON — standard edits, trusted MCP tools, and safe shell commands run automatically (high-risk commands & sensitive files still prompt). Click to turn off."
+                        } else {
+                            "Enable Turbo Mode — auto-approve standard workspace edits, trusted MCP tools, and safe shell commands without prompting (high-risk commands & sensitive files still prompt)."
+                        };
+                        if ui
+                            .interact(
+                                turbo_frame.rect,
+                                ui.make_persistent_id("composer_turbo_toggle"),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_text(turbo_tip)
+                            .clicked()
+                        {
+                            app.config.approval_policy = if is_turbo {
+                                ApprovalPolicy::AutoReadAskMutate
+                            } else {
+                                ApprovalPolicy::Turbo
+                            };
+                            app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
+                        }
+                    }
                 });
             });
 
@@ -2152,6 +2221,12 @@ const SLASH_MENU_ITEMS: &[SlashMenuEntry] = &[
         name: "agent",
         insert: "/agent",
         description: "Switch to full Agent mode with workspace, web, media, and MCP tools.",
+    },
+    SlashMenuEntry {
+        icon: Icon::Bolt,
+        name: "turbo",
+        insert: "/turbo",
+        description: "Toggle Turbo mode (auto-approve safe edits, MCP tools, and standard shell commands).",
     },
     SlashMenuEntry {
         icon: Icon::Info,
@@ -2784,6 +2859,11 @@ pub fn render_command_palette_modal(app: &mut NcxAgentApp, ctx: &egui::Context) 
                 ("toggle_inspector", "Toggle Context Inspector", ""),
                 ("compact_chat", "Compact Conversation Memory", "/compact"),
                 ("mode_agent", "Switch to Agent Mode", "/agent"),
+                (
+                    "toggle_turbo",
+                    "Toggle Turbo Mode (Auto-Approve Safe Tools)",
+                    "/turbo",
+                ),
                 ("mode_plan", "Switch to Plan (Read-Only) Mode", "/plan"),
                 ("mode_chat", "Switch to Direct Chat Mode", "/chat"),
             ];
@@ -2870,6 +2950,14 @@ pub fn render_command_palette_modal(app: &mut NcxAgentApp, ctx: &egui::Context) 
             "compact_chat" => app.send(UiCommand::CompactConversation),
             "mode_agent" => {
                 app.config.agent_mode = AgentMode::Agent;
+                app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
+            }
+            "toggle_turbo" => {
+                app.config.approval_policy = if app.config.approval_policy.is_turbo() {
+                    ApprovalPolicy::AutoReadAskMutate
+                } else {
+                    ApprovalPolicy::Turbo
+                };
                 app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
             }
             "mode_plan" => {
@@ -3320,6 +3408,7 @@ mod tests {
             "swarm",
             "plugin",
             "run-workflow",
+            "turbo",
         ] {
             assert!(
                 names.contains(&required),

@@ -617,7 +617,7 @@ fn render_general_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut boo
             ui,
             &p,
             "Tool Approval Policy",
-            "Controls whether read-only workspace tools run automatically before prompting.",
+            "Auto-Read runs read tools automatically; Turbo auto-approves safe edits, MCP tools, and standard commands.",
             |ui| {
                 if segmented_control(
                     ui,
@@ -625,6 +625,7 @@ fn render_general_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut boo
                     &mut app.config.approval_policy,
                     &[
                         (ApprovalPolicy::AutoReadAskMutate, "Auto-Read"),
+                        (ApprovalPolicy::Turbo, "Turbo"),
                         (ApprovalPolicy::AskAlways, "Ask Always"),
                     ],
                 ) {
@@ -632,6 +633,16 @@ fn render_general_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut boo
                 }
             },
         );
+        if app.config.approval_policy.is_turbo() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Turbo Mode active: standard workspace edits, trusted MCP tools, and safe shell commands run without prompting. High-risk commands (rm -rf, curl, sudo, git push, etc.) and sensitive files (.git, .env, keys) always still prompt.",
+                )
+                .size(11.5)
+                .color(p.warning),
+            );
+        }
     });
 
     ui.add_space(18.0);
@@ -1896,7 +1907,7 @@ fn render_security_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bo
             ui,
             &p,
             "Tool Approval Policy",
-            "High-risk shell commands and writes to .git / .env / keys ALWAYS require explicit approval.",
+            "High-risk shell commands and writes to .git / .env / keys ALWAYS require explicit approval — even in Turbo mode.",
             |ui| {
                 if segmented_control(
                     ui,
@@ -1904,6 +1915,7 @@ fn render_security_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bo
                     &mut app.config.approval_policy,
                     &[
                         (ApprovalPolicy::AutoReadAskMutate, "Auto-Read"),
+                        (ApprovalPolicy::Turbo, "Turbo"),
                         (ApprovalPolicy::AskAlways, "Ask Always"),
                     ],
                 ) {
@@ -1911,6 +1923,16 @@ fn render_security_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bo
                 }
             },
         );
+        if app.config.approval_policy.is_turbo() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Turbo Mode active: standard workspace edits, trusted MCP tools, and safe shell commands run automatically. High-risk commands and sensitive files still require confirmation.",
+                )
+                .size(11.5)
+                .color(p.warning),
+            );
+        }
 
         ui.add_space(10.0);
         hairline_divider(ui, &p);

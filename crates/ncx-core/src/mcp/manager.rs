@@ -308,9 +308,66 @@ impl McpManager {
         self.connected.values().map(|c| c.tools.len()).sum()
     }
 
+    /// Returns true if any connected MCP server exposes readable resources (`resources/read`).
+    pub fn has_resources(&self) -> bool {
+        self.connected.values().any(|c| !c.resources.is_empty())
+    }
+
+    /// Resolves an MCP resource URI (with optional explicit server name) to
+    /// `(server_name, uri, require_approval)`.
+    pub fn resolve_resource(
+        &self,
+        server_hint: Option<&str>,
+        uri: &str,
+    ) -> Option<(String, String, bool)> {
+        let trimmed_uri = uri.trim();
+        if trimmed_uri.is_empty() {
+            return None;
+        }
+        if let Some(hint) = server_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm_hint = sanitize_mcp_segment(hint);
+            for (srv, conn) in &self.connected {
+                if srv == hint || sanitize_mcp_segment(srv) == norm_hint {
+                    return Some((
+                        srv.clone(),
+                        trimmed_uri.to_owned(),
+                        conn.config.require_approval,
+                    ));
+                }
+            }
+            return None;
+        }
+        // First try exact match against declared resource URIs across connected servers.
+        for (srv, conn) in &self.connected {
+            if conn.resources.iter().any(|r| r.uri == trimmed_uri) {
+                return Some((
+                    srv.clone(),
+                    trimmed_uri.to_owned(),
+                    conn.config.require_approval,
+                ));
+            }
+        }
+        // Fallback: if exactly one MCP server is connected and exposes resources, route to it.
+        let mut with_res: Vec<(&String, &ConnectedServer)> = self
+            .connected
+            .iter()
+            .filter(|(_, c)| !c.resources.is_empty())
+            .collect();
+        if with_res.len() == 1 {
+            let (srv, conn) = with_res.pop()?;
+            return Some((
+                srv.clone(),
+                trimmed_uri.to_owned(),
+                conn.config.require_approval,
+            ));
+        }
+        None
+    }
+
     /// Formats a compact, deterministic, sanitized summary of all live connected MCP tools
-    /// (`name(param1, param2?)`) for injection into the active turn context so models that ignore
-    /// `role: "system"` or OpenAI `tools[]` still see every live callable MCP tool right away.
+    /// (`name(param1, param2?)`) and exposed MCP resource URIs for injection into the active
+    /// turn context so models that ignore `role: "system"` or OpenAI `tools[]` still see every
+    /// live callable MCP tool and resource right away.
     ///
     /// Uses unambiguous unprefixed tool names (e.g. `ncx_get_bmc_telemetry`) when safe, and falls
     /// back to canonical `mcp__<server>__<tool>` if two servers expose the same name or collide
@@ -319,7 +376,7 @@ impl McpManager {
         let mut servers: Vec<(&String, &ConnectedServer)> = self
             .connected
             .iter()
-            .filter(|(_, conn)| !conn.tools.is_empty())
+            .filter(|(_, conn)| !conn.tools.is_empty() || !conn.resources.is_empty())
             .collect();
         if servers.is_empty() {
             return None;
@@ -360,6 +417,27 @@ impl McpManager {
                     out.push_str(&format!("- {callable_name}()\n"));
                 } else {
                     out.push_str(&format!("- {callable_name}({params})\n"));
+                }
+            }
+            if !conn.resources.is_empty() {
+                let mut uris: Vec<String> = conn
+                    .resources
+                    .iter()
+                    .map(|r| {
+                        r.uri
+                            .replace(['<', '>', '\r', '\n'], "")
+                            .chars()
+                            .take(120)
+                            .collect()
+                    })
+                    .filter(|u: &String| !u.is_empty())
+                    .collect();
+                uris.sort();
+                if !uris.is_empty() {
+                    out.push_str(&format!(
+                        "MCP resources on `{safe_server}` (read via `read_mcp_resource`): {}\n",
+                        uris.join(", ")
+                    ));
                 }
             }
         }
@@ -714,6 +792,7 @@ fn is_reserved_builtin_tool_name(name: &str) -> bool {
             | "memory_forget"
             | "generate_image"
             | "generate_video"
+            | "read_mcp_resource"
     )
 }
 

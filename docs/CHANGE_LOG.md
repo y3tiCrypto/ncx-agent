@@ -8,7 +8,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.4.7` enhancements.
+- Post-`1.5.0` enhancements.
+
+---
+
+## [1.5.0] - 2026-12-17
+
+Adds Antigravity-style **Turbo Mode** (`ApprovalPolicy::Turbo`) for frictionless autonomous execution with hard non-bypassable high-risk safety guardrails, live **`read_mcp_resource`** support for MCP resource URIs (e.g. `ncx://templates/docker`), and a persistent multi-step streaming progress spinner.
+
+### Added
+- **Antigravity-Style Turbo Mode (`crates/ncx-core/src/{config,security/mod,agent/harness,runtime}.rs`, `crates/ncx-gui/src/{icons,views/mod,views/chat,views/settings,views/inspector}.rs`)**:
+  - Added opt-in **`ApprovalPolicy::Turbo`** (default remains safe `Auto-Read`): auto-approves standard workspace edits (still `WorkspacePathGuard`-confined with revertable checkpoints), connected trusted MCP tools & resources, and non-high-risk shell commands without repeated confirmation prompts.
+  - **Hard Non-Bypassable Security Invariants**: High-risk shell commands (`rm -rf`, `Remove-Item`, `| sh`, `| iex`, `sudo`, `curl`, `git push`, `reg delete`, etc.), sensitive file writes (`.git/`, `.env*`, `*.pem`, `*.key`, SSH keys), `Plan (Read-Only)` / `Chat` mode locks, and post-untrusted-data Persistent Memory anti-poisoning gates ALWAYS require explicit approval even in Turbo mode.
+  - Accessible from 5 places: one-click **`Turbo`** toggle pill (with custom vector `Icon::Bolt`) in the chat composer bar, clickable amber **`Turbo`** active indicator pill in the top header bar, **`/turbo` (`on`/`off`)** slash command & `/` menu entry, **`Ctrl+K` Command Palette**, and the 3-way segmented selector (**Auto-Read | Turbo | Ask Always**) in **Settings → General** and **Settings → Security & Privacy**.
+  - Context Inspector now displays **`Agent · Turbo`** when active.
+- **Built-in `read_mcp_resource` Tool (`crates/ncx-core/src/{mcp/manager,agent/harness}.rs`)**:
+  - Automatically registers `read_mcp_resource(uri, server?)` and surfaces exposed MCP resource URIs (such as `ncx://templates/docker`) inside `<active_tools>` whenever connected MCP servers expose resources, enabling prompts like `find-best-gpu` to read live MCP resources seamlessly.
+- **Tests**: Added `turbo_mode_auto_approves_safe_tools_and_mcp_but_blocks_high_risk_and_readonly_modes` and E2E test `e2e_turbo_mode_auto_executes_mcp_tools_and_resources_without_prompting`, plus `/turbo` parser & slash-menu coverage.
+
+### Fixed
+- **Multi-Step Active Turn Progress Spinner (`crates/ncx-gui/src/views/chat.rs`)**:
+  - Kept a live progress spinner (`Analyzing tool results... (Ns)` / `Streaming... (Ns)`) visible beneath existing step-0 preamble text whenever an agent turn is still running follow-up steps after tools complete.
 
 ---
 
@@ -650,7 +670,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.7...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.7...v1.5.0
 [1.4.7]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.6...v1.4.7
 [1.4.6]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.5...v1.4.6
 [1.4.5]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.4...v1.4.5
