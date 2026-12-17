@@ -472,6 +472,8 @@ impl SwarmOrchestrator {
                     available_models,
                     generated_media_dir,
                     forced_media_kind: None,
+                    voice_turn: false,
+                    jarvis_persona: false,
                 };
 
                 let worker_sink: Arc<dyn AgentEventSink> = Arc::new(SwarmWorkerSink {

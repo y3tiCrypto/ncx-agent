@@ -82,6 +82,10 @@ impl AppStorage {
         self.base_dir.join("schedules.json")
     }
 
+    pub fn wake_templates_path(&self) -> PathBuf {
+        self.base_dir.join("wake_templates.json")
+    }
+
     pub fn conversations_dir(&self) -> PathBuf {
         self.base_dir.join("conversations")
     }
@@ -177,6 +181,18 @@ impl AppStorage {
 
     pub fn save_schedules(&self, schedules: &crate::scheduler::SchedulesFile) -> Result<()> {
         write_json_atomic(&self.schedules_path(), schedules)
+    }
+
+    pub fn load_wake_templates(&self) -> crate::voice::WakeTemplatesFile {
+        let path = self.wake_templates_path();
+        if !path.exists() {
+            return crate::voice::WakeTemplatesFile::default();
+        }
+        read_json_bounded(&path).unwrap_or_default()
+    }
+
+    pub fn save_wake_templates(&self, templates: &crate::voice::WakeTemplatesFile) -> Result<()> {
+        write_json_atomic(&self.wake_templates_path(), templates)
     }
 
     pub fn read_json<T: DeserializeOwned>(&self, path: &Path) -> Result<T> {
@@ -324,6 +340,10 @@ impl AppStorage {
         let idx = self.conversation_index_path();
         if idx.exists() {
             let _ = fs::remove_file(idx);
+        }
+        let wake = self.wake_templates_path();
+        if wake.exists() {
+            let _ = fs::remove_file(wake);
         }
         Ok(())
     }

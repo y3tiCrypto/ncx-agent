@@ -143,6 +143,8 @@ async fn e2e_multi_turn_tool_approval_checkpoint_and_revert() {
         available_models: Arc::from(Vec::new()),
         generated_media_dir: ws.join("generated"),
         forced_media_kind: None,
+        voice_turn: false,
+        jarvis_persona: false,
     };
 
     let outcome = run_agent_turn(
@@ -310,6 +312,8 @@ async fn e2e_persistent_memory_tools_approval_escalation_and_opt_in_default() {
         available_models: Arc::from(Vec::new()),
         generated_media_dir: ws.join("generated"),
         forced_media_kind: None,
+        voice_turn: false,
+        jarvis_persona: false,
     };
     let _ = run_agent_turn(
         &client1,
@@ -395,6 +399,8 @@ async fn e2e_persistent_memory_tools_approval_escalation_and_opt_in_default() {
         available_models: Arc::from(Vec::new()),
         generated_media_dir: ws.join("generated"),
         forced_media_kind: None,
+        voice_turn: false,
+        jarvis_persona: false,
     };
 
     let outcome = run_agent_turn(
@@ -655,6 +661,8 @@ async fn e2e_auto_routes_image_generation_to_flux_and_restores_qwen() {
         available_models: live_models,
         generated_media_dir: ws.join("generated"),
         forced_media_kind: None,
+        voice_turn: false,
+        jarvis_persona: false,
     };
 
     let outcome = run_agent_turn(
@@ -872,6 +880,8 @@ async fn e2e_auto_router_fails_over_from_flux2_504_to_flux1_schnell() {
         available_models: live_models,
         generated_media_dir: ws.join("generated"),
         forced_media_kind: None,
+        voice_turn: false,
+        jarvis_persona: false,
     };
 
     let outcome = run_agent_turn(
@@ -1022,6 +1032,8 @@ async fn e2e_chat_mode_exposes_only_web_tools_and_blocks_ssrf_targets() {
         available_models: Arc::from(Vec::new()),
         generated_media_dir: std::env::temp_dir(),
         forced_media_kind: None,
+        voice_turn: false,
+        jarvis_persona: false,
     };
 
     let outcome = run_agent_turn(
@@ -1721,6 +1733,8 @@ async fn e2e_mcp_tool_calling_supports_catalog_unprefixed_alias_and_qwen_fallbac
         available_models: Arc::from([]),
         generated_media_dir: media_dir,
         forced_media_kind: None,
+        voice_turn: false,
+        jarvis_persona: false,
     };
 
     let res = run_agent_turn(
@@ -2057,6 +2071,8 @@ async fn e2e_turbo_mode_auto_executes_mcp_tools_and_resources_without_prompting(
         available_models: Arc::from([]),
         generated_media_dir: std::env::temp_dir().join("ncx_e2e_turbo_media"),
         forced_media_kind: None,
+        voice_turn: false,
+        jarvis_persona: false,
     };
 
     let res = run_agent_turn(
@@ -2103,4 +2119,399 @@ async fn e2e_turbo_mode_auto_executes_mcp_tools_and_resources_without_prompting(
             .all(|r| r.status == ToolStatus::Succeeded)
     );
     assert!(res.final_content.contains("RTX 5090"));
+}
+
+#[tokio::test]
+async fn e2e_jarvis_voice_local_wake_stt_mcp_and_pipelined_tts() {
+    use ncx_core::{
+        AudioSpeechRequest, McpServerConfig, McpTransportConfig, MemoryConfig, PolicyVerdict,
+        RecalledMemoryBundle, RiskLevel, SpeechChunker, ToolStatus, VOICE_SAMPLE_RATE,
+        WakeTemplatesFile, build_wake_template, encode_pcm16_wav, evaluate_tool_policy,
+        is_sleep_phrase, match_wake_utterance, strip_wake_prefix,
+    };
+    use std::collections::BTreeMap;
+    use std::f32::consts::PI;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn synth_phrase(duration_s: f32, f_start: f32, f_end: f32, f2: f32) -> Vec<i16> {
+        let n = (duration_s * VOICE_SAMPLE_RATE as f32) as usize;
+        let mut out = Vec::with_capacity(n);
+        let mut p1 = 0.0f32;
+        let mut p2 = 0.0f32;
+        for i in 0..n {
+            let frac = i as f32 / n.max(1) as f32;
+            let env = (PI * frac).sin().powf(0.4);
+            let f1 = f_start + (f_end - f_start) * frac;
+            p1 += 2.0 * PI * f1 / VOICE_SAMPLE_RATE as f32;
+            p2 += 2.0 * PI * (f2 + 110.0 * (frac * 4.0).sin()) / VOICE_SAMPLE_RATE as f32;
+            let s = env * (0.45 * p1.sin() + 0.25 * p2.sin());
+            out.push((s.clamp(-1.0, 1.0) * 24000.0) as i16);
+        }
+        out
+    }
+
+    // 1. Enroll offline wake template and verify storage saves strictly MFCC JSON (never raw WAV).
+    let tmp_dir = std::env::temp_dir().join(format!("ncx_e2e_jarvis_{}", Uuid::new_v4()));
+    let storage = AppStorage::at_dir(tmp_dir.clone()).unwrap();
+    let enroll_audio = synth_phrase(0.9, 320.0, 740.0, 1450.0);
+    let tpl = build_wake_template("Hi Jarvis", &enroll_audio).expect("valid wake template");
+    let wake_file = WakeTemplatesFile {
+        templates: vec![tpl],
+        ..WakeTemplatesFile::default()
+    };
+    storage.save_wake_templates(&wake_file).unwrap();
+    let raw_disk = std::fs::read_to_string(storage.wake_templates_path()).unwrap();
+    assert!(
+        !raw_disk.contains("RIFF"),
+        "raw WAV audio must never be written to disk"
+    );
+    let reloaded = storage.load_wake_templates();
+    assert_eq!(reloaded.templates.len(), 1);
+
+    // 2. Start Mock HTTP MCP server exposing `ncx_get_bmc_telemetry`.
+    let mcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_addr = mcp_listener.local_addr().unwrap();
+    let mcp_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = mcp_listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 32_768];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.contains("\"initialize\"") {
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1,
+                    "result": { "protocolVersion": "2024-11-05", "capabilities": { "tools": {} }, "serverInfo": { "name": "ncx-compute", "version": "4.2.8" } }
+                })
+            } else if req.contains("\"tools/list\"") {
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 2,
+                    "result": { "tools": [{ "name": "ncx_get_bmc_telemetry", "description": "Get live Redfish BMC telemetry", "inputSchema": { "type": "object", "properties": {} } }] }
+                })
+            } else if req.contains("\"resources/list\"") {
+                serde_json::json!({ "jsonrpc": "2.0", "id": 3, "result": { "resources": [] } })
+            } else if req.contains("\"prompts/list\"") {
+                serde_json::json!({ "jsonrpc": "2.0", "id": 4, "result": { "prompts": [] } })
+            } else {
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 5,
+                    "result": { "content": [{ "type": "text", "text": "{\"cpu_c\": 44, \"inlet_c\": 24, \"fans_active\": 7}" }], "isError": false }
+                })
+            }
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::new());
+    let mcp = Arc::new(tokio::sync::RwLock::new(McpManager::new(
+        vec![McpServerConfig {
+            name: "ncx-compute".to_owned(),
+            enabled: true,
+            trusted: true,
+            require_approval: true,
+            transport: McpTransportConfig::Http {
+                url: format!("http://{mcp_addr}/mcp"),
+                headers: BTreeMap::new(),
+                auth_vault_key: None,
+            },
+        }],
+        vault,
+    )));
+    let cancel = CancellationToken::new();
+    mcp.write()
+        .await
+        .connect_server("ncx-compute", &cancel)
+        .await
+        .unwrap();
+
+    // 3. Start unified mock NCX API server handling STT, Chat Completions, and TTS!
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let stt_calls = Arc::new(AtomicUsize::new(0));
+    let tts_calls = Arc::new(AtomicUsize::new(0));
+    let spoken_inputs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let chat_step = Arc::new(AtomicUsize::new(0));
+    let saw_voice_system_prompt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let stt_c = Arc::clone(&stt_calls);
+    let tts_c = Arc::clone(&tts_calls);
+    let spoken_c = Arc::clone(&spoken_inputs);
+    let chat_c = Arc::clone(&chat_step);
+    let saw_voice_c = Arc::clone(&saw_voice_system_prompt);
+
+    let api_server = tokio::spawn(async move {
+        let dummy_wav = encode_pcm16_wav(&[100i16; 320], VOICE_SAMPLE_RATE);
+        loop {
+            let Ok((mut sock, _)) = api_listener.accept().await else {
+                break;
+            };
+            // Read full HTTP request including multipart/JSON body
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 8192];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = sock.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&raw[..pos]);
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(h_end) = header_end
+                    && raw.len() >= h_end + content_len
+                {
+                    break;
+                }
+            }
+            let req_head = String::from_utf8_lossy(&raw[..header_end.unwrap_or(raw.len())]);
+            let body_bytes = &raw[header_end.unwrap_or(raw.len())..];
+
+            if req_head.starts_with("POST /v1/audio/transcriptions") {
+                stt_c.fetch_add(1, Ordering::SeqCst);
+                let body_str = String::from_utf8_lossy(body_bytes);
+                assert!(body_str.contains("whisper-large-v3-turbo"));
+                assert!(body_bytes.windows(4).any(|w| w == b"RIFF"));
+                let json = r#"{"text":"Hi Jarvis, check my BMC temperatures."}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json.len(),
+                    json
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else if req_head.starts_with("POST /v1/audio/speech") {
+                tts_c.fetch_add(1, Ordering::SeqCst);
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body_bytes)
+                    && let Some(inp) = val.get("input").and_then(|v| v.as_str())
+                {
+                    spoken_c.lock().unwrap().push(inp.to_owned());
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    dummy_wav.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&dummy_wav).await;
+            } else if req_head.starts_with("POST /v1/chat/completions") {
+                let step = chat_c.fetch_add(1, Ordering::SeqCst);
+                let body_text = String::from_utf8_lossy(body_bytes);
+                if body_text.contains("Voice Response Mode") && body_text.contains("J.A.R.V.I.S.") {
+                    saw_voice_c.store(true, Ordering::SeqCst);
+                }
+                let body = if step == 0 {
+                    serde_json::json!({
+                        "id": "chatcmpl-jarvis-1",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "<ncx_call>{\"name\":\"ncx_get_bmc_telemetry\",\"arguments\":{}}</ncx_call>"
+                            },
+                            "finish_reason": "stop"
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "id": "chatcmpl-jarvis-2",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "All systems nominal, sir. CPU temperature is 44 degrees Celsius with seven active fans.\n```json\n{\"cpu_c\": 44, \"inlet_c\": 24}\n```\nNo thermal anomalies detected."
+                            },
+                            "finish_reason": "stop"
+                        }]
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let profile = ConnectionProfile {
+        id: Uuid::new_v4(),
+        name: "Mock Jarvis Orchestrator".to_owned(),
+        kind: ProfileKind::OnPrem {
+            base_url: format!("http://{api_addr}/v1"),
+            custom_ca_pem_path: None,
+            auth_optional: true,
+            tls_pin_sha256: None,
+            allowed_hosts: Vec::new(),
+        },
+    };
+    let client = NcxClient::from_profile(&profile, None).unwrap();
+
+    // 4. Standby offline rejection: unrelated room audio sends ZERO HTTP requests!
+    let unrelated = synth_phrase(0.95, 2900.0, 1100.0, 4200.0);
+    assert!(
+        match_wake_utterance(&reloaded.templates, &unrelated, 0.62).is_none(),
+        "unrelated audio must be rejected locally without waking"
+    );
+    assert_eq!(stt_calls.load(Ordering::SeqCst), 0);
+
+    // 5. One-shot wake utterance ("Hi Jarvis, check my BMC temperatures"): local DTW matches prefix!
+    let mut one_shot = vec![0i16; 1600];
+    one_shot.extend_from_slice(&synth_phrase(1.0, 315.0, 750.0, 1460.0));
+    one_shot.extend_from_slice(&synth_phrase(1.4, 960.0, 420.0, 2200.0));
+    let wake_hit = match_wake_utterance(&reloaded.templates, &one_shot, 0.58)
+        .expect("one-shot wake prefix should match locally");
+    assert!(wake_hit.has_trailing_command);
+
+    // 6. Encode 16kHz WAV -> NCX Whisper STT -> strip wake prefix!
+    let wav = encode_pcm16_wav(&one_shot, VOICE_SAMPLE_RATE);
+    let (transcript, _) = client
+        .transcribe_audio(
+            wav,
+            "whisper-large-v3-turbo",
+            Some("en"),
+            PrivacyShieldMode::Redact,
+            "e2e-stt-1",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stt_calls.load(Ordering::SeqCst), 1);
+    let clean_cmd = strip_wake_prefix(&transcript.text, &["hi jarvis".to_owned()])
+        .expect("wake phrase should strip cleanly");
+    assert_eq!(clean_cmd, "check my BMC temperatures.");
+    assert!(is_sleep_phrase("Thanks Jarvis"));
+
+    // 7. Execute live Voice Agent Turn + MCP tool + Streaming Sentence Chunker -> Pipelined TTS!
+    struct VoiceChunkSink {
+        chunker: Mutex<SpeechChunker>,
+        sentences: Mutex<Vec<String>>,
+    }
+    impl AgentEventSink for VoiceChunkSink {
+        fn on_stream_delta(&self, _turn_id: Uuid, content: String, _reasoning: String) {
+            if !content.is_empty() {
+                let mut c = self.chunker.lock().unwrap();
+                let mut out = self.sentences.lock().unwrap();
+                out.extend(c.push_delta(&content));
+            }
+        }
+        fn on_tool_update(&self, _turn_id: Uuid, _record: ToolInvocationRecord) {}
+        fn on_approval_required(&self, _request: ApprovalRequest) {}
+    }
+
+    let voice_sink = Arc::new(VoiceChunkSink {
+        chunker: Mutex::new(SpeechChunker::new()),
+        sentences: Mutex::new(Vec::new()),
+    });
+
+    let mut conv = Conversation::new();
+    conv.push_user(clean_cmd);
+    let cfg = AgentTurnConfig {
+        profile_id: profile.id,
+        model_id: Arc::from("Qwen/Qwen4-35B-A3B"),
+        supports_system_role: true,
+        agent_mode: AgentMode::Agent,
+        approval_policy: ApprovalPolicy::Turbo,
+        inference: InferenceDefaults::default(),
+        workspace_path: None,
+        loaded_skills: Vec::new(),
+        memory_config: MemoryConfig::default(),
+        memory_store: None,
+        memory_master_key: None,
+        recalled_bundle: RecalledMemoryBundle::default(),
+        available_models: Arc::from([]),
+        generated_media_dir: tmp_dir.join("media"),
+        forced_media_kind: None,
+        voice_turn: true,
+        jarvis_persona: true,
+    };
+
+    let res = run_agent_turn(
+        &client,
+        &mcp,
+        &Arc::new(ApprovalBroker::new()),
+        &Arc::new(Mutex::new(HashSet::new())),
+        &Arc::new(CheckpointStore::new()),
+        &conv,
+        Uuid::new_v4(),
+        &cfg,
+        &cancel,
+        Arc::clone(&voice_sink) as Arc<dyn AgentEventSink>,
+    )
+    .await
+    .unwrap();
+
+    let mut sentences = voice_sink.sentences.lock().unwrap().clone();
+    sentences.extend(voice_sink.chunker.lock().unwrap().flush());
+    assert!(
+        sentences.len() >= 2,
+        "expected streaming chunker to emit multiple speakable sentences, got {sentences:?}"
+    );
+    for (idx, s) in sentences.iter().enumerate() {
+        let req = AudioSpeechRequest {
+            model: "tts-1".to_owned(),
+            input: s.clone(),
+            voice: "fable".to_owned(),
+            response_format: Some("wav".to_owned()),
+            speed: Some(1.0),
+        };
+        let audio = client
+            .synthesize_speech(
+                &req,
+                PrivacyShieldMode::Redact,
+                &format!("e2e-tts-{idx}"),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(audio.audio_bytes.starts_with(b"RIFF"));
+    }
+
+    assert!(saw_voice_system_prompt.load(Ordering::SeqCst));
+    assert_eq!(res.tool_invocations.len(), 1);
+    assert_eq!(res.tool_invocations[0].status, ToolStatus::Succeeded);
+    assert!(tts_calls.load(Ordering::SeqCst) >= 2);
+    let all_spoken = spoken_inputs.lock().unwrap().join(" ");
+    assert!(all_spoken.contains("44 degrees Celsius"));
+    assert!(
+        all_spoken.contains("code block on screen") && !all_spoken.contains("{\"cpu_c\""),
+        "fenced JSON code block must be summarized for TTS rather than read literally: {all_spoken}"
+    );
+
+    // 8. Security invariant: Voice + Turbo can NEVER bypass HighRisk approval gates!
+    assert_eq!(
+        evaluate_tool_policy(
+            AgentMode::Agent,
+            ApprovalPolicy::Turbo,
+            "run_command",
+            RiskLevel::HighRisk,
+            false,
+            false,
+            false,
+        ),
+        PolicyVerdict::RequireApproval
+    );
+
+    mcp.write().await.disconnect_all().await;
+    mcp_server.abort();
+    api_server.abort();
+    let _ = std::fs::remove_dir_all(tmp_dir);
 }

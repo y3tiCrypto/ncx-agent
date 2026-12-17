@@ -570,6 +570,177 @@ impl Default for SwarmConfig {
     }
 }
 
+/// Available NCX Neural TTS voice presets for Jarvis Mode.
+pub const VOICE_TTS_PRESETS: &[(&str, &str)] = &[
+    ("fable", "Fable — Warm British cadence (Jarvis Default)"),
+    ("onyx", "Onyx — Deep composed baritone"),
+    ("echo", "Echo — Crisp neutral male"),
+    ("alloy", "Alloy — Balanced neutral"),
+    ("nova", "Nova — Bright expressive female"),
+    ("shimmer", "Shimmer — Soft clear female"),
+];
+
+fn default_wake_phrases() -> Vec<String> {
+    vec![
+        "hi jarvis".to_owned(),
+        "hey jarvis".to_owned(),
+        "jarvis".to_owned(),
+    ]
+}
+
+fn default_wake_threshold() -> f32 {
+    0.62
+}
+
+fn default_stt_model() -> String {
+    "whisper-large-v3-turbo".to_owned()
+}
+
+fn default_tts_model() -> String {
+    "tts-1".to_owned()
+}
+
+fn default_tts_voice() -> String {
+    "fable".to_owned()
+}
+
+fn default_tts_speed() -> f32 {
+    1.0
+}
+
+fn default_voice_language() -> String {
+    "en".to_owned()
+}
+
+fn default_vad_sensitivity() -> f32 {
+    0.55
+}
+
+fn default_silence_timeout_ms() -> u32 {
+    950
+}
+
+fn default_followup_window_secs() -> u32 {
+    25
+}
+
+/// Opt-in Hands-Free Voice Input & Output ("Jarvis Mode") configuration.
+///
+/// Security invariant: microphone capture and wake-word Standby are strictly OFF by default.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VoiceConfig {
+    /// Enables 100% offline pure-Rust MFCC + DTW wake-word Standby listening (requires enrollment).
+    #[serde(default)]
+    pub wake_word_enabled: bool,
+    /// When false (default), only voice-originated turns speak automatically; typed chats stay silent
+    /// unless the user clicks Speak or enables this toggle.
+    #[serde(default)]
+    pub always_speak_replies: bool,
+    /// Wake phrases recognized locally and stripped from one-shot transcripts.
+    #[serde(default = "default_wake_phrases")]
+    pub wake_phrases: Vec<String>,
+    /// Local Subsequence DTW match threshold (`0.40..=0.85`, default `0.62`; higher = stricter).
+    #[serde(default = "default_wake_threshold")]
+    pub wake_threshold: f32,
+    /// NCX speech-to-text model ID (`POST /v1/audio/transcriptions`).
+    #[serde(default = "default_stt_model")]
+    pub stt_model: String,
+    /// NCX text-to-speech model ID (`POST /v1/audio/speech`).
+    #[serde(default = "default_tts_model")]
+    pub tts_model: String,
+    /// NCX neural TTS voice ID (default `"fable"`).
+    #[serde(default = "default_tts_voice")]
+    pub tts_voice: String,
+    /// TTS speech rate multiplier (`0.75..=1.50`, default `1.0`).
+    #[serde(default = "default_tts_speed")]
+    pub tts_speed: f32,
+    /// ISO-639-1 language hint passed to Whisper STT (default `"en"`).
+    #[serde(default = "default_voice_language")]
+    pub language: String,
+    /// Local VAD sensitivity (`0.10..=1.00`, default `0.55`).
+    #[serde(default = "default_vad_sensitivity")]
+    pub vad_sensitivity: f32,
+    /// Milliseconds of trailing silence before finalizing a spoken utterance (`450..=2500`).
+    #[serde(default = "default_silence_timeout_ms")]
+    pub silence_timeout_ms: u32,
+    /// Active listening follow-up window after Jarvis finishes speaking (`5..=120` seconds).
+    #[serde(default = "default_followup_window_secs")]
+    pub followup_window_secs: u32,
+    /// Opt-in concise J.A.R.V.I.S.-inspired spoken cadence applied strictly to voice turns.
+    #[serde(default)]
+    pub jarvis_persona: bool,
+    /// Opt-in Headphone Barge-In: allows interrupting TTS mid-sentence by speaking (disable on open speakers).
+    #[serde(default)]
+    pub headphone_barge_in: bool,
+    /// Enables synthesized pure-Rust Wake/Sleep/Enrolled/Approval audio chimes.
+    #[serde(default = "default_true")]
+    pub chimes_enabled: bool,
+    /// Optional preferred microphone device name (`None` = OS default).
+    #[serde(default)]
+    pub input_device_name: Option<String>,
+    /// Optional preferred speaker/headphone device name (`None` = OS default).
+    #[serde(default)]
+    pub output_device_name: Option<String>,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            wake_word_enabled: false,
+            always_speak_replies: false,
+            wake_phrases: default_wake_phrases(),
+            wake_threshold: default_wake_threshold(),
+            stt_model: default_stt_model(),
+            tts_model: default_tts_model(),
+            tts_voice: default_tts_voice(),
+            tts_speed: default_tts_speed(),
+            language: default_voice_language(),
+            vad_sensitivity: default_vad_sensitivity(),
+            silence_timeout_ms: default_silence_timeout_ms(),
+            followup_window_secs: default_followup_window_secs(),
+            jarvis_persona: false,
+            headphone_barge_in: false,
+            chimes_enabled: true,
+            input_device_name: None,
+            output_device_name: None,
+        }
+    }
+}
+
+impl VoiceConfig {
+    /// Returns a clean title-cased display label for the primary wake phrase (e.g., `"Hi Jarvis"`).
+    pub fn primary_wake_phrase_label(&self) -> String {
+        let raw = self
+            .wake_phrases
+            .iter()
+            .find(|p| !p.trim().is_empty())
+            .map(String::as_str)
+            .unwrap_or("Hi Jarvis");
+        raw.split_whitespace()
+            .map(|word| {
+                let mut chars = word.chars();
+                match chars.next() {
+                    Some(first) => {
+                        let mut s = first.to_uppercase().to_string();
+                        s.push_str(chars.as_str());
+                        s
+                    }
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    pub fn vad_config(&self) -> crate::voice::VadConfig {
+        crate::voice::VadConfig {
+            sensitivity: self.vad_sensitivity.clamp(0.1, 1.0),
+            silence_timeout_ms: self.silence_timeout_ms.clamp(450, 2500),
+            max_utterance_ms: 20_000,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_schema_version")]
@@ -623,6 +794,9 @@ pub struct AppConfig {
     /// Multi-Agent Swarm Mode concurrency, spend cap, and isolation settings.
     #[serde(default)]
     pub swarm: SwarmConfig,
+    /// Opt-in Hands-Free Voice Input & Output ("Jarvis Mode") configuration.
+    #[serde(default)]
+    pub voice: VoiceConfig,
 }
 
 impl Default for AppConfig {
@@ -653,6 +827,7 @@ impl Default for AppConfig {
             model_sort_order: ModelSortOrder::ParamsAsc,
             memory: MemoryConfig::default(),
             swarm: SwarmConfig::default(),
+            voice: VoiceConfig::default(),
         }
     }
 }
@@ -709,6 +884,39 @@ impl AppConfig {
             DEFAULT_SWARM_SPEND_CAP_USD
         };
         self.swarm.max_steps_per_worker = self.swarm.max_steps_per_worker.clamp(2, 30);
+        self.voice.wake_threshold = if self.voice.wake_threshold.is_finite() {
+            self.voice.wake_threshold.clamp(0.40, 0.85)
+        } else {
+            default_wake_threshold()
+        };
+        self.voice.tts_speed = if self.voice.tts_speed.is_finite() {
+            self.voice.tts_speed.clamp(0.75, 1.50)
+        } else {
+            default_tts_speed()
+        };
+        self.voice.vad_sensitivity = if self.voice.vad_sensitivity.is_finite() {
+            self.voice.vad_sensitivity.clamp(0.10, 1.00)
+        } else {
+            default_vad_sensitivity()
+        };
+        self.voice.silence_timeout_ms = self.voice.silence_timeout_ms.clamp(450, 2_500);
+        self.voice.followup_window_secs = self.voice.followup_window_secs.clamp(5, 120);
+        if self.voice.stt_model.trim().is_empty() {
+            self.voice.stt_model = default_stt_model();
+        }
+        if self.voice.tts_model.trim().is_empty() {
+            self.voice.tts_model = default_tts_model();
+        }
+        if self.voice.tts_voice.trim().is_empty() {
+            self.voice.tts_voice = default_tts_voice();
+        }
+        if self.voice.language.trim().is_empty() {
+            self.voice.language = default_voice_language();
+        }
+        self.voice.wake_phrases.retain(|p| !p.trim().is_empty());
+        if self.voice.wake_phrases.is_empty() {
+            self.voice.wake_phrases = default_wake_phrases();
+        }
     }
 
     /// Clamps `inference.num_ctx` down to the active model's maximum context window when the

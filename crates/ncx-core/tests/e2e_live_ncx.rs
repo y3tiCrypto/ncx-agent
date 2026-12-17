@@ -225,6 +225,8 @@ async fn live_ncx_cloud_e2e_on_qwen4_35b() {
         available_models: Arc::from(Vec::new()),
         generated_media_dir: ws.join("generated"),
         forced_media_kind: None,
+        voice_turn: false,
+        jarvis_persona: false,
     };
 
     let turn_res = run_agent_turn(

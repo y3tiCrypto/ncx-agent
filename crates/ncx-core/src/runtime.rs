@@ -1,5 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,6 +53,13 @@ use crate::tools::{
 };
 use crate::updater::{UpdateCheckOutcome, check_for_cloud_update};
 use crate::vault::{OsKeyringVault, SecretString, SecretVault};
+use crate::voice::{
+    AudioDeviceList, ChimeKind, JARVIS_WAKE_GREETING, PlaybackEvent, SpeechChunker,
+    VOICE_SAMPLE_RATE, VadConfig, VoiceCaptureController, VoiceCaptureEvent,
+    VoicePlaybackController, VoiceState, VoiceStatusSnapshot, WAKE_ENROLLMENT_TARGET, WakeTemplate,
+    WakeTemplatesFile, build_wake_template, encode_pcm16_wav, enumerate_audio_devices,
+    is_sleep_phrase, match_wake_utterance, strip_wake_prefix,
+};
 use crate::workflows::{WorkflowMode, discover_workflows, render_step_prompt};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,6 +234,18 @@ pub enum UiCommand {
     StopSwarm,
     ContinueSwarmOverBudget,
     PostSwarmBoardMessage(String),
+    // Hands-Free Voice Input & Output ("Jarvis Mode")
+    StartPushToTalk,
+    StopPushToTalk,
+    ToggleLiveVoice,
+    SetWakeWordStandby(bool),
+    StartWakeEnrollment,
+    CancelWakeEnrollment,
+    ClearWakeTemplates,
+    StopVoicePlayback,
+    SpeakMessage(String),
+    RefreshAudioDevices,
+    TestVoiceTts,
     Shutdown,
 }
 
@@ -346,6 +366,12 @@ pub enum CoreEvent {
     },
     ScheduledJobsUpdated(Vec<ScheduledJob>),
     SwarmUpdated(Box<SwarmSnapshot>),
+    VoiceStatusUpdated(VoiceStatusSnapshot),
+    AudioDevicesLoaded(AudioDeviceList),
+    VoiceTranscriptReady {
+        text: String,
+        auto_submitted: bool,
+    },
     Toast {
         level: ToastLevel,
         message: String,
@@ -440,9 +466,17 @@ impl Drop for NcxRuntime {
     }
 }
 
+enum TtsPipelineMsg {
+    Delta(String),
+    Flush,
+}
+
 struct EventBridge {
     evt_tx: mpsc::Sender<CoreEvent>,
     on_wake: Arc<dyn Fn() + Send + Sync>,
+    internal_tx: mpsc::Sender<InternalEvent>,
+    active_tts: Mutex<Option<(Uuid, mpsc::UnboundedSender<TtsPipelineMsg>)>>,
+    voice_session_active: AtomicBool,
 }
 
 impl EventBridge {
@@ -455,10 +489,42 @@ impl EventBridge {
         let _ = self.evt_tx.send(ev).await;
         (self.on_wake)();
     }
+
+    fn attach_tts_stream(&self, turn_id: Uuid, tx: mpsc::UnboundedSender<TtsPipelineMsg>) {
+        if let Ok(mut guard) = self.active_tts.lock() {
+            *guard = Some((turn_id, tx));
+        }
+    }
+
+    fn flush_and_detach_tts_stream(&self, turn_id: Uuid) {
+        if let Ok(mut guard) = self.active_tts.lock()
+            && guard.as_ref().is_some_and(|(id, _)| *id == turn_id)
+            && let Some((_, tx)) = guard.take()
+        {
+            let _ = tx.send(TtsPipelineMsg::Flush);
+        }
+    }
+
+    fn clear_tts_stream(&self) {
+        if let Ok(mut guard) = self.active_tts.lock() {
+            *guard = None;
+        }
+    }
+
+    fn set_voice_session_active(&self, active: bool) {
+        self.voice_session_active.store(active, Ordering::Relaxed);
+    }
 }
 
 impl AgentEventSink for EventBridge {
     fn on_stream_delta(&self, turn_id: Uuid, content: String, reasoning: String) {
+        if !content.is_empty()
+            && let Ok(guard) = self.active_tts.lock()
+            && let Some((active_id, tx)) = guard.as_ref()
+            && *active_id == turn_id
+        {
+            let _ = tx.send(TtsPipelineMsg::Delta(content.clone()));
+        }
         self.emit(CoreEvent::StreamDelta {
             turn_id,
             content,
@@ -483,6 +549,9 @@ impl AgentEventSink for EventBridge {
     }
 
     fn on_approval_required(&self, request: ApprovalRequest) {
+        if self.voice_session_active.load(Ordering::Relaxed) {
+            let _ = self.internal_tx.try_send(InternalEvent::VoiceApprovalAlert);
+        }
         self.emit(CoreEvent::ApprovalRequired(request));
     }
 
@@ -517,6 +586,26 @@ enum InternalEvent {
         turn_id: Uuid,
         result: std::result::Result<Box<SwarmSnapshot>, String>,
     },
+    VoiceTranscriptionFinished {
+        generation: u64,
+        strip_wake: bool,
+        from_ptt: bool,
+        result: std::result::Result<String, String>,
+    },
+    VoiceWakeGreetingReady {
+        cache_key: String,
+        generation: u64,
+        result: std::result::Result<Vec<u8>, String>,
+    },
+    VoiceTtsAudioEnqueued {
+        generation: u64,
+    },
+    VoiceTtsPipelineFinished {
+        generation: u64,
+        enqueued_any: bool,
+        error: Option<String>,
+    },
+    VoiceApprovalAlert,
 }
 
 struct BackendActor {
@@ -546,6 +635,25 @@ struct BackendActor {
     active_swarm: Option<Arc<SwarmControlHandle>>,
     internal_tx: mpsc::Sender<InternalEvent>,
     internal_rx: mpsc::Receiver<InternalEvent>,
+    // Jarvis Voice Mode subsystem
+    voice_capture: VoiceCaptureController,
+    voice_capture_rx: mpsc::Receiver<VoiceCaptureEvent>,
+    voice_playback: Arc<VoicePlaybackController>,
+    voice_playback_rx: mpsc::Receiver<PlaybackEvent>,
+    voice_state: VoiceState,
+    voice_level: f32,
+    voice_last_error: Option<String>,
+    voice_push_to_talk: bool,
+    voice_followup_rearm: bool,
+    voice_rearm_at: Option<tokio::time::Instant>,
+    voice_idle_deadline: Option<tokio::time::Instant>,
+    wake_templates: WakeTemplatesFile,
+    enrollment_samples: Vec<WakeTemplate>,
+    cached_wake_greeting: Option<(String, Vec<u8>)>,
+    voice_stt_generation: u64,
+    voice_tts_generation: u64,
+    voice_tts_in_flight: bool,
+    voice_tts_cancel: Option<CancellationToken>,
 }
 
 impl BackendActor {
@@ -557,12 +665,23 @@ impl BackendActor {
         on_wake: Arc<dyn Fn() + Send + Sync>,
         root_cancel: CancellationToken,
     ) -> Self {
-        let (internal_tx, internal_rx) = mpsc::channel(32);
+        let (internal_tx, internal_rx) = mpsc::channel(48);
+        let (capture_tx, voice_capture_rx) = mpsc::channel(32);
+        let (playback_tx, voice_playback_rx) = mpsc::channel(16);
+        let voice_capture = VoiceCaptureController::spawn(capture_tx);
+        let voice_playback = Arc::new(VoicePlaybackController::spawn(playback_tx));
         let mcp = Arc::new(RwLock::new(McpManager::new(Vec::new(), Arc::clone(&vault))));
+        let bridge = Arc::new(EventBridge {
+            evt_tx,
+            on_wake,
+            internal_tx: internal_tx.clone(),
+            active_tts: Mutex::new(None),
+            voice_session_active: AtomicBool::new(false),
+        });
         Self {
             storage,
             vault,
-            bridge: Arc::new(EventBridge { evt_tx, on_wake }),
+            bridge,
             status_tx,
             root_cancel,
             tracker: TaskTracker::new(),
@@ -586,6 +705,24 @@ impl BackendActor {
             active_swarm: None,
             internal_tx,
             internal_rx,
+            voice_capture,
+            voice_capture_rx,
+            voice_playback,
+            voice_playback_rx,
+            voice_state: VoiceState::Off,
+            voice_level: 0.0,
+            voice_last_error: None,
+            voice_push_to_talk: false,
+            voice_followup_rearm: false,
+            voice_rearm_at: None,
+            voice_idle_deadline: None,
+            wake_templates: WakeTemplatesFile::default(),
+            enrollment_samples: Vec::new(),
+            cached_wake_greeting: None,
+            voice_stt_generation: 0,
+            voice_tts_generation: 0,
+            voice_tts_in_flight: false,
+            voice_tts_cancel: None,
         }
     }
 
@@ -596,9 +733,25 @@ impl BackendActor {
         schedule_ticker.tick().await;
 
         loop {
+            let rearm_deadline = self.voice_rearm_at;
+            let idle_deadline = self.voice_idle_deadline;
             tokio::select! {
                 _ = schedule_ticker.tick() => {
                     self.poll_due_schedules().await;
+                }
+                _ = sleep_optional(rearm_deadline) => {
+                    self.voice_rearm_at = None;
+                    self.on_voice_rearm_timer().await;
+                }
+                _ = sleep_optional(idle_deadline) => {
+                    self.voice_idle_deadline = None;
+                    self.on_voice_idle_timeout().await;
+                }
+                Some(cap_ev) = self.voice_capture_rx.recv() => {
+                    self.handle_voice_capture_event(cap_ev).await;
+                }
+                Some(pb_ev) = self.voice_playback_rx.recv() => {
+                    self.handle_voice_playback_event(pb_ev).await;
                 }
                 Some(internal) = self.internal_rx.recv() => {
                     self.handle_internal(internal).await;
@@ -612,8 +765,14 @@ impl BackendActor {
             }
         }
 
-        // Structured graceful teardown.
+        // Structured graceful teardown — immediately release OS mic & speaker devices.
         self.root_cancel.cancel();
+        self.bridge.clear_tts_stream();
+        if let Some(cancel) = self.voice_tts_cancel.take() {
+            cancel.cancel();
+        }
+        self.voice_playback.shutdown();
+        self.voice_capture.shutdown();
         if let Some(cancel) = self.active_turn_cancel.take() {
             cancel.cancel();
         }
@@ -748,6 +907,11 @@ impl BackendActor {
                             self.persist_active_conversation().await;
                         }
                         let was_interrupted = outcome.interrupted;
+                        if was_interrupted {
+                            self.stop_voice_playback_only(false).await;
+                        } else {
+                            self.bridge.flush_and_detach_tts_stream(turn_id);
+                        }
                         let memories_mutated = outcome.memories_mutated;
                         let turn_mem_metrics = CoreEvent::TurnMemoryMetrics {
                             pinned_count: outcome.memory_pinned_count,
@@ -807,6 +971,7 @@ impl BackendActor {
                         }
                     }
                     Err(err_msg) => {
+                        self.stop_voice_playback_only(false).await;
                         append_rotating_log(
                             &self.storage.logs_dir(),
                             "ERROR",
@@ -1030,6 +1195,56 @@ impl BackendActor {
                     }
                 }
             }
+            InternalEvent::VoiceTranscriptionFinished {
+                generation,
+                strip_wake,
+                from_ptt,
+                result,
+            } => {
+                self.handle_voice_transcription_finished(generation, strip_wake, from_ptt, result)
+                    .await;
+            }
+            InternalEvent::VoiceWakeGreetingReady {
+                cache_key,
+                generation,
+                result,
+            } => {
+                self.handle_voice_wake_greeting_ready(cache_key, generation, result)
+                    .await;
+            }
+            InternalEvent::VoiceTtsAudioEnqueued { generation } => {
+                if generation == self.voice_tts_generation {
+                    self.voice_capture.set_muted_for_tts(true);
+                    self.voice_idle_deadline = None;
+                    self.voice_rearm_at = None;
+                    self.voice_state = VoiceState::Speaking;
+                    self.emit_voice_status().await;
+                }
+            }
+            InternalEvent::VoiceTtsPipelineFinished {
+                generation,
+                enqueued_any,
+                error,
+            } => {
+                if generation == self.voice_tts_generation {
+                    self.voice_tts_in_flight = false;
+                    if let Some(err) = error {
+                        self.voice_last_error = Some(err.clone());
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Warning,
+                                message: format!("Voice TTS notice: {err}"),
+                            })
+                            .await;
+                    }
+                    if !enqueued_any || !self.voice_playback.is_playing() {
+                        self.finish_voice_speaking_or_rearm().await;
+                    }
+                }
+            }
+            InternalEvent::VoiceApprovalAlert => {
+                self.announce_voice_approval_required().await;
+            }
         }
     }
 
@@ -1047,8 +1262,10 @@ impl BackendActor {
                 let workspace_changed = self.config.workspace_path != cfg.workspace_path;
                 let encrypt_changed =
                     self.config.encrypt_local_conversations != cfg.encrypt_local_conversations;
+                let prev_voice = self.config.voice.clone();
                 self.config = cfg;
                 self.save_config_async().await;
+                self.apply_voice_config_changes(&prev_voice).await;
                 self.rebuild_client().await;
                 if workspace_changed {
                     if self.active_conversation.turns.is_empty() {
@@ -2001,6 +2218,11 @@ impl BackendActor {
                 self.active_conversation =
                     Conversation::new_for_workspace(self.config.workspace_path.clone());
                 self.config.pinned_conversations.clear();
+                self.config.voice.wake_word_enabled = false;
+                self.wake_templates = WakeTemplatesFile::default();
+                self.enrollment_samples.clear();
+                self.cached_wake_greeting = None;
+                self.set_voice_off().await;
                 self.save_config_async().await;
                 let storage = self.storage.clone();
                 let res = tokio::task::spawn_blocking(move || storage.wipe_all_local_data()).await;
@@ -2107,6 +2329,19 @@ impl BackendActor {
                     swarm.post_user_message(clean);
                 }
             }
+            UiCommand::StartPushToTalk => self.handle_start_push_to_talk().await,
+            UiCommand::StopPushToTalk => self.handle_stop_push_to_talk().await,
+            UiCommand::ToggleLiveVoice => self.handle_toggle_live_voice().await,
+            UiCommand::SetWakeWordStandby(enabled) => {
+                self.handle_set_wake_word_standby(enabled).await;
+            }
+            UiCommand::StartWakeEnrollment => self.handle_start_wake_enrollment().await,
+            UiCommand::CancelWakeEnrollment => self.handle_cancel_wake_enrollment().await,
+            UiCommand::ClearWakeTemplates => self.handle_clear_wake_templates().await,
+            UiCommand::StopVoicePlayback => self.handle_stop_voice_playback().await,
+            UiCommand::SpeakMessage(text) => self.handle_speak_message(text).await,
+            UiCommand::RefreshAudioDevices => self.spawn_refresh_audio_devices(),
+            UiCommand::TestVoiceTts => self.handle_test_voice_tts().await,
             UiCommand::Shutdown => {}
         }
     }
@@ -2137,14 +2372,16 @@ impl BackendActor {
                 quarantined.push(q);
             }
             let summaries = sum_opt.unwrap_or_default();
-            (cfg, mcp, summaries, quarantined)
+            let wake_templates = storage.load_wake_templates();
+            (cfg, mcp, summaries, wake_templates, quarantined)
         })
         .await;
 
         let mut quarantined_files = Vec::new();
-        if let Ok((cfg, mcp_file, summaries, quarantined)) = loaded {
+        if let Ok((cfg, mcp_file, summaries, wake_templates, quarantined)) = loaded {
             self.config = cfg;
             self.summaries = summaries;
+            self.wake_templates = wake_templates;
             if self.active_conversation.turns.is_empty() {
                 self.active_conversation.workspace_path = self.config.workspace_path.clone();
             }
@@ -2208,6 +2445,14 @@ impl BackendActor {
         } else {
             // Detect local ncx-sdk version offline (zero network traffic on On-Prem).
             self.spawn_check_ncx_sdk_update(false);
+        }
+
+        // Only open OS microphone on startup if the user explicitly opted into Wake-Word Standby
+        // AND has enrolled offline MFCC templates; default is strictly VoiceState::Off.
+        if self.config.voice.wake_word_enabled && !self.wake_templates.templates.is_empty() {
+            self.enter_voice_standby().await;
+        } else {
+            self.emit_voice_status().await;
         }
     }
 
@@ -2412,6 +2657,7 @@ impl BackendActor {
             from_queue_or_fork,
             None,
             None,
+            false,
         )
         .await;
     }
@@ -2429,6 +2675,7 @@ impl BackendActor {
             from_queue_or_fork,
             forced_media_kind,
             None,
+            false,
         )
         .await;
     }
@@ -2440,6 +2687,7 @@ impl BackendActor {
         from_queue_or_fork: bool,
         forced_media_kind: Option<GeneratedMediaKind>,
         max_steps_override: Option<usize>,
+        voice_turn: bool,
     ) {
         let Some(client) = self.client.clone() else {
             self.bridge
@@ -2593,10 +2841,19 @@ impl BackendActor {
             available_models: Arc::clone(&self.models),
             generated_media_dir: self.storage.generated_media_dir(),
             forced_media_kind,
+            voice_turn,
+            jarvis_persona: voice_turn && self.config.voice.jarvis_persona,
         };
 
         self.active_turn_cancel = Some(turn_cancel.clone());
         self.publish_status().await;
+
+        // If this turn was voice-originated (or Always Speak Replies is enabled), attach a
+        // pipelined sentence-by-sentence TTS stream so Jarvis begins speaking on sentence 1.
+        if voice_turn || self.config.voice.always_speak_replies {
+            self.start_streaming_tts_for_turn(turn_id, client.clone(), voice_turn)
+                .await;
+        }
 
         self.bridge
             .emit_async(CoreEvent::TurnStarted {
@@ -2704,6 +2961,41 @@ impl BackendActor {
                     })
                     .await;
             }
+            SlashCommand::Voice(subcmd) => match subcmd.as_deref() {
+                None => self.handle_toggle_live_voice().await,
+                Some("on" | "start" | "listen" | "live") => {
+                    self.start_live_voice_listening(false).await;
+                }
+                Some("off" | "mute" | "sleep") => {
+                    self.voice_followup_rearm = false;
+                    self.set_voice_off().await;
+                    self.bridge
+                        .emit_async(CoreEvent::Toast {
+                            level: ToastLevel::Info,
+                            message: "Voice mode OFF — microphone released.".to_owned(),
+                        })
+                        .await;
+                }
+                Some("stop") => {
+                    self.handle_stop_voice_playback().await;
+                }
+                Some("standby" | "wake") => {
+                    self.handle_set_wake_word_standby(true).await;
+                }
+                Some("enroll") => {
+                    self.handle_start_wake_enrollment().await;
+                }
+                Some(other) => {
+                    self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Info,
+                                message: format!(
+                                    "Unknown `/voice {other}` option. Try `/voice`, `/voice on`, `/voice off`, `/voice standby`, `/voice stop`, or `/voice enroll`."
+                                ),
+                            })
+                            .await;
+                }
+            },
             SlashCommand::PlanTask(task) => {
                 self.config.agent_mode = crate::config::AgentMode::Plan;
                 self.save_config_async().await;
@@ -2736,8 +3028,15 @@ impl BackendActor {
                 let prompt = format!(
                     "[GOAL MODE — Persistent Execution]\nDrive this objective all the way to verified completion without stopping early:\n\n{objective}\n\nVerify every step with concrete evidence before concluding."
                 );
-                self.dispatch_user_prompt_with_options(prompt, Vec::new(), true, None, Some(30))
-                    .await;
+                self.dispatch_user_prompt_with_options(
+                    prompt,
+                    Vec::new(),
+                    true,
+                    None,
+                    Some(30),
+                    false,
+                )
+                .await;
             }
             SlashCommand::Schedule { spec, prompt } => {
                 self.create_scheduled_job(spec, prompt).await;
@@ -2971,7 +3270,7 @@ impl BackendActor {
             }
             SlashCommand::Help => {
                 self.active_conversation.push_notice(
-                    "Slash commands: /btw <q> • /goal <task> • /plan [task] • /grill-me <idea> • /boost <task> • /swarm <goal> • /teamwork <project> • /browser [url] • /schedule <15m|\"cron\"> <task> • /automation • /learn [topic] • /run-workflow [name] • /compact • /remember <note> • /memory • /plugin • /skills • /mcp • /model <name> • /image <prompt> • /video <prompt> • /agent • /chat • /clear • /stats",
+                    "Slash commands: /voice [on|off|standby|stop|enroll] • /turbo [on|off] • /btw <q> • /goal <task> • /plan [task] • /grill-me <idea> • /boost <task> • /swarm <goal> • /teamwork <project> • /browser [url] • /schedule <15m|\"cron\"> <task> • /automation • /learn [topic] • /run-workflow [name] • /compact • /remember <note> • /memory • /plugin • /skills • /mcp • /model <name> • /image <prompt> • /video <prompt> • /agent • /chat • /clear • /stats",
                 );
                 self.bridge
                     .emit_async(CoreEvent::ConversationLoaded(Box::new(
@@ -4322,6 +4621,1192 @@ impl BackendActor {
             let _ = storage.write_json(&idx_path, &summaries);
         })
         .await;
+    }
+
+    // -------------------------------------------------------------------------
+    // Hands-Free Voice Input & Output ("Jarvis Mode")
+    // -------------------------------------------------------------------------
+
+    fn voice_status_snapshot(&self) -> VoiceStatusSnapshot {
+        VoiceStatusSnapshot {
+            state: self.voice_state.clone(),
+            audio_level: if self.voice_state.is_mic_open() {
+                self.voice_level
+            } else {
+                0.0
+            },
+            enrolled_count: self.wake_templates.templates.len(),
+            wake_phrase_label: self.config.voice.primary_wake_phrase_label(),
+            push_to_talk_active: self.voice_push_to_talk,
+            last_error: self.voice_last_error.clone(),
+        }
+    }
+
+    async fn emit_voice_status(&self) {
+        self.bridge
+            .set_voice_session_active(self.voice_state.is_active_session());
+        self.bridge
+            .emit_async(CoreEvent::VoiceStatusUpdated(self.voice_status_snapshot()))
+            .await;
+    }
+
+    fn can_run_standby(&self) -> bool {
+        self.config.voice.wake_word_enabled && !self.wake_templates.templates.is_empty()
+    }
+
+    fn greeting_cache_key(&self) -> String {
+        format!(
+            "{}|{}|{:.2}",
+            self.config.voice.tts_model, self.config.voice.tts_voice, self.config.voice.tts_speed
+        )
+    }
+
+    async fn apply_voice_config_changes(&mut self, prev: &crate::config::VoiceConfig) {
+        let tts_changed = prev.tts_model != self.config.voice.tts_model
+            || prev.tts_voice != self.config.voice.tts_voice
+            || (prev.tts_speed - self.config.voice.tts_speed).abs() > 0.005;
+        if tts_changed {
+            self.cached_wake_greeting = None;
+        }
+
+        if prev.headphone_barge_in != self.config.voice.headphone_barge_in {
+            self.voice_capture
+                .set_barge_in(self.config.voice.headphone_barge_in);
+        }
+
+        if (prev.vad_sensitivity - self.config.voice.vad_sensitivity).abs() > 0.005
+            || prev.silence_timeout_ms != self.config.voice.silence_timeout_ms
+        {
+            self.voice_capture
+                .update_vad(self.config.voice.vad_config());
+        }
+
+        if prev.input_device_name != self.config.voice.input_device_name
+            && self.voice_state.is_mic_open()
+        {
+            let muted = matches!(
+                self.voice_state,
+                VoiceState::Speaking | VoiceState::Transcribing
+            );
+            self.voice_capture.start(
+                self.config.voice.input_device_name.clone(),
+                self.config.voice.vad_config(),
+                muted,
+                self.config.voice.headphone_barge_in,
+            );
+        }
+
+        if prev.wake_word_enabled != self.config.voice.wake_word_enabled {
+            if self.config.voice.wake_word_enabled {
+                if self.wake_templates.templates.is_empty() {
+                    self.config.voice.wake_word_enabled = false;
+                    self.save_config_async().await;
+                    self.bridge
+                        .emit_async(CoreEvent::Toast {
+                            level: ToastLevel::Warning,
+                            message: "Record 3 quick samples of 'Hi Jarvis' in Settings -> Voice & Audio before enabling Wake-Word Standby.".to_owned(),
+                        })
+                        .await;
+                } else if self.voice_state == VoiceState::Off {
+                    self.enter_voice_standby().await;
+                }
+            } else if self.voice_state == VoiceState::Standby {
+                self.set_voice_off().await;
+            }
+        } else {
+            self.emit_voice_status().await;
+        }
+    }
+
+    async fn set_voice_off(&mut self) {
+        self.voice_stt_generation = self.voice_stt_generation.wrapping_add(1);
+        self.stop_voice_playback_only(false).await;
+        self.voice_capture.stop();
+        self.voice_state = VoiceState::Off;
+        self.voice_level = 0.0;
+        self.voice_push_to_talk = false;
+        self.voice_followup_rearm = false;
+        self.voice_rearm_at = None;
+        self.voice_idle_deadline = None;
+        self.enrollment_samples.clear();
+        self.emit_voice_status().await;
+    }
+
+    async fn enter_voice_standby(&mut self) {
+        self.voice_push_to_talk = false;
+        self.voice_followup_rearm = false;
+        self.voice_rearm_at = None;
+        self.voice_idle_deadline = None;
+        self.voice_last_error = None;
+        self.voice_state = VoiceState::Standby;
+        self.voice_capture.start(
+            self.config.voice.input_device_name.clone(),
+            self.config.voice.vad_config(),
+            false,
+            self.config.voice.headphone_barge_in,
+        );
+        self.emit_voice_status().await;
+    }
+
+    async fn start_live_voice_listening(&mut self, push_to_talk: bool) {
+        self.stop_voice_playback_only(false).await;
+        self.voice_last_error = None;
+        self.voice_push_to_talk = push_to_talk;
+        self.voice_followup_rearm = !push_to_talk;
+        self.voice_rearm_at = None;
+        self.voice_idle_deadline = if push_to_talk {
+            None
+        } else {
+            Some(
+                tokio::time::Instant::now()
+                    + Duration::from_secs(u64::from(self.config.voice.followup_window_secs)),
+            )
+        };
+        self.voice_state = VoiceState::Listening;
+        if !push_to_talk && self.config.voice.chimes_enabled {
+            self.voice_playback.play_chime(
+                ChimeKind::Wake,
+                self.config.voice.output_device_name.clone(),
+                false,
+            );
+        }
+        self.voice_capture.start(
+            self.config.voice.input_device_name.clone(),
+            self.config.voice.vad_config(),
+            false,
+            self.config.voice.headphone_barge_in,
+        );
+        self.emit_voice_status().await;
+    }
+
+    async fn handle_start_push_to_talk(&mut self) {
+        if self.voice_push_to_talk && self.voice_state == VoiceState::Listening {
+            self.handle_stop_push_to_talk().await;
+            return;
+        }
+        self.start_live_voice_listening(true).await;
+    }
+
+    async fn handle_stop_push_to_talk(&mut self) {
+        if !self.voice_push_to_talk {
+            return;
+        }
+        self.voice_push_to_talk = false;
+        self.voice_capture.force_flush();
+        // If capture has no buffered audio to flush, gracefully step back immediately.
+        if self.voice_state == VoiceState::Listening {
+            if self.can_run_standby() {
+                self.enter_voice_standby().await;
+            } else {
+                self.set_voice_off().await;
+            }
+        }
+    }
+
+    async fn handle_toggle_live_voice(&mut self) {
+        match self.voice_state {
+            VoiceState::Off | VoiceState::Standby => {
+                self.start_live_voice_listening(false).await;
+            }
+            VoiceState::Enrolling { .. } => {
+                self.handle_cancel_wake_enrollment().await;
+            }
+            VoiceState::Listening | VoiceState::Transcribing | VoiceState::Speaking => {
+                let was_active = self.voice_state.is_active_session();
+                self.voice_followup_rearm = false;
+                self.voice_push_to_talk = false;
+                self.voice_rearm_at = None;
+                self.voice_idle_deadline = None;
+                self.stop_voice_playback_only(false).await;
+                if was_active && self.config.voice.chimes_enabled {
+                    self.voice_playback.play_chime(
+                        ChimeKind::Sleep,
+                        self.config.voice.output_device_name.clone(),
+                        false,
+                    );
+                }
+                if self.can_run_standby() {
+                    self.enter_voice_standby().await;
+                } else {
+                    self.set_voice_off().await;
+                }
+            }
+        }
+    }
+
+    async fn handle_set_wake_word_standby(&mut self, enabled: bool) {
+        if enabled && self.wake_templates.templates.is_empty() {
+            self.config.voice.wake_word_enabled = false;
+            self.save_config_async().await;
+            self.bridge
+                .emit_async(CoreEvent::ConfigUpdated {
+                    config: Box::new(self.config.clone()),
+                    has_api_key: self.has_api_key,
+                })
+                .await;
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message: "Enroll 3 quick samples of 'Hi Jarvis' in Settings -> Voice & Audio first to activate offline Wake-Word Standby.".to_owned(),
+                })
+                .await;
+            self.emit_voice_status().await;
+            return;
+        }
+
+        self.config.voice.wake_word_enabled = enabled;
+        self.save_config_async().await;
+        self.bridge
+            .emit_async(CoreEvent::ConfigUpdated {
+                config: Box::new(self.config.clone()),
+                has_api_key: self.has_api_key,
+            })
+            .await;
+
+        if enabled {
+            if self.voice_state == VoiceState::Off {
+                self.enter_voice_standby().await;
+            } else {
+                self.emit_voice_status().await;
+            }
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Success,
+                    message: format!(
+                        "Offline Wake-Word Standby ON — say \"{}\" anytime (0 network traffic until matched).",
+                        self.config.voice.primary_wake_phrase_label()
+                    ),
+                })
+                .await;
+        } else {
+            if self.voice_state == VoiceState::Standby {
+                self.set_voice_off().await;
+            } else {
+                self.emit_voice_status().await;
+            }
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Info,
+                    message: "Wake-Word Standby OFF.".to_owned(),
+                })
+                .await;
+        }
+    }
+
+    async fn handle_start_wake_enrollment(&mut self) {
+        self.stop_voice_playback_only(false).await;
+        self.voice_last_error = None;
+        self.voice_push_to_talk = false;
+        self.voice_followup_rearm = false;
+        self.voice_rearm_at = None;
+        self.voice_idle_deadline = None;
+        self.enrollment_samples.clear();
+        self.voice_state = VoiceState::Enrolling {
+            recorded: 0,
+            target: WAKE_ENROLLMENT_TARGET,
+        };
+        let enroll_vad = VadConfig {
+            sensitivity: self.config.voice.vad_sensitivity.clamp(0.25, 1.0),
+            silence_timeout_ms: 650,
+            max_utterance_ms: 4_000,
+        };
+        self.voice_capture.start(
+            self.config.voice.input_device_name.clone(),
+            enroll_vad,
+            false,
+            false,
+        );
+        self.emit_voice_status().await;
+        self.bridge
+            .emit_async(CoreEvent::Toast {
+                level: ToastLevel::Info,
+                message: format!(
+                    "Say \"{}\" clearly 3 times (pause ~1 second between each sample).",
+                    self.config.voice.primary_wake_phrase_label()
+                ),
+            })
+            .await;
+    }
+
+    async fn handle_cancel_wake_enrollment(&mut self) {
+        self.enrollment_samples.clear();
+        if self.can_run_standby() {
+            self.enter_voice_standby().await;
+        } else {
+            self.set_voice_off().await;
+        }
+    }
+
+    async fn handle_clear_wake_templates(&mut self) {
+        self.wake_templates.templates.clear();
+        self.enrollment_samples.clear();
+        self.config.voice.wake_word_enabled = false;
+        let storage = self.storage.clone();
+        let empty = self.wake_templates.clone();
+        let _ = tokio::task::spawn_blocking(move || storage.save_wake_templates(&empty)).await;
+        self.save_config_async().await;
+        self.bridge
+            .emit_async(CoreEvent::ConfigUpdated {
+                config: Box::new(self.config.clone()),
+                has_api_key: self.has_api_key,
+            })
+            .await;
+        if matches!(
+            self.voice_state,
+            VoiceState::Standby | VoiceState::Enrolling { .. }
+        ) {
+            self.set_voice_off().await;
+        } else {
+            self.emit_voice_status().await;
+        }
+        self.bridge
+            .emit_async(CoreEvent::Toast {
+                level: ToastLevel::Info,
+                message: "Cleared offline wake-word MFCC templates.".to_owned(),
+            })
+            .await;
+    }
+
+    async fn stop_voice_playback_only(&mut self, rearm_if_session: bool) {
+        self.voice_tts_generation = self.voice_tts_generation.wrapping_add(1);
+        self.voice_tts_in_flight = false;
+        self.bridge.clear_tts_stream();
+        if let Some(cancel) = self.voice_tts_cancel.take() {
+            cancel.cancel();
+        }
+        self.voice_playback.stop_immediately();
+        self.voice_rearm_at = None;
+        if rearm_if_session && self.voice_followup_rearm {
+            self.voice_state = VoiceState::Listening;
+            self.voice_capture.set_muted_for_tts(false);
+            self.voice_idle_deadline = Some(
+                tokio::time::Instant::now()
+                    + Duration::from_secs(u64::from(self.config.voice.followup_window_secs)),
+            );
+            self.emit_voice_status().await;
+        }
+    }
+
+    async fn handle_stop_voice_playback(&mut self) {
+        if self.voice_state == VoiceState::Speaking {
+            if self.voice_followup_rearm {
+                self.stop_voice_playback_only(true).await;
+            } else {
+                self.stop_voice_playback_only(false).await;
+                if self.can_run_standby() {
+                    self.enter_voice_standby().await;
+                } else {
+                    self.set_voice_off().await;
+                }
+            }
+        } else {
+            self.stop_voice_playback_only(false).await;
+        }
+    }
+
+    async fn handle_speak_message(&mut self, text: String) {
+        if SpeechChunker::chunk_full_text(&text).is_empty() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message: "Configure an NCX profile before using Voice playback.".to_owned(),
+                })
+                .await;
+            return;
+        };
+        self.stop_voice_playback_only(false).await;
+        self.voice_tts_generation = self.voice_tts_generation.wrapping_add(1);
+        let generation = self.voice_tts_generation;
+        let cancel = self.root_cancel.child_token();
+        self.voice_tts_cancel = Some(cancel.clone());
+        self.voice_tts_in_flight = true;
+
+        let (tx, rx) = mpsc::unbounded_channel::<TtsPipelineMsg>();
+        let _ = tx.send(TtsPipelineMsg::Delta(text));
+        let _ = tx.send(TtsPipelineMsg::Flush);
+
+        let voice_cfg = self.config.voice.clone();
+        let privacy = self.config.inference.privacy_shield;
+        let playback = Arc::clone(&self.voice_playback);
+        let internal_tx = self.internal_tx.clone();
+        self.tracker.spawn(async move {
+            run_tts_pipeline_task(
+                client,
+                voice_cfg,
+                privacy,
+                playback,
+                internal_tx,
+                generation,
+                cancel,
+                rx,
+            )
+            .await;
+        });
+    }
+
+    async fn handle_test_voice_tts(&mut self) {
+        let sample = if self.config.voice.jarvis_persona {
+            "Good day. NCX voice systems are online and operating within nominal parameters."
+        } else {
+            "NCX voice systems online. Ready whenever you are."
+        };
+        self.handle_speak_message(sample.to_owned()).await;
+    }
+
+    fn spawn_refresh_audio_devices(&self) {
+        let bridge = Arc::clone(&self.bridge);
+        self.tracker.spawn(async move {
+            let devices = tokio::task::spawn_blocking(enumerate_audio_devices)
+                .await
+                .unwrap_or_default();
+            bridge
+                .emit_async(CoreEvent::AudioDevicesLoaded(devices))
+                .await;
+        });
+    }
+
+    async fn handle_voice_capture_event(&mut self, ev: VoiceCaptureEvent) {
+        match ev {
+            VoiceCaptureEvent::Level(level) => {
+                self.voice_level = level;
+                // Non-blocking level broadcast keeps audio & UI fluid with zero backpressure.
+                self.bridge
+                    .emit(CoreEvent::VoiceStatusUpdated(self.voice_status_snapshot()));
+            }
+            VoiceCaptureEvent::Error(err) => {
+                append_rotating_log(
+                    &self.storage.logs_dir(),
+                    "WARN",
+                    &format!("Voice capture error: {err}"),
+                );
+                self.voice_last_error = Some(err.clone());
+                self.set_voice_off().await;
+                self.bridge
+                    .emit_async(CoreEvent::Toast {
+                        level: ToastLevel::Error,
+                        message: err,
+                    })
+                    .await;
+            }
+            VoiceCaptureEvent::BargeIn => {
+                if self.voice_state == VoiceState::Speaking && self.config.voice.headphone_barge_in
+                {
+                    self.stop_voice_playback_only(true).await;
+                }
+            }
+            VoiceCaptureEvent::Utterance(samples) => {
+                match self.voice_state {
+                    VoiceState::Enrolling { .. } => {
+                        let phrase = self.config.voice.primary_wake_phrase_label();
+                        let tpl_opt = tokio::task::spawn_blocking(move || {
+                            build_wake_template(&phrase, &samples)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+
+                        if let Some(tpl) = tpl_opt {
+                            self.enrollment_samples.push(tpl);
+                            let recorded = self.enrollment_samples.len();
+                            if recorded >= WAKE_ENROLLMENT_TARGET {
+                                let templates = std::mem::take(&mut self.enrollment_samples);
+                                self.wake_templates.templates = templates;
+                                let storage = self.storage.clone();
+                                let to_save = self.wake_templates.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    storage.save_wake_templates(&to_save)
+                                })
+                                .await;
+                                self.config.voice.wake_word_enabled = true;
+                                self.save_config_async().await;
+                                self.bridge
+                                    .emit_async(CoreEvent::ConfigUpdated {
+                                        config: Box::new(self.config.clone()),
+                                        has_api_key: self.has_api_key,
+                                    })
+                                    .await;
+                                if self.config.voice.chimes_enabled {
+                                    self.voice_playback.play_chime(
+                                        ChimeKind::Enrolled,
+                                        self.config.voice.output_device_name.clone(),
+                                        false,
+                                    );
+                                }
+                                self.enter_voice_standby().await;
+                                self.prewarm_wake_greeting();
+                                self.bridge
+                                    .emit_async(CoreEvent::Toast {
+                                        level: ToastLevel::Success,
+                                        message: format!(
+                                            "Enrolled 3/3 offline \"{}\" templates! Wake-Word Standby is active (0 bytes sent over network until matched).",
+                                            self.config.voice.primary_wake_phrase_label()
+                                        ),
+                                    })
+                                    .await;
+                            } else {
+                                if self.config.voice.chimes_enabled {
+                                    self.voice_playback.play_chime(
+                                        ChimeKind::Wake,
+                                        self.config.voice.output_device_name.clone(),
+                                        false,
+                                    );
+                                }
+                                self.voice_state = VoiceState::Enrolling {
+                                    recorded,
+                                    target: WAKE_ENROLLMENT_TARGET,
+                                };
+                                self.emit_voice_status().await;
+                            }
+                        }
+                    }
+                    VoiceState::Standby => {
+                        let templates = self.wake_templates.templates.clone();
+                        let threshold = self.config.voice.wake_threshold;
+                        let matched = tokio::task::spawn_blocking(move || {
+                            let res = match_wake_utterance(&templates, &samples, threshold);
+                            (res, samples)
+                        })
+                        .await;
+                        if let Ok((Some(wake_match), samples)) = matched {
+                            // Local offline wake-word gate matched!
+                            if wake_match.has_trailing_command {
+                                // One-shot command: "Hi Jarvis, check my BMC temperatures"
+                                if self.config.voice.chimes_enabled {
+                                    self.voice_playback.play_chime(
+                                        ChimeKind::Wake,
+                                        self.config.voice.output_device_name.clone(),
+                                        false,
+                                    );
+                                }
+                                self.voice_followup_rearm = true;
+                                self.spawn_voice_transcription(samples, true, false).await;
+                            } else {
+                                // Bare "Hi Jarvis" -> zero STT call, instant Wake Chime + cached greeting!
+                                drop(samples);
+                                self.trigger_bare_wake_greeting().await;
+                            }
+                        }
+                    }
+                    VoiceState::Listening => {
+                        if self.active_turn_cancel.is_some() {
+                            return;
+                        }
+                        let from_ptt = self.voice_push_to_talk;
+                        self.voice_push_to_talk = false;
+                        self.spawn_voice_transcription(samples, false, from_ptt)
+                            .await;
+                    }
+                    VoiceState::Off | VoiceState::Transcribing | VoiceState::Speaking => {}
+                }
+            }
+        }
+    }
+
+    async fn spawn_voice_transcription(
+        &mut self,
+        samples: Zeroizing<Vec<i16>>,
+        strip_wake: bool,
+        from_ptt: bool,
+    ) {
+        let Some(client) = self.client.clone() else {
+            self.voice_last_error = Some(
+                "Configure an NCX Cloud or On-Prem profile in Settings to transcribe speech."
+                    .to_owned(),
+            );
+            self.bridge
+                .emit_async(CoreEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message: self.voice_last_error.clone().unwrap_or_default(),
+                })
+                .await;
+            if self.can_run_standby() {
+                self.enter_voice_standby().await;
+            } else {
+                self.set_voice_off().await;
+            }
+            return;
+        };
+
+        self.voice_stt_generation = self.voice_stt_generation.wrapping_add(1);
+        let generation = self.voice_stt_generation;
+        self.voice_idle_deadline = None;
+        self.voice_rearm_at = None;
+        self.voice_capture.set_muted_for_tts(true);
+        self.voice_state = VoiceState::Transcribing;
+        self.emit_voice_status().await;
+
+        let stt_model = self.config.voice.stt_model.clone();
+        let language = Some(self.config.voice.language.clone()).filter(|s| !s.trim().is_empty());
+        let privacy = self.config.inference.privacy_shield;
+        let cancel = self.root_cancel.child_token();
+        let internal_tx = self.internal_tx.clone();
+
+        self.tracker.spawn(async move {
+            let wav_bytes = encode_pcm16_wav(&samples, VOICE_SAMPLE_RATE);
+            drop(samples);
+            let req_id = format!("ncx-stt-{}", Uuid::new_v4());
+            let res = client
+                .transcribe_audio(
+                    wav_bytes,
+                    &stt_model,
+                    language.as_deref(),
+                    privacy,
+                    &req_id,
+                    &cancel,
+                )
+                .await
+                .map(|(r, _)| r.text)
+                .map_err(|e| e.to_string());
+
+            let _ = internal_tx
+                .send(InternalEvent::VoiceTranscriptionFinished {
+                    generation,
+                    strip_wake,
+                    from_ptt,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    async fn handle_voice_transcription_finished(
+        &mut self,
+        generation: u64,
+        strip_wake: bool,
+        from_ptt: bool,
+        result: std::result::Result<String, String>,
+    ) {
+        if generation != self.voice_stt_generation {
+            return;
+        }
+
+        match result {
+            Ok(raw_text) => {
+                let trimmed = raw_text.trim();
+                if trimmed.is_empty() {
+                    if !from_ptt && self.voice_followup_rearm {
+                        self.voice_capture.set_muted_for_tts(false);
+                        self.voice_state = VoiceState::Listening;
+                        self.voice_idle_deadline = Some(
+                            tokio::time::Instant::now()
+                                + Duration::from_secs(u64::from(
+                                    self.config.voice.followup_window_secs,
+                                )),
+                        );
+                        self.emit_voice_status().await;
+                    } else if self.can_run_standby() {
+                        self.enter_voice_standby().await;
+                    } else {
+                        self.set_voice_off().await;
+                    }
+                    return;
+                }
+
+                // Detect graceful sleep / dismiss phrases during hands-free conversations.
+                if !from_ptt && is_sleep_phrase(trimmed) {
+                    if self.config.voice.chimes_enabled {
+                        self.voice_playback.play_chime(
+                            ChimeKind::Sleep,
+                            self.config.voice.output_device_name.clone(),
+                            false,
+                        );
+                    }
+                    self.voice_followup_rearm = false;
+                    if self.can_run_standby() {
+                        self.enter_voice_standby().await;
+                    } else {
+                        self.set_voice_off().await;
+                    }
+                    return;
+                }
+
+                // Strip leading wake phrase on one-shot utterances ("Hi Jarvis, check my temps").
+                let effective_prompt =
+                    match strip_wake_prefix(trimmed, &self.config.voice.wake_phrases) {
+                        Some(rest) if rest.is_empty() => {
+                            // User spoke only the wake phrase -> greet and open active listening!
+                            self.trigger_bare_wake_greeting().await;
+                            return;
+                        }
+                        Some(rest) => rest,
+                        None if strip_wake => trimmed.to_owned(),
+                        None => trimmed.to_owned(),
+                    };
+
+                self.bridge
+                    .emit_async(CoreEvent::VoiceTranscriptReady {
+                        text: effective_prompt.clone(),
+                        auto_submitted: true,
+                    })
+                    .await;
+
+                self.voice_followup_rearm = !from_ptt;
+                self.dispatch_user_prompt_with_options(
+                    effective_prompt,
+                    Vec::new(),
+                    true,
+                    None,
+                    None,
+                    true,
+                )
+                .await;
+            }
+            Err(err) => {
+                append_rotating_log(
+                    &self.storage.logs_dir(),
+                    "WARN",
+                    &format!("Voice STT failed: {err}"),
+                );
+                self.voice_last_error = Some(err.clone());
+                self.bridge
+                    .emit_async(CoreEvent::Toast {
+                        level: ToastLevel::Error,
+                        message: format!("Voice transcription failed: {err}"),
+                    })
+                    .await;
+                if self.can_run_standby() {
+                    self.enter_voice_standby().await;
+                } else {
+                    self.set_voice_off().await;
+                }
+            }
+        }
+    }
+
+    fn prewarm_wake_greeting(&self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let cache_key = self.greeting_cache_key();
+        if self
+            .cached_wake_greeting
+            .as_ref()
+            .is_some_and(|(k, _)| k == &cache_key)
+        {
+            return;
+        }
+        let req = crate::ncx::AudioSpeechRequest {
+            model: self.config.voice.tts_model.clone(),
+            input: JARVIS_WAKE_GREETING.to_owned(),
+            voice: self.config.voice.tts_voice.clone(),
+            response_format: Some("wav".to_owned()),
+            speed: Some(self.config.voice.tts_speed),
+        };
+        let privacy = self.config.inference.privacy_shield;
+        let cancel = self.root_cancel.child_token();
+        let internal_tx = self.internal_tx.clone();
+        self.tracker.spawn(async move {
+            let req_id = format!("ncx-tts-prewarm-{}", Uuid::new_v4());
+            let res = client
+                .synthesize_speech(&req, privacy, &req_id, &cancel)
+                .await
+                .map(|r| r.audio_bytes)
+                .map_err(|e| e.to_string());
+            let _ = internal_tx
+                .send(InternalEvent::VoiceWakeGreetingReady {
+                    cache_key,
+                    generation: 0, // 0 = silent cache pre-warm (do not play immediately)
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    async fn trigger_bare_wake_greeting(&mut self) {
+        self.stop_voice_playback_only(false).await;
+        self.voice_followup_rearm = true;
+        self.voice_push_to_talk = false;
+        self.voice_idle_deadline = None;
+        self.voice_rearm_at = None;
+        self.voice_capture.set_muted_for_tts(true);
+        self.voice_state = VoiceState::Speaking;
+        self.emit_voice_status().await;
+
+        let out_dev = self.config.voice.output_device_name.clone();
+        if self.config.voice.chimes_enabled {
+            self.voice_playback
+                .play_chime(ChimeKind::Wake, out_dev.clone(), true);
+        }
+
+        let cache_key = self.greeting_cache_key();
+        if let Some((key, bytes)) = self.cached_wake_greeting.as_ref()
+            && key == &cache_key
+        {
+            self.voice_playback
+                .enqueue_audio(bytes.clone(), out_dev, true);
+            return;
+        }
+
+        let Some(client) = self.client.clone() else {
+            if !self.config.voice.chimes_enabled {
+                self.finish_voice_speaking_or_rearm().await;
+            }
+            return;
+        };
+
+        self.voice_tts_generation = self.voice_tts_generation.wrapping_add(1);
+        let generation = self.voice_tts_generation;
+        self.voice_tts_in_flight = true;
+        let req = crate::ncx::AudioSpeechRequest {
+            model: self.config.voice.tts_model.clone(),
+            input: JARVIS_WAKE_GREETING.to_owned(),
+            voice: self.config.voice.tts_voice.clone(),
+            response_format: Some("wav".to_owned()),
+            speed: Some(self.config.voice.tts_speed),
+        };
+        let privacy = self.config.inference.privacy_shield;
+        let cancel = self.root_cancel.child_token();
+        self.voice_tts_cancel = Some(cancel.clone());
+        let internal_tx = self.internal_tx.clone();
+        self.tracker.spawn(async move {
+            let req_id = format!("ncx-tts-greet-{}", Uuid::new_v4());
+            let res = client
+                .synthesize_speech(&req, privacy, &req_id, &cancel)
+                .await
+                .map(|r| r.audio_bytes)
+                .map_err(|e| e.to_string());
+            let _ = internal_tx
+                .send(InternalEvent::VoiceWakeGreetingReady {
+                    cache_key,
+                    generation,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    async fn handle_voice_wake_greeting_ready(
+        &mut self,
+        cache_key: String,
+        generation: u64,
+        result: std::result::Result<Vec<u8>, String>,
+    ) {
+        if let Ok(ref bytes) = result {
+            self.cached_wake_greeting = Some((cache_key, bytes.clone()));
+        }
+        // generation == 0 means background pre-warm only.
+        if generation == 0 || generation != self.voice_tts_generation {
+            return;
+        }
+        self.voice_tts_in_flight = false;
+        match result {
+            Ok(bytes) => {
+                self.voice_playback.enqueue_audio(
+                    bytes,
+                    self.config.voice.output_device_name.clone(),
+                    true,
+                );
+            }
+            Err(_) => {
+                if !self.voice_playback.is_playing() {
+                    self.finish_voice_speaking_or_rearm().await;
+                }
+            }
+        }
+    }
+
+    async fn announce_voice_approval_required(&mut self) {
+        if self.config.voice.chimes_enabled {
+            self.voice_playback.play_chime(
+                ChimeKind::ApprovalAlert,
+                self.config.voice.output_device_name.clone(),
+                false,
+            );
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let req = crate::ncx::AudioSpeechRequest {
+            model: self.config.voice.tts_model.clone(),
+            input: "Approval required on screen before I proceed.".to_owned(),
+            voice: self.config.voice.tts_voice.clone(),
+            response_format: Some("wav".to_owned()),
+            speed: Some(self.config.voice.tts_speed),
+        };
+        let privacy = self.config.inference.privacy_shield;
+        let out_dev = self.config.voice.output_device_name.clone();
+        let playback = Arc::clone(&self.voice_playback);
+        let cancel = self.root_cancel.child_token();
+        self.tracker.spawn(async move {
+            let req_id = format!("ncx-tts-approval-{}", Uuid::new_v4());
+            if let Ok(resp) = client
+                .synthesize_speech(&req, privacy, &req_id, &cancel)
+                .await
+            {
+                playback.enqueue_audio(resp.audio_bytes, out_dev, false);
+            }
+        });
+    }
+
+    async fn start_streaming_tts_for_turn(
+        &mut self,
+        turn_id: Uuid,
+        client: NcxClient,
+        followup_after: bool,
+    ) {
+        self.stop_voice_playback_only(false).await;
+        self.voice_followup_rearm = followup_after;
+        self.voice_tts_generation = self.voice_tts_generation.wrapping_add(1);
+        let generation = self.voice_tts_generation;
+        let cancel = self.root_cancel.child_token();
+        self.voice_tts_cancel = Some(cancel.clone());
+        self.voice_tts_in_flight = true;
+
+        let (tx, rx) = mpsc::unbounded_channel::<TtsPipelineMsg>();
+        self.bridge.attach_tts_stream(turn_id, tx);
+
+        let voice_cfg = self.config.voice.clone();
+        let privacy = self.config.inference.privacy_shield;
+        let playback = Arc::clone(&self.voice_playback);
+        let internal_tx = self.internal_tx.clone();
+        self.tracker.spawn(async move {
+            run_tts_pipeline_task(
+                client,
+                voice_cfg,
+                privacy,
+                playback,
+                internal_tx,
+                generation,
+                cancel,
+                rx,
+            )
+            .await;
+        });
+    }
+
+    async fn handle_voice_playback_event(&mut self, ev: PlaybackEvent) {
+        match ev {
+            PlaybackEvent::Drained => {
+                if !self.voice_tts_in_flight && self.voice_state == VoiceState::Speaking {
+                    self.finish_voice_speaking_or_rearm().await;
+                }
+            }
+            PlaybackEvent::Error(err) => {
+                append_rotating_log(
+                    &self.storage.logs_dir(),
+                    "WARN",
+                    &format!("Voice playback error: {err}"),
+                );
+                self.voice_last_error = Some(err.clone());
+                self.bridge
+                    .emit_async(CoreEvent::Toast {
+                        level: ToastLevel::Warning,
+                        message: err,
+                    })
+                    .await;
+                if !self.voice_tts_in_flight && self.voice_state == VoiceState::Speaking {
+                    self.finish_voice_speaking_or_rearm().await;
+                }
+            }
+        }
+    }
+
+    async fn finish_voice_speaking_or_rearm(&mut self) {
+        if self.voice_followup_rearm {
+            // 250 ms echo/reverb tail guard before unmuting the microphone for follow-up listening.
+            self.voice_rearm_at = Some(tokio::time::Instant::now() + Duration::from_millis(250));
+        } else if self.can_run_standby() {
+            self.enter_voice_standby().await;
+        } else {
+            self.set_voice_off().await;
+        }
+    }
+
+    async fn on_voice_rearm_timer(&mut self) {
+        if !self.voice_followup_rearm || self.active_turn_cancel.is_some() {
+            return;
+        }
+        self.voice_state = VoiceState::Listening;
+        self.voice_capture.start(
+            self.config.voice.input_device_name.clone(),
+            self.config.voice.vad_config(),
+            false,
+            self.config.voice.headphone_barge_in,
+        );
+        self.voice_idle_deadline = Some(
+            tokio::time::Instant::now()
+                + Duration::from_secs(u64::from(self.config.voice.followup_window_secs)),
+        );
+        self.emit_voice_status().await;
+    }
+
+    async fn on_voice_idle_timeout(&mut self) {
+        if self.voice_state != VoiceState::Listening || self.voice_push_to_talk {
+            return;
+        }
+        self.voice_followup_rearm = false;
+        if self.config.voice.chimes_enabled {
+            self.voice_playback.play_chime(
+                ChimeKind::Sleep,
+                self.config.voice.output_device_name.clone(),
+                false,
+            );
+        }
+        if self.can_run_standby() {
+            self.enter_voice_standby().await;
+        } else {
+            self.set_voice_off().await;
+        }
+    }
+}
+
+async fn sleep_optional(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Pipelined sentence-by-sentence TTS synthesizer (`<= 2` concurrent HTTP requests, strict FIFO
+/// playback order) wired directly into streamed LLM tokens so Jarvis speaks on sentence 1.
+#[allow(clippy::too_many_arguments)]
+async fn run_tts_pipeline_task(
+    client: NcxClient,
+    voice_cfg: crate::config::VoiceConfig,
+    privacy: crate::config::PrivacyShieldMode,
+    playback: Arc<VoicePlaybackController>,
+    internal_tx: mpsc::Sender<InternalEvent>,
+    generation: u64,
+    cancel: CancellationToken,
+    mut rx: mpsc::UnboundedReceiver<TtsPipelineMsg>,
+) {
+    let mut chunker = SpeechChunker::new();
+    let mut in_flight: VecDeque<tokio::task::JoinHandle<Result<Vec<u8>>>> = VecDeque::new();
+    let mut enqueued_any = false;
+    let mut first_error: Option<String> = None;
+
+    let spawn_synth = |sentence: String,
+                       client: &NcxClient,
+                       voice_cfg: &crate::config::VoiceConfig,
+                       cancel: &CancellationToken| {
+        let client_c = client.clone();
+        let req = crate::ncx::AudioSpeechRequest {
+            model: voice_cfg.tts_model.clone(),
+            input: sentence,
+            voice: voice_cfg.tts_voice.clone(),
+            response_format: Some("wav".to_owned()),
+            speed: Some(voice_cfg.tts_speed),
+        };
+        let cancel_c = cancel.clone();
+        tokio::spawn(async move {
+            let req_id = format!("ncx-tts-{}", Uuid::new_v4());
+            client_c
+                .synthesize_speech(&req, privacy, &req_id, &cancel_c)
+                .await
+                .map(|r| r.audio_bytes)
+        })
+    };
+
+    let drain_oldest = |oldest: tokio::task::JoinHandle<Result<Vec<u8>>>,
+                        playback: Arc<VoicePlaybackController>,
+                        out_dev: Option<String>,
+                        internal_tx: mpsc::Sender<InternalEvent>| async move {
+        match oldest.await {
+            Ok(Ok(bytes)) => {
+                if !bytes.is_empty() {
+                    playback.enqueue_audio(bytes, out_dev, true);
+                    let _ = internal_tx
+                        .send(InternalEvent::VoiceTtsAudioEnqueued { generation })
+                        .await;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            Ok(Err(NcxError::Cancelled)) => Ok(false),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Ok(false),
+        }
+    };
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                for handle in in_flight.drain(..) {
+                    handle.abort();
+                }
+                return;
+            }
+            msg = rx.recv() => {
+                match msg {
+                    Some(TtsPipelineMsg::Delta(chunk)) => {
+                        let sentences = chunker.push_delta(&chunk);
+                        for sentence in sentences {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
+                            in_flight.push_back(spawn_synth(sentence, &client, &voice_cfg, &cancel));
+                            // Keep at most 2 concurrent TTS requests; await oldest in strict FIFO order.
+                            if in_flight.len() >= 2
+                                && let Some(oldest) = in_flight.pop_front()
+                            {
+                                match drain_oldest(
+                                    oldest,
+                                    Arc::clone(&playback),
+                                    voice_cfg.output_device_name.clone(),
+                                    internal_tx.clone(),
+                                )
+                                .await
+                                {
+                                    Ok(true) => enqueued_any = true,
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        if first_error.is_none() {
+                                            first_error = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(TtsPipelineMsg::Flush) | None => {
+                        for sentence in chunker.flush() {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
+                            in_flight.push_back(spawn_synth(sentence, &client, &voice_cfg, &cancel));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    while let Some(oldest) = in_flight.pop_front() {
+        if cancel.is_cancelled() {
+            oldest.abort();
+            continue;
+        }
+        match drain_oldest(
+            oldest,
+            Arc::clone(&playback),
+            voice_cfg.output_device_name.clone(),
+            internal_tx.clone(),
+        )
+        .await
+        {
+            Ok(true) => enqueued_any = true,
+            Ok(false) => {}
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+
+    if !cancel.is_cancelled() {
+        let _ = internal_tx
+            .send(InternalEvent::VoiceTtsPipelineFinished {
+                generation,
+                enqueued_any,
+                error: first_error,
+            })
+            .await;
     }
 }
 

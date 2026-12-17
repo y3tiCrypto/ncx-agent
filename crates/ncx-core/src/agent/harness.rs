@@ -47,6 +47,8 @@ pub enum SlashCommand {
     Mode(AgentMode),
     /// `/turbo [on|off]` toggles Antigravity-style Turbo auto-approval mode.
     Turbo(Option<bool>),
+    /// `/voice [on|off|standby|stop|enroll]` controls Hands-Free Jarvis Voice Mode.
+    Voice(Option<String>),
     /// `/plan <task>` switches to Plan mode and immediately dispatches a structured read-only plan turn.
     PlanTask(String),
     /// `/btw <question>` asks a quick concurrent side question without interrupting the main chat.
@@ -153,6 +155,13 @@ pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
             "" => Some(SlashCommand::Turbo(None)),
             _ => None,
         },
+        "/voice" | "/jarvis" => {
+            if arg.is_empty() {
+                Some(SlashCommand::Voice(None))
+            } else {
+                Some(SlashCommand::Voice(Some(arg.to_ascii_lowercase())))
+            }
+        }
         "/btw" if !arg.is_empty() => Some(SlashCommand::Btw(arg.to_owned())),
         "/goal" if !arg.is_empty() => Some(SlashCommand::Goal(arg.to_owned())),
         "/schedule" => match parse_schedule_command_args(arg) {
@@ -304,6 +313,10 @@ pub struct AgentTurnConfig {
     pub generated_media_dir: PathBuf,
     /// Optional explicit media-only route (e.g. triggered by `/image` or `/video` slash commands).
     pub forced_media_kind: Option<GeneratedMediaKind>,
+    /// True when this turn was spoken via Jarvis Voice Mode (enables concise spoken formatting).
+    pub voice_turn: bool,
+    /// Opt-in concise J.A.R.V.I.S.-inspired British engineering cadence (applied only on voice turns).
+    pub jarvis_persona: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -3187,6 +3200,20 @@ fn build_system_prompt(
         && let Some(pinned) = &cfg.recalled_bundle.pinned_block
     {
         prompt.push_str(pinned);
+    }
+
+    if cfg.voice_turn {
+        prompt.push_str(
+            "\nVoice Response Mode:\n\
+             - Your response will be read aloud immediately via NCX Neural TTS while streaming.\n\
+             - Keep spoken explanations clear, natural, and concise so they sound effortless aloud.\n\
+             - Place multi-line code, tables, or raw logs inside fenced Markdown blocks (the voice engine automatically summarizes fenced blocks as on-screen content instead of reading syntax aloud).\n",
+        );
+        if cfg.jarvis_persona {
+            prompt.push_str(
+                "- Persona: Adopt a calm, composed, subtly witty J.A.R.V.I.S.-inspired British engineering tone — authoritative, crisp, and helpful without sacrificing technical accuracy.\n",
+            );
+        }
     }
 
     prompt

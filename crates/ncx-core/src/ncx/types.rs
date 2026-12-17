@@ -934,6 +934,37 @@ pub struct VideoGenerationResponse {
     pub data: Vec<VideoGenerationItem>,
 }
 
+/// Request payload for `POST {base_url}/audio/speech` (NCX Neural TTS).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioSpeechRequest {
+    pub model: String,
+    pub input: String,
+    pub voice: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f32>,
+}
+
+/// Synthesized speech audio returned by `POST {base_url}/audio/speech`.
+#[derive(Debug, Clone)]
+pub struct AudioSpeechResponse {
+    pub audio_bytes: Vec<u8>,
+    pub content_type: String,
+    pub meta: ResponseMeta,
+}
+
+/// Transcription returned by `POST {base_url}/audio/transcriptions` (NCX Whisper Large v3 Turbo).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AudioTranscriptionResponse {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub duration: Option<f64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
     #[serde(default)]

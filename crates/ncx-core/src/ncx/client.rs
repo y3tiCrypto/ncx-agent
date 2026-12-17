@@ -14,10 +14,10 @@ use crate::config::{ConnectionProfile, PrivacyShieldMode, ProfileKind};
 use crate::crypto::{normalize_sha256_pin, sha256_hex};
 use crate::error::{NcxError, Result};
 use crate::ncx::types::{
-    ChatCompletionRequest, ChatStreamEvent, FunctionCall, ImageGenerationRequest,
-    ImageGenerationResponse, ModelInfo, ModelsListResponse, PlatformStatusResponse, ReceiptLookup,
-    ResponseMeta, StatsMetricsResponse, TokenUsage, ToolCall, UsageQuery, UsageReport,
-    VideoGenerationRequest, VideoGenerationResponse,
+    AudioSpeechRequest, AudioSpeechResponse, AudioTranscriptionResponse, ChatCompletionRequest,
+    ChatStreamEvent, FunctionCall, ImageGenerationRequest, ImageGenerationResponse, ModelInfo,
+    ModelsListResponse, PlatformStatusResponse, ReceiptLookup, ResponseMeta, StatsMetricsResponse,
+    TokenUsage, ToolCall, UsageQuery, UsageReport, VideoGenerationRequest, VideoGenerationResponse,
 };
 use crate::vault::SecretString;
 
@@ -31,6 +31,10 @@ const MAX_CA_PEM_BYTES: u64 = 1024 * 1024;
 const MAX_IMAGE_RESPONSE_BYTES: usize = 48 * 1024 * 1024;
 /// Maximum JSON payload for `/v1/videos/generations` (160 MiB to allow base64-encoded MP4 clips).
 const MAX_VIDEO_RESPONSE_BYTES: usize = 160 * 1024 * 1024;
+/// Maximum audio bytes accepted from `/v1/audio/speech` (16 MiB).
+const MAX_AUDIO_SPEECH_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum JSON bytes accepted from `/v1/audio/transcriptions` (4 MiB).
+const MAX_AUDIO_TRANSCRIPTION_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsPqStatus {
@@ -698,6 +702,149 @@ impl NcxClient {
             NcxError::InvalidPayload(format!("invalid /videos/generations response: {e}"))
         })?;
         Ok((parsed, meta))
+    }
+
+    /// Calls `POST {base_url}/audio/transcriptions` (NCX Whisper Large v3 Turbo) with an in-memory
+    /// 16 kHz PCM WAV payload (`multipart/form-data`). Never writes audio to disk and never follows redirects.
+    pub async fn transcribe_audio(
+        &self,
+        wav_bytes: Vec<u8>,
+        model: &str,
+        language: Option<&str>,
+        privacy_shield: PrivacyShieldMode,
+        request_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(AudioTranscriptionResponse, ResponseMeta)> {
+        if wav_bytes.is_empty() {
+            return Err(NcxError::InvalidPayload(
+                "audio transcription payload is empty".to_owned(),
+            ));
+        }
+        let url = self.endpoint("audio/transcriptions");
+        let mut headers = self.build_headers(true, Some((privacy_shield, request_id)))?;
+        // Multipart upload must generate its own `multipart/form-data; boundary=...` Content-Type.
+        headers.remove(CONTENT_TYPE);
+
+        let file_part = reqwest::multipart::Part::bytes(wav_bytes)
+            .file_name("voice.wav")
+            .mime_str("audio/wav")
+            .map_err(|e| NcxError::InvalidPayload(format!("invalid audio MIME type: {e}")))?;
+        let mut form = reqwest::multipart::Form::new()
+            .part("file", file_part)
+            .text("model", model.trim().to_owned())
+            .text("response_format", "json".to_owned());
+        if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) {
+            form = form.text("language", lang.to_owned());
+        }
+
+        let fut = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .timeout(Duration::from_secs(45))
+            .multipart(form)
+            .send();
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+            res = fut => res.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?,
+        };
+        let resp = self.check_status(resp, "/audio/transcriptions").await?;
+        let meta = extract_response_meta(resp.headers(), request_id);
+        let bytes = Self::read_bounded_bytes(resp, MAX_AUDIO_TRANSCRIPTION_BYTES, cancel).await?;
+
+        let raw: Value = serde_json::from_slice(&bytes).map_err(|e| {
+            NcxError::InvalidPayload(format!("invalid /audio/transcriptions response: {e}"))
+        })?;
+        let text = raw
+            .get("text")
+            .or_else(|| raw.get("raw_text"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let parsed = AudioTranscriptionResponse {
+            text,
+            language: raw
+                .get("language")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            duration: raw.get("duration").and_then(Value::as_f64),
+        };
+        Ok((parsed, meta))
+    }
+
+    /// Calls `POST {base_url}/audio/speech` (NCX Neural TTS). Transparently handles both raw
+    /// `audio/wav` / `audio/mpeg` binary responses and JSON `audio_base64` / `audio_b64` envelopes.
+    pub async fn synthesize_speech(
+        &self,
+        req: &AudioSpeechRequest,
+        privacy_shield: PrivacyShieldMode,
+        request_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<AudioSpeechResponse> {
+        if req.input.trim().is_empty() {
+            return Err(NcxError::InvalidPayload(
+                "speech synthesis input is empty".to_owned(),
+            ));
+        }
+        let url = self.endpoint("audio/speech");
+        let headers = self.build_headers(true, Some((privacy_shield, request_id)))?;
+        let fut = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .timeout(Duration::from_secs(45))
+            .json(req)
+            .send();
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(NcxError::Cancelled),
+            res = fut => res.map_err(|e| NcxError::Network(sanitize_reqwest_error(&e)))?,
+        };
+        let resp = self.check_status(resp, "/audio/speech").await?;
+        let meta = extract_response_meta(resp.headers(), request_id);
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("audio/wav")
+            .to_owned();
+        let bytes = Self::read_bounded_bytes(resp, MAX_AUDIO_SPEECH_BYTES, cancel).await?;
+
+        if content_type
+            .to_ascii_lowercase()
+            .contains("application/json")
+        {
+            let val: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                NcxError::InvalidPayload(format!("invalid JSON /audio/speech response: {e}"))
+            })?;
+            let b64 = val
+                .get("audio_base64")
+                .or_else(|| val.get("audio_b64"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    NcxError::InvalidPayload(
+                        "/audio/speech JSON response missing audio_base64".to_owned(),
+                    )
+                })?;
+            let decoded = crate::tools::decode_base64(b64, MAX_AUDIO_SPEECH_BYTES)?;
+            return Ok(AudioSpeechResponse {
+                audio_bytes: decoded,
+                content_type: "audio/wav".to_owned(),
+                meta,
+            });
+        }
+
+        if bytes.is_empty() {
+            return Err(NcxError::InvalidPayload(
+                "/audio/speech returned empty audio payload".to_owned(),
+            ));
+        }
+
+        Ok(AudioSpeechResponse {
+            audio_bytes: bytes,
+            content_type,
+            meta,
+        })
     }
 
     /// Downloads raw media bytes ONLY from a trusted NCX origin (same origin as the active
@@ -1692,6 +1839,102 @@ mod tests {
         assert_eq!(sse_calls.len(), 1);
         assert_eq!(sse_calls[0].function.name, "ncx_get_bmc_telemetry");
         assert!(sse_calls[0].function.arguments.contains("\"rig_id\":7"));
+    }
+
+    #[tokio::test]
+    async fn transcribes_wav_multipart_and_synthesizes_raw_or_base64_speech() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            for idx in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 32768];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let resp = if idx == 0 {
+                    assert!(req_str.contains("POST /v1/audio/transcriptions"));
+                    assert!(req_str.to_ascii_lowercase().contains("multipart/form-data"));
+                    assert!(req_str.contains("whisper-large-v3-turbo"));
+                    let body = r#"{"text":"Hi Jarvis, check my BMC temperatures","language":"en","duration":1.8}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .into_bytes()
+                } else if idx == 1 {
+                    assert!(req_str.contains("POST /v1/audio/speech"));
+                    let raw_wav = b"RIFF\x24\x00\x00\x00WAVEfmt ";
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        raw_wav.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(raw_wav);
+                    out
+                } else {
+                    assert!(req_str.contains("POST /v1/audio/speech"));
+                    // Base64 of "RIFFTEST"
+                    let body = r#"{"audio_base64":"UklGRlRFU1Q=","voice":"fable"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .into_bytes()
+                };
+                sock.write_all(&resp).await.unwrap();
+            }
+        });
+
+        let profile = ConnectionProfile {
+            id: uuid::Uuid::new_v4(),
+            name: "Audio Mock".to_owned(),
+            kind: ProfileKind::OnPrem {
+                base_url: format!("http://{addr}/v1"),
+                custom_ca_pem_path: None,
+                auth_optional: true,
+                tls_pin_sha256: None,
+                allowed_hosts: Vec::new(),
+            },
+        };
+        let client = NcxClient::from_profile(&profile, None).unwrap();
+        let cancel = CancellationToken::new();
+
+        let (stt, _) = client
+            .transcribe_audio(
+                b"RIFF\x24\x00\x00\x00WAVE".to_vec(),
+                "whisper-large-v3-turbo",
+                Some("en"),
+                PrivacyShieldMode::Redact,
+                "req-stt-1",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stt.text, "Hi Jarvis, check my BMC temperatures");
+
+        let tts_req = AudioSpeechRequest {
+            model: "tts-1".to_owned(),
+            input: "Online and ready.".to_owned(),
+            voice: "fable".to_owned(),
+            response_format: Some("wav".to_owned()),
+            speed: Some(1.0),
+        };
+        let raw_tts = client
+            .synthesize_speech(&tts_req, PrivacyShieldMode::Redact, "req-tts-1", &cancel)
+            .await
+            .unwrap();
+        assert!(raw_tts.audio_bytes.starts_with(b"RIFF"));
+
+        let b64_tts = client
+            .synthesize_speech(&tts_req, PrivacyShieldMode::Redact, "req-tts-2", &cancel)
+            .await
+            .unwrap();
+        assert_eq!(b64_tts.audio_bytes, b"RIFFTEST");
+
+        srv.await.unwrap();
     }
 
     #[test]

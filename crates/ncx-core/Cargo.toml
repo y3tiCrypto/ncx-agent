@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 bytes.workspace = true
 chacha20poly1305.workspace = true
+cpal.workspace = true
 dirs.workspace = true
 ed25519-dalek.workspace = true
 futures-util.workspace = true
@@ -24,6 +25,7 @@ ml-dsa.workspace = true
 ncx-sandbox.workspace = true
 regex.workspace = true
 reqwest.workspace = true
+rodio.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

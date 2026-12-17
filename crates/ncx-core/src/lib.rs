@@ -20,6 +20,7 @@ pub mod swarm;
 pub mod tools;
 pub mod updater;
 pub mod vault;
+pub mod voice;
 pub mod workflows;
 
 pub use agent::{
@@ -36,6 +37,7 @@ pub use config::{
     InferenceDefaults, MAX_NUM_CTX, MAX_SWARM_WORKERS, MIN_NUM_CTX, MIN_SWARM_WORKERS,
     McpServerConfig, McpTransportConfig, MemoryBudgetPreset, MemoryConfig, MemorySavePolicy,
     ModelSortOrder, PrivacyShieldMode, ProfileKind, ReasoningEffort, SwarmConfig, ThemeMode,
+    VOICE_TTS_PRESETS, VoiceConfig,
 };
 pub use crypto::{
     ENVELOPE_ALG_V1, ENVELOPE_VERSION_V1, EncryptedEnvelope, LOCAL_MASTER_KEY_VAULT_ACCOUNT,
@@ -57,11 +59,12 @@ pub use memory::{
     RecalledMemoryBundle, RepoMemoryStatus, compute_context_pin_key, sanitize_memory_text,
 };
 pub use ncx::{
-    ChatCompletionRequest, ChatMessage, ChatMessageContent, ChatStreamEvent, ConnectionProbe,
-    ContentPart, ImageGenerationItem, ImageGenerationRequest, ImageGenerationResponse,
-    ImageUrlPart, ModelCategory, ModelInfo, NcxClient, PlatformStatusResponse, ReceiptLookup,
-    ResponseMeta, StatsMetricsResponse, TlsPqStatus, TokenUsage, ToolCall, ToolDefinition,
-    UsageQuery, UsageReport, VideoGenerationItem, VideoGenerationRequest, VideoGenerationResponse,
+    AudioSpeechRequest, AudioSpeechResponse, AudioTranscriptionResponse, ChatCompletionRequest,
+    ChatMessage, ChatMessageContent, ChatStreamEvent, ConnectionProbe, ContentPart,
+    ImageGenerationItem, ImageGenerationRequest, ImageGenerationResponse, ImageUrlPart,
+    ModelCategory, ModelInfo, NcxClient, PlatformStatusResponse, ReceiptLookup, ResponseMeta,
+    StatsMetricsResponse, TlsPqStatus, TokenUsage, ToolCall, ToolDefinition, UsageQuery,
+    UsageReport, VideoGenerationItem, VideoGenerationRequest, VideoGenerationResponse,
     compare_models, ensure_pq_tls_provider, select_best_image_model, select_best_video_model,
     select_fallback_image_model, sort_models,
 };
@@ -116,6 +119,15 @@ pub use updater::{
     verify_asset_digests, verify_hybrid_release_manifest,
 };
 pub use vault::{InMemoryVault, OsKeyringVault, SecretString, SecretVault};
+pub use voice::{
+    AudioDeviceList, ChimeKind, JARVIS_WAKE_GREETING, MAX_WAKE_TEMPLATES, NUM_MFCC, PlaybackEvent,
+    SpeechChunker, VOICE_SAMPLE_RATE, VadConfig, VoiceActivityDetector, VoiceCaptureController,
+    VoiceCaptureEvent, VoicePlaybackController, VoiceState, VoiceStatusSnapshot,
+    WAKE_ENROLLMENT_TARGET, WakeMatch, WakeTemplate, WakeTemplatesFile, build_wake_template,
+    encode_pcm16_wav, enumerate_audio_devices, extract_mfcc_frames, is_sleep_phrase,
+    match_wake_utterance, sanitize_markdown_for_speech, strip_wake_prefix,
+    subsequence_dtw_similarity, synth_chime_samples,
+};
 pub use workflows::{
     DiscoveredWorkflow, MAX_WORKFLOW_STEPS, WorkflowMode, WorkflowSpec, WorkflowStep,
     discover_workflows, render_step_prompt, save_workflow, validate_workflow_spec,
