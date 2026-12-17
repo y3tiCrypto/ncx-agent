@@ -976,6 +976,34 @@ where
                         }
                     }
                 }
+            } else if let Some(fc) = delta.get("function_call").and_then(Value::as_object) {
+                // Legacy OpenAI `delta.function_call` streaming format.
+                let entry = tool_acc.entry(0).or_default();
+                if let Some(name) = fc.get("name").and_then(Value::as_str)
+                    && !name.is_empty()
+                    && entry.name != name
+                {
+                    entry.name.push_str(name);
+                }
+                if let Some(args_val) = fc.get("arguments") {
+                    match args_val {
+                        Value::String(s) => entry.arguments.push_str(s),
+                        Value::Null => {}
+                        other => entry.arguments = other.to_string(),
+                    }
+                }
+            }
+        }
+
+        // Some OpenAI-compatible proxies emit complete `choice.message.tool_calls` on the final
+        // SSE frame instead of `choice.delta.tool_calls`.
+        if tool_acc.is_empty()
+            && let Some(msg) = choice.get("message")
+            && let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array)
+        {
+            let parsed = parse_lenient_tool_calls(tcs);
+            if !parsed.is_empty() {
+                on_event(ChatStreamEvent::ToolCalls(parsed));
             }
         }
 
@@ -1082,6 +1110,26 @@ where
                 if !parsed_calls.is_empty() {
                     on_event(ChatStreamEvent::ToolCalls(parsed_calls));
                 }
+            } else if let Some(fc) = msg.get("function_call").and_then(Value::as_object)
+                && let Some(name) = fc
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let arguments = match fc.get("arguments") {
+                    Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+                    Some(Value::Null) | None | Some(Value::String(_)) => "{}".to_owned(),
+                    Some(other) => other.to_string(),
+                };
+                on_event(ChatStreamEvent::ToolCalls(vec![ToolCall {
+                    id: "call_0".to_owned(),
+                    call_type: "function".to_owned(),
+                    function: FunctionCall {
+                        name: name.to_owned(),
+                        arguments,
+                    },
+                }]));
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-1.4.6}"
+VERSION="${1:-1.4.7}"
 BINARY_PATH="${2:-target/release/ncx-agent}"
 ARTIFACT_BASE="${3:-ncx-agent-macos-aarch64}"
 

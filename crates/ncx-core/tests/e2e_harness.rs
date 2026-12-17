@@ -1610,7 +1610,7 @@ async fn e2e_mcp_tool_calling_supports_catalog_unprefixed_alias_and_qwen_fallbac
                         "index": 0,
                         "message": {
                             "role": "assistant",
-                            "content": "Querying BMC telemetry...\n<tool_call>\n<function=ncx_get_bmc_telemetry>\n</function>\n</tool_call>\n<tool_call>{\"name\":\"nonexistent_spoof_tool\",\"arguments\":{}}</tool_call>"
+                            "content": "Querying BMC telemetry...\n<ncx_call>{\"name\":\"ncx_get_bmc_telemetry\",\"arguments\":{}}</ncx_call>\n<ncx_call>{\"name\":\"nonexistent_spoof_tool\",\"arguments\":{}}</ncx_call>"
                         },
                         "finish_reason": "stop"
                     }]
@@ -1767,6 +1767,10 @@ async fn e2e_mcp_tool_calling_supports_catalog_unprefixed_alias_and_qwen_fallbac
         "expected unprefixed live MCP tool signature in <active_tools>"
     );
     assert!(
+        user_msg.contains("<ncx_call>"),
+        "expected non-special <ncx_call> invocation instructions in <active_tools>"
+    );
+    assert!(
         !captured_reqs[0]
             .to_ascii_lowercase()
             .contains("x-ncx-context-pin"),
@@ -1791,16 +1795,16 @@ async fn e2e_mcp_tool_calling_supports_catalog_unprefixed_alias_and_qwen_fallbac
     );
     assert!(res.final_content.contains("1120W AC"));
     assert!(
-        !res.final_content.contains("<tool_call>"),
-        "raw <tool_call> XML should be stripped from displayed final_content"
+        !res.final_content.contains("<ncx_call>") && !res.final_content.contains("<tool_call>"),
+        "raw <ncx_call> / <tool_call> blocks should be stripped from displayed final_content"
     );
     assert!(
         replaced_contents
             .lock()
             .unwrap()
             .iter()
-            .any(|c| !c.contains("<tool_call>")),
-        "expected on_content_replace callback to strip raw <tool_call> tags from live UI"
+            .any(|c| !c.contains("<ncx_call>") && !c.contains("<tool_call>")),
+        "expected on_content_replace callback to strip raw tool-call tags from live UI"
     );
     assert!(
         seen_approvals
@@ -1814,6 +1818,8 @@ async fn e2e_mcp_tool_calling_supports_catalog_unprefixed_alias_and_qwen_fallbac
     assert!(
         log_text.contains("turn_step step=0")
             && log_text.contains("mcp_tools=1")
+            && log_text.contains("content_chars=")
+            && log_text.contains("reasoning_chars=")
             && log_text.contains("fallback_calls=1")
             && log_text.contains("pin=false"),
         "expected redacted turn_step telemetry in logs/ncx-agent.log, got: {log_text}"

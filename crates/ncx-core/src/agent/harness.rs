@@ -726,11 +726,13 @@ pub async fn run_agent_turn(
 
         // Some NCX swarm backends (e.g. Ollama-backed nodes) drop native `tool_calls` chunks
         // in SSE streaming mode while returning full `tool_calls` cleanly when `stream: false`.
-        // Automatically retry once non-streaming if a tool-enabled stream ended empty.
+        // Automatically retry once non-streaming if a tool-enabled stream ended empty OR signaled
+        // `finish_reason: "tool_calls"` with zero streamed tool calls.
         if tools_opt.is_some()
-            && step_content.trim().is_empty()
             && step_tool_calls.is_empty()
             && !cancel.is_cancelled()
+            && (step_content.trim().is_empty()
+                || step_finish_reason.as_deref() == Some("tool_calls"))
         {
             let mut non_stream_req = req.clone();
             non_stream_req.stream = false;
@@ -789,9 +791,9 @@ pub async fn run_agent_turn(
             }
         }
 
-        // Fallback parser if the model emitted XML/JSON `<tool_call>...</tool_call>` instead
-        // of native OpenAI tool_calls (only when tools were provided to the model and the
-        // parsed tool name resolves to an enabled built-in or connected MCP tool).
+        // Fallback parser if the model emitted `<ncx_call>...</ncx_call>` or `<tool_call>...</tool_call>`
+        // blocks instead of native OpenAI tool_calls (only when tools were provided to the model
+        // and the parsed tool name resolves to an enabled built-in or connected MCP tool).
         let native_call_count = step_tool_calls.len();
         let mut fallback_call_count = 0usize;
         let mut used_fallback_parser = false;
@@ -830,7 +832,7 @@ pub async fn run_agent_turn(
             .filter(|p| p.is_dir())
         {
             let log_line = format!(
-                "turn_step step={step} model={} mode={} num_ctx={} tools={} mcp_tools={} sys_chars={} active_tools_chars={} pin={} prompt_tok={} comp_tok={} finish={} native_calls={} fallback_calls={}",
+                "turn_step step={step} model={} mode={} num_ctx={} tools={} mcp_tools={} sys_chars={} active_tools_chars={} pin={} prompt_tok={} comp_tok={} content_chars={} reasoning_chars={} finish={} native_calls={} fallback_calls={}",
                 cfg.model_id,
                 cfg.agent_mode.label(),
                 cfg.inference.num_ctx,
@@ -841,6 +843,8 @@ pub async fn run_agent_turn(
                 context_pin_key.is_some(),
                 step_prompt_tokens,
                 step_completion_tokens,
+                step_content.len(),
+                step_reasoning.len(),
                 step_finish_reason.as_deref().unwrap_or("none"),
                 native_call_count,
                 fallback_call_count,
@@ -946,7 +950,7 @@ pub async fn run_agent_turn(
 
         if used_fallback_parser && !fallback_outputs.is_empty() {
             messages.push(ChatMessage::user(format!(
-                "{}\n\nUse the tool output above to answer the user's request (or emit another `<tool_call>` if more information is required).",
+                "{}\n\nUse the tool output above to answer the user's request (or emit another `<ncx_call>` block if more information is required).",
                 fallback_outputs.join("\n\n")
             )));
         }
@@ -2928,7 +2932,7 @@ fn build_system_prompt(
         prompt.push_str(&format!(
             "\nLive Tool Invocation Protocol ({total_tools_count} active tools, including {mcp_tools_count} live MCP tools):\n\
              - All tools declared in native `tools[]` and inside `<active_tools live=\"true\">` are connected and callable right now. NEVER claim tools or connected MCP servers are unavailable when listed there.\n\
-             - Prefer native function calling if available; otherwise output raw `<tool_call>{{\"name\":\"<tool_name>\",\"arguments\":{{...}}}}</tool_call>` outside markdown code fences and stop immediately so NCX-Agent executes it live and returns `<tool_output>`.\n"
+             - If your runtime exposes native OpenAI function calling, you may use it. Otherwise, invoke tools by outputting plain-text `<ncx_call>{{\"name\":\"<tool_name>\",\"arguments\":{{...}}}}</ncx_call>` blocks outside markdown code fences (NEVER use `<tool_call>` which some runtimes strip as a special token) and stop immediately so NCX-Agent executes them live and returns `<tool_output>`.\n"
         ));
     }
 
@@ -3006,9 +3010,9 @@ fn build_active_tools_user_block(
     out.push_str(
         "HOW TO CALL ANY TOOL ABOVE:\n\
          - Every tool listed above IS connected and live right now. NEVER say you lack access to them.\n\
-         - Use native function calling if exposed by your model runtime.\n\
-         - Otherwise, emit one or more raw blocks directly in plain text (NOT inside markdown code fences) and STOP immediately so NCX-Agent executes them live and returns real `<tool_output>`:\n\
-         <tool_call>{\"name\":\"<tool_name>\",\"arguments\":{...}}</tool_call>\n\
+         - If your runtime has native OpenAI function schemas attached, you may use native function calling.\n\
+         - Otherwise (if no native function schemas are attached), invoke tools by writing one or more plain-text `<ncx_call>` JSON tags directly in your reply (NOT inside markdown code fences, and NEVER emit `<tool_call>` because inference runtimes strip or stop on that special token!) and STOP immediately so NCX-Agent executes them live and returns real `<tool_output>`:\n\
+         <ncx_call>{\"name\":\"<tool_name>\",\"arguments\":{...}}</ncx_call>\n\
          </active_tools>",
     );
     Some(out)
@@ -3064,11 +3068,30 @@ fn summarize_tool_parameters(schema: &Value) -> String {
         .join(", ")
 }
 
-/// Optional fallback parser for models that emit `<tool_call>...</tool_call>` blocks in plain
-/// text instead of native OpenAI `tool_calls`. Supports:
-/// - Single JSON objects (`<tool_call>{"name":"...","arguments":{...}}</tool_call>`)
-/// - JSON arrays of tool calls (`<tool_call>[{"name":"...","arguments":{...}}, ...]</tool_call>`)
-/// - Qwen3.5/Qwen4 XML payloads (`<tool_call><function=NAME><parameter=KEY>VAL</parameter></function></tool_call>`)
+/// Finds the earliest opening fallback tool-call tag (`<ncx_call>` or `<tool_call>`) in `text`,
+/// returning `(byte_offset, open_tag, close_tag)`.
+fn find_next_fallback_tag(text: &str) -> Option<(usize, &'static str, &'static str)> {
+    let ncx = text
+        .find("<ncx_call>")
+        .map(|pos| (pos, "<ncx_call>", "</ncx_call>"));
+    let legacy = text
+        .find("<tool_call>")
+        .map(|pos| (pos, "<tool_call>", "</tool_call>"));
+    match (ncx, legacy) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Optional fallback parser for models that emit `<ncx_call>...</ncx_call>` (non-special harness
+/// tag immune to Ollama/vLLM Qwen `<tool_call>` token interception) or legacy
+/// `<tool_call>...</tool_call>` blocks in plain text instead of native OpenAI `tool_calls`.
+/// Supports:
+/// - Single JSON objects (`<ncx_call>{"name":"...","arguments":{...}}</ncx_call>`)
+/// - JSON arrays of tool calls (`<ncx_call>[{"name":"...","arguments":{...}}, ...]</ncx_call>`)
+/// - Qwen3.5/Qwen4 XML payloads (`<function=NAME><parameter=KEY>VAL</parameter></function>`)
 ///
 /// Strips fenced Markdown code blocks first so quoted examples never trigger tool calls (AUDIT-04),
 /// and caps fallback calls to 6 per step.
@@ -3091,14 +3114,14 @@ fn parse_fallback_tool_calls(content: &str) -> Vec<ToolCall> {
     let mut rest = outside_code.as_str();
     let mut idx = 0usize;
     while out.len() < MAX_FALLBACK_CALLS_PER_STEP
-        && let Some(start) = rest.find("<tool_call>")
+        && let Some((start, open_tag, close_tag)) = find_next_fallback_tag(rest)
     {
-        rest = &rest[start + "<tool_call>".len()..];
-        let Some(end) = rest.find("</tool_call>") else {
+        rest = &rest[start + open_tag.len()..];
+        let Some(end) = rest.find(close_tag) else {
             break;
         };
         let body = rest[..end].trim();
-        rest = &rest[end + "</tool_call>".len()..];
+        rest = &rest[end + close_tag.len()..];
         if let Ok(val) = serde_json::from_str::<Value>(body) {
             match val {
                 Value::Array(items) => {
@@ -3235,16 +3258,16 @@ fn parse_qwen_xml_tool_call(body: &str) -> Option<(String, Value)> {
     Some((fn_name.to_owned(), Value::Object(params)))
 }
 
-/// Removes executed `<tool_call>...</tool_call>` tags outside fenced code blocks so chat output
-/// stays clean while Tool Cards show the full structured invocation and output.
+/// Removes executed `<ncx_call>...</ncx_call>` and `<tool_call>...</tool_call>` blocks so chat
+/// output stays clean while Tool Cards show the full structured invocation and output.
 fn strip_fallback_tool_call_blocks(content: &str) -> String {
     let mut out = String::with_capacity(content.len());
     let mut rest = content;
-    while let Some(start) = rest.find("<tool_call>") {
+    while let Some((start, open_tag, close_tag)) = find_next_fallback_tag(rest) {
         out.push_str(&rest[..start]);
-        let after = &rest[start + "<tool_call>".len()..];
-        if let Some(end) = after.find("</tool_call>") {
-            rest = &after[end + "</tool_call>".len()..];
+        let after = &rest[start + open_tag.len()..];
+        if let Some(end) = after.find(close_tag) {
+            rest = &after[end + close_tag.len()..];
         } else {
             rest = &rest[start..];
             break;
@@ -3400,8 +3423,22 @@ mod tests {
 
     #[test]
     fn parses_fallback_tool_call_blocks_and_ignores_fenced_examples() {
-        let quoted = "Example:\n```xml\n<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"whoami\"}}</tool_call>\n```\nDone.";
+        let quoted = "Example:\n```xml\n<ncx_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"whoami\"}}</ncx_call>\n<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"whoami\"}}</tool_call>\n```\nDone.";
         assert!(parse_fallback_tool_calls(quoted).is_empty());
+
+        let ncx_multi = "I'll run the three audit calls in parallel.\n\
+            <ncx_call>{\"name\":\"ncx_list_farms_and_rigs\",\"arguments\":{}}</ncx_call>\n\
+            <ncx_call>{\"name\":\"ncx_get_bmc_telemetry\",\"arguments\":{}}</ncx_call>\n\
+            <ncx_call>{\"name\":\"ncx_list_fleet_workflows\",\"arguments\":{}}</ncx_call>";
+        let multi_calls = parse_fallback_tool_calls(ncx_multi);
+        assert_eq!(multi_calls.len(), 3);
+        assert_eq!(multi_calls[0].function.name, "ncx_list_farms_and_rigs");
+        assert_eq!(multi_calls[1].function.name, "ncx_get_bmc_telemetry");
+        assert_eq!(multi_calls[2].function.name, "ncx_list_fleet_workflows");
+        assert_eq!(
+            strip_fallback_tool_call_blocks(ncx_multi),
+            "I'll run the three audit calls in parallel."
+        );
 
         let text = "Checking file...\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}</tool_call>";
         let calls = parse_fallback_tool_calls(text);

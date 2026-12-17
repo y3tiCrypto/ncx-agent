@@ -8,7 +8,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.4.6` enhancements.
+- Post-`1.4.7` enhancements.
+
+---
+
+## [1.4.7] - 2026-12-17
+
+Fixes MCP & built-in tool invocation stopping immediately after Qwen 4's tool-call announcement on NCX Cloud (`qwen4:35b-a3b`) by replacing Qwen's reserved `<tool_call>` special token with a harness-owned `<ncx_call>` tag that inference runtimes cannot hijack or strip.
+
+### Fixed
+- **Non-Special-Token `<ncx_call>` Fallback Invocation Protocol (`crates/ncx-core/src/agent/harness.rs`)**:
+  - Live `v1.4.6` diagnostics proved that `Qwen/Qwen4-35B-A3B` on NCX Cloud ignored top-level `tools[]` (`prompt_tok=1570` matching only system + user text) and stopped cleanly with `finish=stop, native_calls=0` the instant Qwen 4 emitted its own reserved special token `<tool_call>` (ID `151657`), which Ollama/vLLM Qwen stream parsers intercept and strip from `delta.content`.
+  - Switched the fallback protocol instructions in `build_system_prompt` and `<active_tools>` to `<ncx_call>{"name":"<tool_name>","arguments":{...}}</ncx_call>` — plain ASCII text that no model tokenizer or runtime treats as a special control token — while preserving backwards-compatible parsing and live UI stripping of both `<ncx_call>` and `<tool_call>` outside Markdown code fences (AUDIT-04).
+  - Broadened the non-streaming retry condition to also retry when `finish_reason == "tool_calls"` arrives with zero streamed `delta.tool_calls` after a text preamble.
+  - Added prompt-free `content_chars=` and `reasoning_chars=` counts to `turn_step` redacted diagnostic logs.
+- **SSE & Non-Streaming Tool Extraction Hardening (`crates/ncx-core/src/ncx/client.rs`)**:
+  - Extended `process_sse_line` and `parse_non_streaming_completion` to also extract terminal-frame `choice.message.tool_calls` and legacy `function_call` payloads.
 
 ---
 
@@ -635,7 +650,8 @@ Initial public-ready release of **NCX-Agent**, a 100% pure-Rust, Antigravity-ins
 - Implemented actor-based multi-threading (`BackendActor`, tuned 2–4 worker Tokio pool, `spawn_blocking` offload for disk/keyring/search/diff, 16ms SSE delta coalescing, Clippy `await_holding_lock = "deny"`, structured `CancellationToken` + `TaskTracker` zero-zombie shutdown).
 - Implemented lazy single-conversation residency, boxed enum variants (`ConversationTurn` 328B → 72B), `Arc<str>` zero-copy sharing, bounded buffers, `/compact` memory trimming, reactive-only repainting, and thin-LTO release builds (~13 MiB binary).
 
-[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.6...HEAD
+[Unreleased]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.7...HEAD
+[1.4.7]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.6...v1.4.7
 [1.4.6]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.5...v1.4.6
 [1.4.5]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.4...v1.4.5
 [1.4.4]: https://github.com/y3tiCrypto/ncx-agent/compare/v1.4.3...v1.4.4
