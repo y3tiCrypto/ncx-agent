@@ -42,7 +42,8 @@ jobs:
             libwayland-dev \
             libgl1-mesa-dev \
             libegl1-mesa-dev \
-            libkeyutils-dev
+            libkeyutils-dev \
+            libasound2-dev
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -106,7 +107,8 @@ jobs:
             libwayland-dev \
             libgl1-mesa-dev \
             libegl1-mesa-dev \
-            libkeyutils-dev
+            libkeyutils-dev \
+            libasound2-dev
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
