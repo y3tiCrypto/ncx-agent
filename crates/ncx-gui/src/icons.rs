@@ -35,6 +35,10 @@ pub enum Icon {
     Undo,
     Bookmark,
     Bolt,
+    Mic,
+    MicOff,
+    Volume,
+    Waveform,
 }
 
 /// Allocates a `size x size` rect and paints the requested geometric icon centered inside.
@@ -457,6 +461,91 @@ pub fn draw_icon_in_rect(painter: &egui::Painter, rect: Rect, icon: Icon, color:
                 painter.line_segment([w[0], w[1]], thin);
             }
             painter.line_segment([pts[pts.len() - 1], pts[0]], thin);
+        }
+        Icon::Mic | Icon::MicOff => {
+            // Capsule body
+            let cap_r =
+                Rect::from_center_size(pos2(c.x, c.y - s * 0.18), Vec2::new(s * 0.56, s * 0.90));
+            painter.rect_stroke(cap_r, s * 0.28, thin, egui::StrokeKind::Middle);
+            // U-shaped cradle arc under capsule
+            let cradle_r = s * 0.54;
+            let cradle_c = pos2(c.x, c.y - s * 0.02);
+            let mut prev: Option<Pos2> = None;
+            for step in 0..=8 {
+                let t = (step as f32 / 8.0) * std::f32::consts::PI;
+                let pt = pos2(
+                    cradle_c.x + t.cos() * cradle_r,
+                    cradle_c.y + t.sin() * cradle_r,
+                );
+                if let Some(p0) = prev {
+                    painter.line_segment([p0, pt], thin);
+                }
+                prev = Some(pt);
+            }
+            // Stand stem + base
+            painter.line_segment(
+                [pos2(c.x, cradle_c.y + cradle_r), pos2(c.x, c.y + s * 0.74)],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.34, c.y + s * 0.74),
+                    pos2(c.x + s * 0.34, c.y + s * 0.74),
+                ],
+                thin,
+            );
+            if matches!(icon, Icon::MicOff) {
+                painter.line_segment(
+                    [
+                        pos2(c.x - s * 0.66, c.y - s * 0.62),
+                        pos2(c.x + s * 0.66, c.y + s * 0.62),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        Icon::Volume => {
+            // Speaker cone + 2 crisp sound arcs
+            let pts = [
+                pos2(c.x - s * 0.66, c.y - s * 0.24),
+                pos2(c.x - s * 0.32, c.y - s * 0.24),
+                pos2(c.x + s * 0.06, c.y - s * 0.56),
+                pos2(c.x + s * 0.06, c.y + s * 0.56),
+                pos2(c.x - s * 0.32, c.y + s * 0.24),
+                pos2(c.x - s * 0.66, c.y + s * 0.24),
+                pos2(c.x - s * 0.66, c.y - s * 0.24),
+            ];
+            for w in pts.windows(2) {
+                painter.line_segment([w[0], w[1]], thin);
+            }
+            for radius in [s * 0.36, s * 0.62] {
+                let mut prev: Option<Pos2> = None;
+                for step in 0..=6 {
+                    let t = -0.68 + (step as f32 / 6.0) * 1.36;
+                    let pt = pos2(c.x + s * 0.14 + t.cos() * radius, c.y + t.sin() * radius);
+                    if let Some(p0) = prev {
+                        painter.line_segment([p0, pt], thin);
+                    }
+                    prev = Some(pt);
+                }
+            }
+        }
+        Icon::Waveform => {
+            // 5-bar Jarvis / voice equalizer waveform
+            let bars: [(f32, f32); 5] = [
+                (-0.62, 0.28),
+                (-0.31, 0.56),
+                (0.0, 0.76),
+                (0.31, 0.48),
+                (0.62, 0.26),
+            ];
+            for (x_off, half_h) in bars {
+                let x = c.x + s * x_off;
+                painter.line_segment(
+                    [pos2(x, c.y - s * half_h), pos2(x, c.y + s * half_h)],
+                    stroke,
+                );
+            }
         }
     }
 }

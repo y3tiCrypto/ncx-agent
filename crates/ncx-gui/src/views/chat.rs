@@ -7,7 +7,7 @@ use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::{
     AgentMode, ApprovalDecision, ApprovalPolicy, ConversationTurn, GeneratedMedia,
     GeneratedMediaKind, ModelCategory, ModelSortOrder, PromptAttachment, ReasoningEffort,
-    RiskLevel, ToastLevel, ToolStatus, UiCommand, compare_models,
+    RiskLevel, ToastLevel, ToolStatus, UiCommand, VoiceState, compare_models,
 };
 use uuid::Uuid;
 
@@ -49,6 +49,7 @@ pub fn show(app: &mut NcxAgentApp, ui: &mut Ui) {
                     render_btw_side_card(app, ui, col_w);
                     render_suggested_memories_bar(app, ui, col_w);
                     render_queued_messages_tray(app, ui, col_w);
+                    render_voice_hud_banner(app, ui, col_w);
                     render_floating_composer(app, ui, col_w);
                 });
             });
@@ -1061,6 +1062,39 @@ fn render_turns(app: &mut NcxAgentApp, ui: &mut Ui, receipt_to_lookup: &mut Opti
                         {
                             copy_action = Some((msg_key, a.content.clone()));
                         }
+                        let is_speaking_now = app.voice_status.state == VoiceState::Speaking;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if is_speaking_now {
+                                        "· Stop Audio"
+                                    } else {
+                                        "· Speak"
+                                    })
+                                    .size(11.0)
+                                    .color(
+                                        if is_speaking_now {
+                                            p.accent
+                                        } else {
+                                            p.text_muted
+                                        },
+                                    ),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(if is_speaking_now {
+                                "Stop neural voice playback (Esc)"
+                            } else {
+                                "Read this response aloud via NCX Neural TTS"
+                            })
+                            .clicked()
+                        {
+                            if is_speaking_now {
+                                app.send(UiCommand::StopVoicePlayback);
+                            } else {
+                                app.send(UiCommand::SpeakMessage(a.content.clone()));
+                            }
+                        }
                         // One-click "Approve & Execute Plan" button when in Plan (Read-Only) mode.
                         if app.config.agent_mode == AgentMode::Plan
                             && !app.status_snap.is_streaming
@@ -1366,6 +1400,134 @@ fn render_pending_approval_card(app: &mut NcxAgentApp, ui: &mut Ui) {
                         decision: ApprovalDecision::Reject("Denied by user".to_owned()),
                     });
                 }
+            });
+        });
+
+    ui.add_space(8.0);
+}
+
+fn render_voice_hud_banner(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
+    let state = &app.voice_status.state;
+    if matches!(state, VoiceState::Off | VoiceState::Standby) {
+        return;
+    }
+
+    let p = app.palette;
+    let (accent, title, subtitle, stop_label) = match state {
+        VoiceState::Listening => (
+            p.accent,
+            if app.voice_status.push_to_talk_active {
+                "Recording voice prompt...".to_owned()
+            } else {
+                "Jarvis is listening...".to_owned()
+            },
+            if app.voice_status.push_to_talk_active {
+                "Speak naturally, then pause or click Send Mic.".to_owned()
+            } else {
+                "Speak naturally, or say \"Thanks Jarvis\" to return to Standby.".to_owned()
+            },
+            if app.voice_status.push_to_talk_active {
+                "Send Mic"
+            } else {
+                "End Voice"
+            },
+        ),
+        VoiceState::Transcribing => (
+            p.warning,
+            "Transcribing via NCX Whisper v3 Turbo...".to_owned(),
+            "Converting speech to text cleanly in RAM.".to_owned(),
+            "Cancel",
+        ),
+        VoiceState::Speaking => (
+            p.success,
+            "Jarvis speaking...".to_owned(),
+            if app.config.voice.headphone_barge_in {
+                "Headphone Barge-In enabled — speak or press Esc to interrupt.".to_owned()
+            } else {
+                "Half-duplex echo guard active — press Esc or click Stop to interrupt.".to_owned()
+            },
+            "Stop Speaking",
+        ),
+        VoiceState::Enrolling { recorded, target } => (
+            p.warning,
+            format!(
+                "Enrolling \"{}\" ({recorded}/{target})",
+                app.voice_status.wake_phrase_label
+            ),
+            "Say your wake phrase clearly with a brief pause after each sample.".to_owned(),
+            "Cancel",
+        ),
+        VoiceState::Off | VoiceState::Standby => return,
+    };
+
+    let t = ui.input(|i| i.time) as f32;
+    let level = app.voice_status.audio_level;
+
+    Frame::NONE
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.0, accent))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width((col_w - 24.0).max(200.0));
+            ui.horizontal(|ui| {
+                // Live 7-bar audio level / speaking waveform
+                let (wave_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(34.0, 20.0), egui::Sense::hover());
+                let painter = ui.painter();
+                for idx in 0..7usize {
+                    let phase = t * 7.5 + idx as f32 * 0.72;
+                    let amp = match state {
+                        VoiceState::Listening | VoiceState::Enrolling { .. } => {
+                            let wave = 0.25 + 0.75 * phase.sin().abs();
+                            (0.18 + level * 1.15 * wave).clamp(0.16, 1.0)
+                        }
+                        VoiceState::Speaking => (0.28 + 0.65 * phase.sin().abs()).clamp(0.22, 0.95),
+                        VoiceState::Transcribing => (0.22
+                            + 0.45 * (t * 5.0 + idx as f32 * 0.55).sin().abs())
+                        .clamp(0.20, 0.75),
+                        VoiceState::Off | VoiceState::Standby => 0.15,
+                    };
+                    let x = wave_rect.left() + 3.0 + idx as f32 * 4.6;
+                    let half_h = (wave_rect.height() * 0.46) * amp;
+                    let cy = wave_rect.center().y;
+                    painter.line_segment(
+                        [egui::pos2(x, cy - half_h), egui::pos2(x, cy + half_h)],
+                        Stroke::new(2.2, accent),
+                    );
+                }
+
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        RichText::new(title)
+                            .size(12.5)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.label(RichText::new(subtitle).size(11.0).color(p.text_secondary));
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn =
+                        styled_button(&p, stop_label, ButtonTone::Secondary, 104.0, BTN_HEIGHT_SM);
+                    if ui.add(btn).clicked() {
+                        match app.voice_status.state {
+                            VoiceState::Speaking => app.send(UiCommand::StopVoicePlayback),
+                            VoiceState::Enrolling { .. } => {
+                                app.send(UiCommand::CancelWakeEnrollment);
+                            }
+                            VoiceState::Listening if app.voice_status.push_to_talk_active => {
+                                app.send(UiCommand::StopPushToTalk);
+                            }
+                            VoiceState::Listening | VoiceState::Transcribing => {
+                                app.send(UiCommand::ToggleLiveVoice);
+                            }
+                            VoiceState::Off | VoiceState::Standby => {}
+                        }
+                    }
+                });
             });
         });
 
@@ -1890,6 +2052,115 @@ fn render_floating_composer(app: &mut NcxAgentApp, ui: &mut Ui, col_w: f32) {
                         app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
                     }
 
+                    // Hands-Free Live Voice toggle (`Ctrl+Shift+Space`) & Push-to-Talk Mic button
+                    let live_voice_active = app.voice_status.state.is_active_session();
+                    let live_standby = app.voice_status.state == VoiceState::Standby;
+                    let lv_fg = if live_voice_active {
+                        p.accent
+                    } else if live_standby {
+                        p.success
+                    } else {
+                        p.text_muted
+                    };
+                    let lv_fill = if live_voice_active {
+                        p.accent_card_bg
+                    } else if live_standby {
+                        if p.is_dark {
+                            Color32::from_rgba_unmultiplied(52, 211, 153, 20)
+                        } else {
+                            Color32::from_rgba_unmultiplied(16, 185, 129, 18)
+                        }
+                    } else {
+                        p.bg_elevated
+                    };
+                    let lv_stroke = if live_voice_active {
+                        p.accent
+                    } else if live_standby {
+                        p.success
+                    } else {
+                        p.border_subtle
+                    };
+                    let lv_frame = Frame::NONE
+                        .fill(lv_fill)
+                        .stroke(Stroke::new(1.0, lv_stroke))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(7, 4))
+                        .show(ui, |ui| {
+                            paint_icon(ui, Icon::Waveform, 13.0, lv_fg);
+                        })
+                        .response;
+                    let lv_tip = if live_voice_active {
+                        "Hands-Free Live Voice is ACTIVE — click (or press Ctrl+Shift+Space) to stop."
+                    } else if live_standby {
+                        "Offline Wake-Word Standby is active — click (or press Ctrl+Shift+Space) to start Live Voice immediately."
+                    } else {
+                        "Start Hands-Free Live Voice (Jarvis Mode) — Ctrl+Shift+Space or `/voice`"
+                    };
+                    if ui
+                        .interact(
+                            lv_frame.rect,
+                            ui.make_persistent_id("composer_live_voice_btn"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_text(lv_tip)
+                        .clicked()
+                    {
+                        app.send(UiCommand::ToggleLiveVoice);
+                    }
+
+                    let ptt_active = app.voice_status.push_to_talk_active
+                        && app.voice_status.state == VoiceState::Listening;
+                    let half_duplex_paused = app.voice_status.state == VoiceState::Speaking
+                        && !app.config.voice.headphone_barge_in;
+                    let mic_fg = if ptt_active { p.danger } else { p.text_muted };
+                    let mic_fill = if ptt_active {
+                        if p.is_dark {
+                            Color32::from_rgba_unmultiplied(239, 68, 68, 28)
+                        } else {
+                            Color32::from_rgba_unmultiplied(220, 38, 38, 22)
+                        }
+                    } else {
+                        p.bg_elevated
+                    };
+                    let mic_stroke = if ptt_active {
+                        p.danger
+                    } else {
+                        p.border_subtle
+                    };
+                    let mic_icon = if half_duplex_paused {
+                        Icon::MicOff
+                    } else {
+                        Icon::Mic
+                    };
+                    let mic_frame = Frame::NONE
+                        .fill(mic_fill)
+                        .stroke(Stroke::new(1.0, mic_stroke))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(7, 4))
+                        .show(ui, |ui| {
+                            paint_icon(ui, mic_icon, 13.0, mic_fg);
+                        })
+                        .response;
+                    if ui
+                        .interact(
+                            mic_frame.rect,
+                            ui.make_persistent_id("composer_ptt_mic_btn"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_text(if ptt_active {
+                            "Recording voice message — click again (or pause) to transcribe and send."
+                        } else {
+                            "Push-to-Talk — click to dictate a voice prompt via NCX Whisper v3 Turbo"
+                        })
+                        .clicked()
+                    {
+                        if ptt_active {
+                            app.send(UiCommand::StopPushToTalk);
+                        } else {
+                            app.send(UiCommand::StartPushToTalk);
+                        }
+                    }
+
                     // One-click Antigravity-style Turbo mode pill (visible in Agent mode)
                     if app.config.agent_mode == AgentMode::Agent {
                         let is_turbo = app.config.approval_policy.is_turbo();
@@ -2227,6 +2498,12 @@ const SLASH_MENU_ITEMS: &[SlashMenuEntry] = &[
         name: "turbo",
         insert: "/turbo",
         description: "Toggle Turbo mode (auto-approve safe edits, MCP tools, and standard shell commands).",
+    },
+    SlashMenuEntry {
+        icon: Icon::Waveform,
+        name: "voice",
+        insert: "/voice",
+        description: "Toggle Hands-Free Voice Mode (Jarvis): /voice [on|off|standby|stop|enroll].",
     },
     SlashMenuEntry {
         icon: Icon::Info,
@@ -2864,6 +3141,17 @@ pub fn render_command_palette_modal(app: &mut NcxAgentApp, ctx: &egui::Context) 
                     "Toggle Turbo Mode (Auto-Approve Safe Tools)",
                     "/turbo",
                 ),
+                (
+                    "toggle_voice",
+                    "Toggle Hands-Free Live Voice (Jarvis Mode)",
+                    "Ctrl+Shift+Space",
+                ),
+                (
+                    "voice_settings",
+                    "Voice & Audio Settings (Wake-Word & TTS)",
+                    "",
+                ),
+                ("stop_voice", "Stop Voice Playback", "Esc"),
                 ("mode_plan", "Switch to Plan (Read-Only) Mode", "/plan"),
                 ("mode_chat", "Switch to Direct Chat Mode", "/chat"),
             ];
@@ -2959,6 +3247,15 @@ pub fn render_command_palette_modal(app: &mut NcxAgentApp, ctx: &egui::Context) 
                     ApprovalPolicy::Turbo
                 };
                 app.send(UiCommand::SaveConfig(Box::new(app.config.clone())));
+            }
+            "toggle_voice" => {
+                app.send(UiCommand::ToggleLiveVoice);
+            }
+            "voice_settings" => {
+                app.open_settings(SettingsTab::Voice);
+            }
+            "stop_voice" => {
+                app.send(UiCommand::StopVoicePlayback);
             }
             "mode_plan" => {
                 app.config.agent_mode = AgentMode::Plan;
@@ -3409,6 +3706,7 @@ mod tests {
             "plugin",
             "run-workflow",
             "turbo",
+            "voice",
         ] {
             assert!(
                 names.contains(&required),

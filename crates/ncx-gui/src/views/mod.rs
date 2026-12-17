@@ -9,7 +9,7 @@ pub mod usage;
 pub mod workspace_panel;
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
-use ncx_core::{ApprovalPolicy, PrivacyShieldMode, UiCommand};
+use ncx_core::{ApprovalPolicy, PrivacyShieldMode, UiCommand, VoiceState};
 
 use crate::app::{ActiveTab, NcxAgentApp, SettingsTab};
 use crate::icons::{Icon, icon_button, paint_icon};
@@ -137,6 +137,111 @@ pub fn show_top_bar(app: &mut NcxAgentApp, ctx: &egui::Context, ui: &mut Ui) {
                 .clicked()
                 {
                     app.toggle_theme(ctx);
+                }
+
+                // Live Voice / Jarvis Status Pill (unmistakable live OS mic indicator whenever Voice != Off)
+                if app.voice_status.state != VoiceState::Off {
+                    let (v_icon, v_label, v_fg, v_bg, v_tip) = match app.voice_status.state {
+                        VoiceState::Standby => (
+                            Icon::Waveform,
+                            "Jarvis: Standby".to_owned(),
+                            p.success,
+                            if p.is_dark {
+                                Color32::from_rgba_unmultiplied(52, 211, 153, 22)
+                            } else {
+                                Color32::from_rgba_unmultiplied(16, 185, 129, 20)
+                            },
+                            format!(
+                                "Offline Wake-Word Standby is ON (0 bytes sent over network until you say \"{}\"). Click to turn mic OFF.",
+                                app.voice_status.wake_phrase_label
+                            ),
+                        ),
+                        VoiceState::Listening => (
+                            Icon::Mic,
+                            if app.voice_status.push_to_talk_active {
+                                "Mic: Recording".to_owned()
+                            } else {
+                                "Listening...".to_owned()
+                            },
+                            p.accent,
+                            p.accent_card_bg,
+                            "Microphone is actively listening. Click to end voice listening."
+                                .to_owned(),
+                        ),
+                        VoiceState::Transcribing => (
+                            Icon::Waveform,
+                            "Transcribing...".to_owned(),
+                            p.warning,
+                            if p.is_dark {
+                                Color32::from_rgba_unmultiplied(245, 158, 11, 24)
+                            } else {
+                                Color32::from_rgba_unmultiplied(217, 119, 6, 20)
+                            },
+                            "Transcribing speech via NCX Whisper Large v3 Turbo. Click to stop."
+                                .to_owned(),
+                        ),
+                        VoiceState::Speaking => (
+                            Icon::Volume,
+                            "Speaking...".to_owned(),
+                            p.accent,
+                            p.accent_card_bg,
+                            "NCX Neural TTS is speaking. Click (or press Esc) to stop playback."
+                                .to_owned(),
+                        ),
+                        VoiceState::Enrolling { recorded, target } => (
+                            Icon::Mic,
+                            format!("Enrolling {recorded}/{target}"),
+                            p.warning,
+                            if p.is_dark {
+                                Color32::from_rgba_unmultiplied(245, 158, 11, 24)
+                            } else {
+                                Color32::from_rgba_unmultiplied(217, 119, 6, 20)
+                            },
+                            format!(
+                                "Recording offline wake-word samples ({recorded}/{target}). Click to cancel."
+                            ),
+                        ),
+                        VoiceState::Off => unreachable!(),
+                    };
+                    let voice_resp = Frame::NONE
+                        .fill(v_bg)
+                        .stroke(Stroke::new(1.0, v_fg))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(9, 4))
+                        .show(ui, |ui| {
+                            // RTL row: label first renders `[Icon] Label` left-to-right.
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.label(RichText::new(v_label).size(11.5).strong().color(v_fg));
+                                paint_icon(ui, v_icon, 12.0, v_fg);
+                            });
+                        })
+                        .response;
+                    if ui
+                        .interact(
+                            voice_resp.rect,
+                            ui.make_persistent_id("top_voice_status_pill"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_text(v_tip)
+                        .clicked()
+                    {
+                        match app.voice_status.state {
+                            VoiceState::Standby => {
+                                app.send(UiCommand::SetWakeWordStandby(false));
+                            }
+                            VoiceState::Speaking => {
+                                app.send(UiCommand::StopVoicePlayback);
+                            }
+                            VoiceState::Enrolling { .. } => {
+                                app.send(UiCommand::CancelWakeEnrollment);
+                            }
+                            VoiceState::Listening | VoiceState::Transcribing => {
+                                app.send(UiCommand::ToggleLiveVoice);
+                            }
+                            VoiceState::Off => {}
+                        }
+                    }
                 }
 
                 // Active Turbo Mode Indicator Pill (visible whenever Turbo auto-approve is ON)

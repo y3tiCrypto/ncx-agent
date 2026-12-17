@@ -3,7 +3,7 @@ use ncx_core::config::{CLOUD_GATEWAY_PRESETS, ROUTING_MODES};
 use ncx_core::{
     AgentMode, ApprovalPolicy, ConnectionProfile, MAX_NUM_CTX, MIN_NUM_CTX, MemoryBudgetPreset,
     MemorySavePolicy, PrivacyShieldMode, ProfileKind, ReasoningEffort, SecretString, ThemeMode,
-    ToastLevel, UiCommand,
+    ToastLevel, UiCommand, VOICE_TTS_PRESETS, VoiceState, WAKE_ENROLLMENT_TARGET,
 };
 use uuid::Uuid;
 
@@ -39,6 +39,12 @@ const SETTINGS_NAV: &[SettingsNavEntry] = &[
         icon: Icon::Sparkle,
         label: "Models & Inference",
         keywords: "models inference reasoning effort thinking routing keep alive vram ctx context temperature tokens steps memory persistent recall bm25 embeddings warm kv cache fold",
+    },
+    SettingsNavEntry {
+        tab: SettingsTab::Voice,
+        icon: Icon::Waveform,
+        label: "Voice & Audio",
+        keywords: "voice audio jarvis wake word hi jarvis microphone speaker tts whisper stt speech barge in persona chimes",
     },
     SettingsNavEntry {
         tab: SettingsTab::Security,
@@ -334,6 +340,9 @@ pub fn show_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
                                         SettingsTab::Models => {
                                             render_models_tab(app, ui, &mut config_dirty);
                                         }
+                                        SettingsTab::Voice => {
+                                            render_voice_tab(app, ui, &mut config_dirty);
+                                        }
                                         SettingsTab::Security => {
                                             render_security_tab(app, ui, &mut config_dirty);
                                         }
@@ -376,6 +385,10 @@ fn tab_header(tab: SettingsTab) -> (&'static str, &'static str) {
         SettingsTab::Models => (
             "Models & Inference",
             "Tune NCX reasoning effort, routing engine, VRAM residency, and context limits.",
+        ),
+        SettingsTab::Voice => (
+            "Voice & Audio (Jarvis Mode)",
+            "Hands-free 100% offline wake-word gate, NCX Whisper v3 Turbo STT, and NCX Neural TTS.",
         ),
         SettingsTab::Security => (
             "Security & Privacy",
@@ -444,6 +457,12 @@ fn render_settings_sidebar(app: &mut NcxAgentApp, ui: &mut Ui) {
             None,
         ) {
             app.settings_tab = entry.tab;
+            if entry.tab == SettingsTab::Voice {
+                app.voice_phrases_input = app.config.voice.wake_phrases.join(", ");
+                if !app.audio_devices_loaded {
+                    app.send(UiCommand::RefreshAudioDevices);
+                }
+            }
         }
     }
 
@@ -2431,6 +2450,569 @@ fn render_about_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
     });
 }
 
+fn render_voice_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool) {
+    let p = app.palette;
+
+    // -------------------------------------------------------------------------
+    // Card 1: 100% Offline Pure-Rust Wake-Word Gate ("Hi Jarvis")
+    // -------------------------------------------------------------------------
+    ui.label(
+        RichText::new("Offline Wake-Word Gate (Zero Standby Network Traffic)")
+            .size(13.0)
+            .strong()
+            .color(p.text_primary),
+    );
+    ui.add_space(6.0);
+
+    grouped_settings_box(ui, &p, |ui| {
+        let enrolled = app.voice_status.enrolled_count;
+        let is_enrolling = matches!(app.voice_status.state, VoiceState::Enrolling { .. });
+
+        ui.horizontal_wrapped(|ui| {
+            let (badge_txt, badge_bg, badge_fg) = match app.voice_status.state {
+                VoiceState::Enrolling { recorded, target } => (
+                    format!("Recording {recorded}/{target}..."),
+                    if p.is_dark {
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 28)
+                    } else {
+                        Color32::from_rgba_unmultiplied(217, 119, 6, 22)
+                    },
+                    p.warning,
+                ),
+                _ if enrolled >= WAKE_ENROLLMENT_TARGET => (
+                    format!(
+                        "{enrolled}/{WAKE_ENROLLMENT_TARGET} Templates Enrolled · Offline DTW Ready"
+                    ),
+                    if p.is_dark {
+                        Color32::from_rgba_unmultiplied(52, 211, 153, 24)
+                    } else {
+                        Color32::from_rgba_unmultiplied(16, 185, 129, 20)
+                    },
+                    p.success,
+                ),
+                _ => (
+                    format!("{enrolled}/{WAKE_ENROLLMENT_TARGET} Templates Enrolled"),
+                    p.bg_elevated,
+                    p.text_secondary,
+                ),
+            };
+            pill_badge(ui, &badge_txt, badge_bg, badge_fg);
+
+            if app.voice_status.state == VoiceState::Standby {
+                pill_badge(ui, "Standby Active", p.accent_card_bg, p.accent);
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Record 3 quick samples of \"Hi Jarvis\" (or your custom phrase). Standby matching runs 100% locally in pure Rust via MFCC + Subsequence DTW — 0 bytes leave your device until matched, and raw audio is never saved to disk.",
+                )
+                .size(11.5)
+                .color(p.text_secondary),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0);
+
+        ui.horizontal_wrapped(|ui| {
+            let phrase_label = app.config.voice.primary_wake_phrase_label();
+            if is_enrolling {
+                let cancel_btn = styled_button(
+                    &p,
+                    "Cancel Enrollment",
+                    ButtonTone::Danger,
+                    148.0,
+                    BTN_HEIGHT_MD,
+                );
+                if ui.add(cancel_btn).clicked() {
+                    app.send(UiCommand::CancelWakeEnrollment);
+                }
+            } else {
+                let rec_label = format!("Record \"{phrase_label}\" (3x)");
+                let rec_btn =
+                    styled_button(&p, &rec_label, ButtonTone::Primary, 200.0, BTN_HEIGHT_MD);
+                if ui.add(rec_btn).clicked() {
+                    app.send(UiCommand::StartWakeEnrollment);
+                }
+            }
+
+            if enrolled > 0 && !is_enrolling {
+                let clear_btn = styled_button(
+                    &p,
+                    "Clear Templates",
+                    ButtonTone::Secondary,
+                    132.0,
+                    BTN_HEIGHT_MD,
+                );
+                if ui.add(clear_btn).clicked() {
+                    app.send(UiCommand::ClearWakeTemplates);
+                }
+            }
+        });
+
+        if is_enrolling {
+            ui.add_space(8.0);
+            let bar_w = ui.available_width().min(360.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, 8.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 4.0, p.bg_elevated);
+            let fill_w = (rect.width() * app.voice_status.audio_level.clamp(0.04, 1.0)).max(6.0);
+            let fill_rect = egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
+            ui.painter().rect_filled(fill_rect, 4.0, p.warning);
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Live microphone level — say your phrase clearly, pause 1 second, repeat 3 times.")
+                    .size(11.0)
+                    .color(p.warning),
+            );
+        }
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        let mut standby_on = app.config.voice.wake_word_enabled;
+        setting_row(
+            ui,
+            &p,
+            "Enable Wake-Word Standby",
+            "Listen locally for your enrolled wake phrase (mic stays strictly OFF until enabled).",
+            |ui| {
+                if ui.checkbox(&mut standby_on, "Standby ON").changed() {
+                    app.send(UiCommand::SetWakeWordStandby(standby_on));
+                }
+            },
+        );
+
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            &p,
+            "Wake Phrases",
+            "Comma-separated phrases stripped from one-shot commands (e.g. hi jarvis, hey jarvis).",
+            |ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut app.voice_phrases_input)
+                        .desired_width(210.0)
+                        .hint_text("hi jarvis, hey jarvis, jarvis"),
+                );
+                if resp.lost_focus() {
+                    let parsed: Vec<String> = app
+                        .voice_phrases_input
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !parsed.is_empty() && parsed != app.config.voice.wake_phrases {
+                        app.config.voice.wake_phrases = parsed;
+                        *config_dirty = true;
+                    }
+                }
+            },
+        );
+
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            &p,
+            "Local Match Threshold",
+            "Higher = stricter offline DTW match (fewer false wakes); lower = easier wake from across the room.",
+            |ui| {
+                if ui
+                    .add(
+                        egui::Slider::new(&mut app.config.voice.wake_threshold, 0.45..=0.82)
+                            .fixed_decimals(2),
+                    )
+                    .changed()
+                {
+                    *config_dirty = true;
+                }
+            },
+        );
+    });
+
+    ui.add_space(16.0);
+
+    // -------------------------------------------------------------------------
+    // Card 2: Voice Output & Jarvis Persona (NCX Neural TTS)
+    // -------------------------------------------------------------------------
+    ui.label(
+        RichText::new("Voice Output & Jarvis Persona (NCX Neural TTS)")
+            .size(13.0)
+            .strong()
+            .color(p.text_primary),
+    );
+    ui.add_space(6.0);
+
+    grouped_settings_box(ui, &p, |ui| {
+        setting_row(
+            ui,
+            &p,
+            "TTS Voice",
+            "Default `fable` (British cadence) or choose any NCX neural voice preset.",
+            |ui| {
+                let current_label = VOICE_TTS_PRESETS
+                    .iter()
+                    .find(|(id, _)| *id == app.config.voice.tts_voice)
+                    .map(|(_, lbl)| *lbl)
+                    .unwrap_or(app.config.voice.tts_voice.as_str());
+                egui::ComboBox::from_id_salt("settings_voice_tts_preset")
+                    .selected_text(RichText::new(current_label).size(12.0))
+                    .width(210.0)
+                    .show_ui(ui, |ui| {
+                        for &(id, label) in VOICE_TTS_PRESETS {
+                            if ui
+                                .selectable_label(app.config.voice.tts_voice == id, label)
+                                .clicked()
+                            {
+                                app.config.voice.tts_voice = id.to_owned();
+                                *config_dirty = true;
+                            }
+                        }
+                    });
+            },
+        );
+
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            &p,
+            "Speech Rate & Preview",
+            "Playback speed sent to NCX `/v1/audio/speech` (`0.75×`–`1.50×`).",
+            |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut app.config.voice.tts_speed, 0.75..=1.50)
+                                .fixed_decimals(2)
+                                .suffix("x"),
+                        )
+                        .changed()
+                    {
+                        *config_dirty = true;
+                    }
+                    let is_speaking = app.voice_status.state == VoiceState::Speaking;
+                    let test_btn = styled_button(
+                        &p,
+                        if is_speaking { "Stop" } else { "Test Voice" },
+                        if is_speaking {
+                            ButtonTone::Danger
+                        } else {
+                            ButtonTone::Secondary
+                        },
+                        92.0,
+                        BTN_HEIGHT_SM,
+                    );
+                    if ui.add(test_btn).clicked() {
+                        if is_speaking {
+                            app.send(UiCommand::StopVoicePlayback);
+                        } else {
+                            app.send(UiCommand::TestVoiceTts);
+                        }
+                    }
+                });
+            },
+        );
+
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            &p,
+            "Jarvis Persona (Voice Turns Only)",
+            "Optional composed British engineering cadence applied strictly when you speak via Voice Mode.",
+            |ui| {
+                if ui
+                    .checkbox(
+                        &mut app.config.voice.jarvis_persona,
+                        "Enable Jarvis Persona",
+                    )
+                    .changed()
+                {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            &p,
+            "Always Speak Typed Replies",
+            "Voice turns always speak aloud. Turn this ON to also speak normal typed chat replies automatically.",
+            |ui| {
+                if ui
+                    .checkbox(
+                        &mut app.config.voice.always_speak_replies,
+                        "Speak All Replies",
+                    )
+                    .changed()
+                {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            &p,
+            "Synthesized Audio Chimes",
+            "Play crisp pure-Rust chimes on Wake, Sleep, Enrollment, and Approval Alert.",
+            |ui| {
+                if ui
+                    .checkbox(&mut app.config.voice.chimes_enabled, "Chimes Enabled")
+                    .changed()
+                {
+                    *config_dirty = true;
+                }
+            },
+        );
+    });
+
+    ui.add_space(16.0);
+
+    // -------------------------------------------------------------------------
+    // Card 3: Audio Devices, Models & Echo Guard
+    // -------------------------------------------------------------------------
+    ui.label(
+        RichText::new("Audio Devices, Models & Echo Protection")
+            .size(13.0)
+            .strong()
+            .color(p.text_primary),
+    );
+    ui.add_space(6.0);
+
+    grouped_settings_box(ui, &p, |ui| {
+        setting_row(
+            ui,
+            &p,
+            "Microphone Input",
+            "OS microphone used only when Voice is active (automatically released when Off).",
+            |ui| {
+                let selected_in = app
+                    .config
+                    .voice
+                    .input_device_name
+                    .as_deref()
+                    .unwrap_or("System Default");
+                egui::ComboBox::from_id_salt("settings_voice_input_dev")
+                    .selected_text(RichText::new(selected_in).size(12.0))
+                    .width(210.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                app.config.voice.input_device_name.is_none(),
+                                "System Default",
+                            )
+                            .clicked()
+                        {
+                            app.config.voice.input_device_name = None;
+                            *config_dirty = true;
+                        }
+                        for dev in &app.audio_devices.inputs {
+                            if ui
+                                .selectable_label(
+                                    app.config.voice.input_device_name.as_deref()
+                                        == Some(dev.as_str()),
+                                    dev,
+                                )
+                                .clicked()
+                            {
+                                app.config.voice.input_device_name = Some(dev.clone());
+                                *config_dirty = true;
+                            }
+                        }
+                    });
+            },
+        );
+
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            &p,
+            "Speaker / Headphone Output",
+            "Output device for NCX Neural TTS speech and feedback chimes.",
+            |ui| {
+                let selected_out = app
+                    .config
+                    .voice
+                    .output_device_name
+                    .as_deref()
+                    .unwrap_or("System Default");
+                egui::ComboBox::from_id_salt("settings_voice_output_dev")
+                    .selected_text(RichText::new(selected_out).size(12.0))
+                    .width(210.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                app.config.voice.output_device_name.is_none(),
+                                "System Default",
+                            )
+                            .clicked()
+                        {
+                            app.config.voice.output_device_name = None;
+                            *config_dirty = true;
+                        }
+                        for dev in &app.audio_devices.outputs {
+                            if ui
+                                .selectable_label(
+                                    app.config.voice.output_device_name.as_deref()
+                                        == Some(dev.as_str()),
+                                    dev,
+                                )
+                                .clicked()
+                            {
+                                app.config.voice.output_device_name = Some(dev.clone());
+                                *config_dirty = true;
+                            }
+                        }
+                    });
+            },
+        );
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let ref_btn = styled_button(
+                &p,
+                "Refresh Audio Devices",
+                ButtonTone::Secondary,
+                168.0,
+                BTN_HEIGHT_SM,
+            );
+            if ui.add(ref_btn).clicked() {
+                app.send(UiCommand::RefreshAudioDevices);
+            }
+            ui.label(
+                RichText::new(format!(
+                    "{} input(s) · {} output(s) detected",
+                    app.audio_devices.inputs.len(),
+                    app.audio_devices.outputs.len()
+                ))
+                .size(11.5)
+                .color(p.text_muted),
+            );
+        });
+
+        ui.add_space(10.0);
+        hairline_divider(ui, &p);
+        ui.add_space(10.0);
+
+        setting_row(
+            ui,
+            &p,
+            "NCX STT & TTS Models",
+            "Whisper speech-to-text (`$0.001/min`) and Neural TTS (`$2/1M chars`).",
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut app.config.voice.stt_model)
+                                .desired_width(210.0)
+                                .hint_text("whisper-large-v3-turbo"),
+                        )
+                        .changed()
+                    {
+                        *config_dirty = true;
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut app.config.voice.tts_model)
+                                    .desired_width(134.0)
+                                    .hint_text("tts-1"),
+                            )
+                            .changed()
+                        {
+                            *config_dirty = true;
+                        }
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut app.config.voice.language)
+                                    .desired_width(68.0)
+                                    .hint_text("en"),
+                            )
+                            .changed()
+                        {
+                            *config_dirty = true;
+                        }
+                    });
+                });
+            },
+        );
+
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            &p,
+            "VAD Sensitivity & Silence Tail",
+            "Controls how quickly speech onset triggers and how long a pause ends an utterance.",
+            |ui| {
+                ui.vertical(|ui| {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut app.config.voice.vad_sensitivity, 0.10..=1.00)
+                                .fixed_decimals(2)
+                                .text("VAD"),
+                        )
+                        .changed()
+                    {
+                        *config_dirty = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut app.config.voice.silence_timeout_ms, 450..=2500)
+                                .suffix(" ms"),
+                        )
+                        .changed()
+                    {
+                        *config_dirty = true;
+                    }
+                });
+            },
+        );
+
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            &p,
+            "Follow-Up Listening Window",
+            "Seconds Jarvis stays actively listening for follow-up questions before returning to Standby.",
+            |ui| {
+                if ui
+                    .add(
+                        egui::Slider::new(&mut app.config.voice.followup_window_secs, 5..=120)
+                            .suffix(" s"),
+                    )
+                    .changed()
+                {
+                    *config_dirty = true;
+                }
+            },
+        );
+
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            &p,
+            "Headphone Barge-In",
+            "Allow interrupting Jarvis mid-sentence by speaking. Leave OFF when using open desk speakers to prevent echo loops.",
+            |ui| {
+                if ui
+                    .checkbox(
+                        &mut app.config.voice.headphone_barge_in,
+                        "Enable Barge-In (Headphones)",
+                    )
+                    .changed()
+                {
+                    *config_dirty = true;
+                }
+            },
+        );
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2681,6 +3263,43 @@ mod tests {
             b_left - d_right >= 16.0,
             "Expected >= 16px clearance between diagnostics description ({d_right}) and Copy Diagnostics button ({b_left}), got {:.1}px",
             b_left - d_right
+        );
+    }
+
+    #[test]
+    fn settings_voice_tab_renders_within_modal_width() {
+        let ctx = egui::Context::default();
+        let mut app = NcxAgentApp::new_for_test(&ctx);
+        app.show_settings_modal = true;
+        app.settings_tab = SettingsTab::Voice;
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 820.0));
+        let expected_modal_w = (screen.width() - 64.0).clamp(620.0, 900.0);
+        let modal_right_bound = (screen.width() + expected_modal_w) * 0.5;
+
+        let mut saw_voice_heading = false;
+        let mut max_text_right = 0.0f32;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw_input_with(screen, Vec::new()), |ui| {
+                show_modal(&mut app, ui.ctx());
+            });
+            for clipped in &out.shapes {
+                if let egui::epaint::Shape::Text(ts) = &clipped.shape {
+                    let t = ts.galley.text();
+                    if t.contains("Voice & Audio (Jarvis Mode)") {
+                        saw_voice_heading = true;
+                    }
+                    max_text_right = max_text_right.max(ts.visual_bounding_rect().right());
+                }
+            }
+            out.textures_delta.clear();
+        }
+        assert!(
+            saw_voice_heading,
+            "Voice & Audio settings tab header should render"
+        );
+        assert!(
+            max_text_right <= modal_right_bound - 12.0,
+            "Voice settings tab text overflowed modal right edge: {max_text_right:.1} vs bound {modal_right_bound:.1}"
         );
     }
 }

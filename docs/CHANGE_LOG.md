@@ -8,7 +8,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.5.0` enhancements.
+- Post-`1.6.0` enhancements.
+
+---
+
+## [1.6.0] - 2026-12-17
+
+Adds opt-in **Hands-Free Voice Input & Output ("Jarvis Mode")** powered natively by **NCX Whisper Large v3 Turbo** (`POST /v1/audio/transcriptions`) and **NCX Neural TTS** (`POST /v1/audio/speech`), combined with a **100% offline pure-Rust MFCC + Subsequence DTW wake-word engine** so Standby listening sends **0 bytes over the network** until you say *"Hi Jarvis"*.
+
+### Added
+- **100% Offline Pure-Rust Wake-Word Engine & Voice DSP (`crates/ncx-core/src/voice/{wake_word,vad,wav,speech_chunker,capture,playback,mod}.rs`)**:
+  - Built an all-safe (`#![forbid(unsafe_code)]`) offline wake-word detector using pre-emphasis, 25 ms Hamming windows, in-place Radix-2 FFT (`N = 512`), 26-band triangular Mel filterbanks, CMVN-normalized 13-dim MFCCs, and prefix-anchored **Subsequence Dynamic Time Warping (DTW)** supporting both standalone *"Hi Jarvis"* wakes and one-shot *"Hi Jarvis, check my BMC temperatures"* commands.
+  - Added guided 3-sample enrollment in **Settings → Voice & Audio** persisting strictly compact mathematical MFCC feature vectors (`wake_templates.json`, wiped cleanly on **Wipe All Local Data**) — raw microphone audio is never saved to disk.
+  - Added pure-Rust 16 kHz mono resampler + Adaptive Noise-Floor Energy/ZCR VAD (`<= 20s` / `640 KiB` `Zeroizing<Vec<i16>>` RAM cap), pure-Rust 44-byte PCM16 WAV encoder, streaming Markdown-to-Speech sentence chunker (summarizes fenced code blocks as on-screen content and strips `<ncx_call>`/`<tool_call>`/`<tool_output>` tags), pure-Rust harmonic feedback chimes (`Wake`, `Sleep`, `Enrolled`, `ApprovalAlert`), and native zero-CVE OS audio I/O (`cpal 0.18.2` + `rodio 0.23.0`).
+- **NCX Audio API Client & Pipelined Jarvis Runtime (`crates/ncx-core/src/{ncx/client,ncx/types,config,storage,agent/harness,runtime}.rs`)**:
+  - Added `NcxClient::transcribe_audio` (`POST {base_url}/audio/transcriptions`, multipart WAV upload, `<= 4 MiB` bounded response, `redirect::Policy::none()`) and `NcxClient::synthesize_speech` (`POST {base_url}/audio/speech`, `<= 16 MiB` bounded response, supporting both raw WAV/MP3 binary and JSON `audio_base64` payloads).
+  - Implemented instant bare-wake greeting caching (*"Online and ready. How can I help?"* with zero LLM wait), pipelined sentence-by-sentence streaming TTS (`<= 2` concurrent HTTP requests in strict FIFO playback order), half-duplex echo protection (+ 250 ms post-playback reverb tail) with opt-in **Headphone Barge-In**, natural sleep phrases (*"Thanks Jarvis"*, *"Go to sleep"*, *"Standby"*), spoken *"Approval required on screen"* alerts without ever bypassing approval gates, and opt-in **Jarvis Persona** applied strictly on voice turns.
+- **Antigravity-Native Voice UI & Controls (`crates/ncx-gui/src/{icons,app,views/mod,views/chat,views/settings}.rs`)**:
+  - Added custom vector icons (`Icon::Mic`, `Icon::MicOff`, `Icon::Volume`, `Icon::Waveform`), an unmistakable live top-bar Voice Status pill (`Jarvis: Standby`, `Listening...`, `Transcribing...`, `Speaking...`, `Enrolling X/3`), an animated 7-bar live audio-level HUD banner above the composer with one-click `Stop Speaking` / `End Voice`, composer `Live Voice` (`Ctrl+Shift+Space`) & Push-to-Talk `Mic` buttons, quiet `· Speak` / `· Stop Audio` links on every assistant message, `/voice [on|off|standby|stop|enroll]` in the `/` slash menu, voice actions in `Ctrl+K`, `Esc` instant speech interrupt, and a full **Settings → Voice & Audio** tab.
+- **Tests**: Added 7 pure-Rust voice/audio unit tests, end-to-end integration test `e2e_jarvis_voice_local_wake_stt_mcp_and_pipelined_tts` (verifying 0-network Standby rejection, local DTW prefix match, Whisper STT + wake stripping, live MCP + streaming sentence-chunked TTS, and non-bypassable `HighRisk` approval gates), and headless GUI test `settings_voice_tab_renders_within_modal_width`.
 
 ---
 

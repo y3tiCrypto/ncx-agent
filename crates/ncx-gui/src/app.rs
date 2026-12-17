@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke};
 use egui_commonmark::CommonMarkCache;
 use ncx_core::{
-    AppConfig, ApprovalRequest, ConnectionProbe, ConnectionStatusSnapshot, Conversation,
-    ConversationSummary, ConversationTurn, CoreEvent, GitRepoStatus, McpServerSnapshot,
-    MemoryCategory, MemoryEntry, MemoryScope, MemoryStats, ModelInfo, NcxRuntime,
-    NcxSdkUpdateStatus, PlatformStatusResponse, PromptAttachment, QueuedPrompt, ReceiptLookup,
-    RepoMemoryStatus, ScheduledJob, SkillSummary, StatsMetricsResponse, SwarmSnapshot, ThemeMode,
-    ToastLevel, UiCommand, UpdateCheckOutcome, UsageQuery, UsageReport, WebPageSnapshot,
-    WorkspaceGitDiff,
+    AppConfig, ApprovalRequest, AudioDeviceList, ConnectionProbe, ConnectionStatusSnapshot,
+    Conversation, ConversationSummary, ConversationTurn, CoreEvent, GitRepoStatus,
+    McpServerSnapshot, MemoryCategory, MemoryEntry, MemoryScope, MemoryStats, ModelInfo,
+    NcxRuntime, NcxSdkUpdateStatus, PlatformStatusResponse, PromptAttachment, QueuedPrompt,
+    ReceiptLookup, RepoMemoryStatus, ScheduledJob, SkillSummary, StatsMetricsResponse,
+    SwarmSnapshot, ThemeMode, ToastLevel, UiCommand, UpdateCheckOutcome, UsageQuery, UsageReport,
+    VoiceState, VoiceStatusSnapshot, WebPageSnapshot, WorkspaceGitDiff,
 };
 use uuid::Uuid;
 
@@ -151,6 +151,7 @@ pub enum SettingsTab {
     General,
     Connection,
     Models,
+    Voice,
     Security,
     Appearance,
     About,
@@ -405,6 +406,12 @@ pub struct NcxAgentApp {
     pub new_mcp: NewMcpDraft,
     pub usage_ui: UsageUiState,
 
+    // Hands-Free Voice Input & Output ("Jarvis Mode") UI state
+    pub voice_status: VoiceStatusSnapshot,
+    pub audio_devices: AudioDeviceList,
+    pub audio_devices_loaded: bool,
+    pub voice_phrases_input: String,
+
     pub toasts: Vec<ToastItem>,
 }
 
@@ -518,6 +525,10 @@ impl NcxAgentApp {
             new_skill: NewSkillDraft::default(),
             new_mcp: NewMcpDraft::default(),
             usage_ui: UsageUiState::default(),
+            voice_status: VoiceStatusSnapshot::default(),
+            audio_devices: AudioDeviceList::default(),
+            audio_devices_loaded: false,
+            voice_phrases_input: "hi jarvis, hey jarvis, jarvis".to_owned(),
             toasts: Vec::new(),
         }
     }
@@ -620,6 +631,10 @@ impl NcxAgentApp {
             new_skill: NewSkillDraft::default(),
             new_mcp: NewMcpDraft::default(),
             usage_ui: UsageUiState::default(),
+            voice_status: VoiceStatusSnapshot::default(),
+            audio_devices: AudioDeviceList::default(),
+            audio_devices_loaded: false,
+            voice_phrases_input: "hi jarvis, hey jarvis, jarvis".to_owned(),
             toasts: Vec::new(),
         }
     }
@@ -633,6 +648,12 @@ impl NcxAgentApp {
     pub fn open_settings(&mut self, tab: SettingsTab) {
         self.settings_tab = tab;
         self.show_settings_modal = true;
+        if tab == SettingsTab::Voice {
+            self.voice_phrases_input = self.config.voice.wake_phrases.join(", ");
+            if !self.audio_devices_loaded {
+                self.send(UiCommand::RefreshAudioDevices);
+            }
+        }
     }
 
     pub fn open_right_panel(&mut self, tab: RightPanelTab) {
@@ -883,11 +904,22 @@ impl NcxAgentApp {
                 .swarm_snapshot
                 .as_ref()
                 .is_some_and(|s| s.status.is_active());
-        if self.status_snap.is_streaming || self.routed_model_badge.is_some() || any_panel_loading {
+        let voice_animating = matches!(
+            self.voice_status.state,
+            VoiceState::Listening
+                | VoiceState::Transcribing
+                | VoiceState::Speaking
+                | VoiceState::Enrolling { .. }
+        );
+        if self.status_snap.is_streaming
+            || self.routed_model_badge.is_some()
+            || any_panel_loading
+            || voice_animating
+        {
             if self.status_snap.is_streaming || self.routed_model_badge.is_some() {
                 self.active_turn_started_at.get_or_insert(now);
             }
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(80));
         } else {
             self.active_turn_id = None;
             self.active_turn_started_at = None;
@@ -919,6 +951,7 @@ impl NcxAgentApp {
                 self.has_api_key = has_api_key;
                 self.skills = skills;
                 self.mcp_servers = mcp_servers;
+                self.voice_phrases_input = self.config.voice.wake_phrases.join(", ");
                 self.reset_markdown_cache();
             }
             CoreEvent::ConfigUpdated {
@@ -926,6 +959,9 @@ impl NcxAgentApp {
                 has_api_key,
             } => {
                 self.config = *config;
+                if self.voice_phrases_input.trim().is_empty() {
+                    self.voice_phrases_input = self.config.voice.wake_phrases.join(", ");
+                }
                 if self.applied_theme != self.config.theme {
                     self.applied_theme = self.config.theme;
                     self.palette = apply_theme(ctx, self.config.theme);
@@ -1249,6 +1285,7 @@ impl NcxAgentApp {
                 self.last_turn_memory_pinned = 0;
                 self.last_turn_memory_recalled = 0;
                 self.confirm_wipe_local_data = false;
+                self.voice_status = VoiceStatusSnapshot::default();
             }
             CoreEvent::NavigateToTab(tab) => match tab {
                 "memory" => self.active_tab = ActiveTab::Memory,
@@ -1310,6 +1347,26 @@ impl NcxAgentApp {
             CoreEvent::SwarmUpdated(snap) => {
                 self.swarm_snapshot = Some(*snap);
             }
+            CoreEvent::VoiceStatusUpdated(snap) => {
+                self.voice_status = snap;
+            }
+            CoreEvent::AudioDevicesLoaded(devices) => {
+                self.audio_devices = devices;
+                self.audio_devices_loaded = true;
+            }
+            CoreEvent::VoiceTranscriptReady {
+                text,
+                auto_submitted,
+            } => {
+                if auto_submitted {
+                    self.active_tab = ActiveTab::Chat;
+                    self.auto_scroll_chat = true;
+                } else {
+                    self.active_tab = ActiveTab::Chat;
+                    self.composer_text = text;
+                    self.focus_composer_requested = true;
+                }
+            }
             CoreEvent::Toast { level, message } => {
                 self.push_toast(level, message);
             }
@@ -1366,7 +1423,7 @@ impl eframe::App for NcxAgentApp {
         self.drain_events(ctx);
 
         // Global Antigravity-style keyboard shortcuts
-        let (esc, ctrl_k, ctrl_n, ctrl_comma, ctrl_b, ctrl_l) = ctx.input(|i| {
+        let (esc, ctrl_k, ctrl_n, ctrl_comma, ctrl_b, ctrl_l, ctrl_shift_space) = ctx.input(|i| {
             let cmd = i.modifiers.ctrl || i.modifiers.command;
             (
                 i.key_pressed(egui::Key::Escape),
@@ -1375,6 +1432,7 @@ impl eframe::App for NcxAgentApp {
                 cmd && i.key_pressed(egui::Key::Comma),
                 cmd && i.key_pressed(egui::Key::B),
                 cmd && i.key_pressed(egui::Key::L),
+                cmd && i.modifiers.shift && i.key_pressed(egui::Key::Space),
             )
         });
 
@@ -1389,7 +1447,12 @@ impl eframe::App for NcxAgentApp {
                 self.show_model_picker = false;
             } else if self.editing_turn.is_some() {
                 self.editing_turn = None;
+            } else if self.voice_status.state == VoiceState::Speaking {
+                self.send(UiCommand::StopVoicePlayback);
             }
+        }
+        if ctrl_shift_space {
+            self.send(UiCommand::ToggleLiveVoice);
         }
         if ctrl_k {
             self.show_command_palette = !self.show_command_palette;
