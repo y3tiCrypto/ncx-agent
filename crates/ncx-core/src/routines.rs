@@ -1128,7 +1128,7 @@ pub async fn execute_verified_script(
         .unwrap_or_else(std::env::temp_dir);
 
     let std_cmd = build_script_command(path, args)?;
-    let confinement = ncx_sandbox::ProcessConfinement::new(&cwd);
+    let mut confinement = ncx_sandbox::ProcessConfinement::new(&cwd);
     let mut cmd = TokioCommand::from(std_cmd);
     cmd.current_dir(&cwd)
         .env_clear()
@@ -1210,19 +1210,19 @@ pub async fn execute_verified_script(
     let exit_status = tokio::select! {
         _ = cancel.cancelled() => {
             let _ = child.kill().await;
-            drop(confinement);
+            confinement.terminate_all();
             return Err(NcxError::Cancelled);
         }
         status = tokio::time::timeout(timeout, child.wait()) => {
             match status {
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
-                    drop(confinement);
+                    confinement.terminate_all();
                     return Err(NcxError::Tool(format!("routine script wait error: {e}")));
                 }
                 Err(_) => {
                     let _ = child.kill().await;
-                    drop(confinement);
+                    confinement.terminate_all();
                     return Err(NcxError::Tool(format!(
                         "routine script '{}' timed out after {}s",
                         path.display(),
@@ -1235,7 +1235,7 @@ pub async fn execute_verified_script(
 
     let (stdout_bytes, out_trunc) = out_task.await.unwrap_or_default();
     let (stderr_bytes, err_trunc) = err_task.await.unwrap_or_default();
-    drop(confinement);
+    confinement.terminate_all();
 
     Ok(CommandOutput {
         exit_code: exit_status.code(),
