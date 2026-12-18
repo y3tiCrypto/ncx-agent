@@ -14,6 +14,14 @@
 
 use std::path::Path;
 
+pub mod monitors;
+
+pub use monitors::{
+    CapturedWindow, MonitorInfo, VisibleWindowSnapshot, WindowSnapZone, capture_visible_windows,
+    compute_zone_rect, enumerate_monitors, find_monitor_for_point, position_current_process_window,
+    position_launched_window, snapshot_visible_windows,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxKind {
     WindowsJobObject,

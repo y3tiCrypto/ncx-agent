@@ -49,6 +49,8 @@ pub enum SlashCommand {
     Turbo(Option<bool>),
     /// `/voice [on|off|standby|stop|enroll]` controls Hands-Free Jarvis Voice Mode.
     Voice(Option<String>),
+    /// `/routine [name]` opens Jarvis Routines & Multi-Monitor settings or runs a named routine.
+    Routine(Option<String>),
     /// `/plan <task>` switches to Plan mode and immediately dispatches a structured read-only plan turn.
     PlanTask(String),
     /// `/btw <question>` asks a quick concurrent side question without interrupting the main chat.
@@ -160,6 +162,13 @@ pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
                 Some(SlashCommand::Voice(None))
             } else {
                 Some(SlashCommand::Voice(Some(arg.to_ascii_lowercase())))
+            }
+        }
+        "/routine" | "/routines" => {
+            if arg.is_empty() {
+                Some(SlashCommand::Routine(None))
+            } else {
+                Some(SlashCommand::Routine(Some(arg.to_owned())))
             }
         }
         "/btw" if !arg.is_empty() => Some(SlashCommand::Btw(arg.to_owned())),

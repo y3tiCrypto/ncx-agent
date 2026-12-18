@@ -37,8 +37,14 @@ use crate::ncx::{
     PlatformStatusResponse, ReceiptLookup, ResponseMeta, StatsMetricsResponse, TokenUsage,
     UsageQuery, UsageReport,
 };
+use crate::routines::{
+    CURRENT_ROUTINES_SCHEMA_VERSION, JarvisRoutine, RoutineAction, RoutinesFile, ScriptPinCheck,
+    execute_verified_script, find_routine_by_query, hash_script_file, launch_app_action,
+    launch_url_action, match_voice_routine, position_self_action, sanitize_routines,
+    today_date_string, verify_script_pin,
+};
 use crate::scheduler::{MAX_SCHEDULED_JOBS, ScheduledJob, SchedulesFile};
-use crate::security::{ApprovalDecision, ApprovalRequest};
+use crate::security::{ApprovalDecision, ApprovalRequest, RiskLevel};
 use crate::skills::{
     SkillSummary, create_skill, discover_skills_async, import_skill_from_path, load_skill_body,
     load_skill_raw_async,
@@ -246,6 +252,16 @@ pub enum UiCommand {
     SpeakMessage(String),
     RefreshAudioDevices,
     TestVoiceTts,
+    // Jarvis Startup & Voice Routines + Multi-Monitor Workspaces
+    SaveRoutines(Vec<JarvisRoutine>),
+    RunRoutine(Uuid),
+    RefreshMonitors,
+    CaptureDesktopLayout,
+    PinRoutineScript {
+        routine_id: Uuid,
+        step_index: usize,
+        path: PathBuf,
+    },
     Shutdown,
 }
 
@@ -371,6 +387,13 @@ pub enum CoreEvent {
     VoiceTranscriptReady {
         text: String,
         auto_submitted: bool,
+    },
+    RoutinesLoaded(Vec<JarvisRoutine>),
+    MonitorsLoaded(Vec<ncx_sandbox::MonitorInfo>),
+    DesktopLayoutCaptured(Vec<ncx_sandbox::CapturedWindow>),
+    RoutineExecuted {
+        routine_name: String,
+        summary: String,
     },
     Toast {
         level: ToastLevel,
@@ -606,6 +629,17 @@ enum InternalEvent {
         error: Option<String>,
     },
     VoiceApprovalAlert,
+    VoiceScriptMismatchAlert,
+    RoutineAgentPrompt {
+        prompt: String,
+        speak_response: bool,
+        followup_rearm: bool,
+    },
+    RoutineScriptRePinned {
+        routine_id: Uuid,
+        step_index: usize,
+        new_sha256: String,
+    },
 }
 
 struct BackendActor {
@@ -631,6 +665,7 @@ struct BackendActor {
     checkpoints: Arc<CheckpointStore>,
     queued_prompts: VecDeque<QueuedPrompt>,
     scheduled_jobs: Vec<ScheduledJob>,
+    routines: Vec<JarvisRoutine>,
     active_turn_cancel: Option<CancellationToken>,
     active_swarm: Option<Arc<SwarmControlHandle>>,
     internal_tx: mpsc::Sender<InternalEvent>,
@@ -701,6 +736,7 @@ impl BackendActor {
             checkpoints: Arc::new(CheckpointStore::new()),
             queued_prompts: VecDeque::new(),
             scheduled_jobs: Vec::new(),
+            routines: Vec::new(),
             active_turn_cancel: None,
             active_swarm: None,
             internal_tx,
@@ -1244,6 +1280,59 @@ impl BackendActor {
             }
             InternalEvent::VoiceApprovalAlert => {
                 self.announce_voice_approval_required().await;
+            }
+            InternalEvent::VoiceScriptMismatchAlert => {
+                self.announce_voice_script_mismatch().await;
+            }
+            InternalEvent::RoutineAgentPrompt {
+                prompt,
+                speak_response,
+                followup_rearm,
+            } => {
+                if self.active_turn_cancel.is_some() {
+                    self.enqueue_prompt(prompt).await;
+                } else {
+                    self.voice_followup_rearm = followup_rearm;
+                    self.dispatch_user_prompt_with_options(
+                        prompt,
+                        Vec::new(),
+                        true,
+                        None,
+                        None,
+                        speak_response,
+                    )
+                    .await;
+                }
+            }
+            InternalEvent::RoutineScriptRePinned {
+                routine_id,
+                step_index,
+                new_sha256,
+            } => {
+                let updated_name = if let Some(r) =
+                    self.routines.iter_mut().find(|r| r.id == routine_id)
+                    && let Some(RoutineAction::RunPinnedScript { pinned_sha256, .. }) =
+                        r.actions.get_mut(step_index)
+                {
+                    *pinned_sha256 = new_sha256;
+                    Some(r.name.clone())
+                } else {
+                    None
+                };
+                if let Some(routine_name) = updated_name {
+                    self.save_routines_async().await;
+                    self.bridge
+                        .emit_async(CoreEvent::RoutinesLoaded(self.routines.clone()))
+                        .await;
+                    self.bridge
+                        .emit_async(CoreEvent::Toast {
+                            level: ToastLevel::Info,
+                            message: format!(
+                                "Updated SHA-256 integrity pin for routine `{routine_name}`."
+                            ),
+                        })
+                        .await;
+                }
             }
         }
     }
@@ -2220,6 +2309,7 @@ impl BackendActor {
                 self.config.pinned_conversations.clear();
                 self.config.voice.wake_word_enabled = false;
                 self.wake_templates = WakeTemplatesFile::default();
+                self.routines.clear();
                 self.enrollment_samples.clear();
                 self.cached_wake_greeting = None;
                 self.set_voice_off().await;
@@ -2230,6 +2320,9 @@ impl BackendActor {
                     Ok(Ok(())) => {
                         self.memories.clear();
                         self.refresh_memories().await;
+                        self.bridge
+                            .emit_async(CoreEvent::RoutinesLoaded(Vec::new()))
+                            .await;
                         self.bridge.emit_async(CoreEvent::LocalDataWiped).await;
                         self.bridge
                             .emit_async(CoreEvent::Toast {
@@ -2342,6 +2435,29 @@ impl BackendActor {
             UiCommand::SpeakMessage(text) => self.handle_speak_message(text).await,
             UiCommand::RefreshAudioDevices => self.spawn_refresh_audio_devices(),
             UiCommand::TestVoiceTts => self.handle_test_voice_tts().await,
+            UiCommand::SaveRoutines(mut routines) => {
+                sanitize_routines(&mut routines);
+                self.routines = routines;
+                self.save_routines_async().await;
+                self.bridge
+                    .emit_async(CoreEvent::RoutinesLoaded(self.routines.clone()))
+                    .await;
+            }
+            UiCommand::RunRoutine(id) => {
+                if let Some(routine) = self.routines.iter().find(|r| r.id == id).cloned() {
+                    self.trigger_routine_execution(routine, false, false).await;
+                }
+            }
+            UiCommand::RefreshMonitors => self.spawn_refresh_monitors(),
+            UiCommand::CaptureDesktopLayout => self.spawn_capture_desktop_layout(),
+            UiCommand::PinRoutineScript {
+                routine_id,
+                step_index,
+                path,
+            } => {
+                self.handle_pin_routine_script(routine_id, step_index, path)
+                    .await;
+            }
             UiCommand::Shutdown => {}
         }
     }
@@ -2373,15 +2489,17 @@ impl BackendActor {
             }
             let summaries = sum_opt.unwrap_or_default();
             let wake_templates = storage.load_wake_templates();
-            (cfg, mcp, summaries, wake_templates, quarantined)
+            let routines = storage.load_routines().routines;
+            (cfg, mcp, summaries, wake_templates, routines, quarantined)
         })
         .await;
 
         let mut quarantined_files = Vec::new();
-        if let Ok((cfg, mcp_file, summaries, wake_templates, quarantined)) = loaded {
+        if let Ok((cfg, mcp_file, summaries, wake_templates, routines, quarantined)) = loaded {
             self.config = cfg;
             self.summaries = summaries;
             self.wake_templates = wake_templates;
+            self.routines = routines;
             if self.active_conversation.turns.is_empty() {
                 self.active_conversation.workspace_path = self.config.workspace_path.clone();
             }
@@ -2435,6 +2553,10 @@ impl BackendActor {
                 .emit_async(CoreEvent::ScheduledJobsUpdated(self.scheduled_jobs.clone()))
                 .await;
         }
+        self.bridge
+            .emit_async(CoreEvent::RoutinesLoaded(self.routines.clone()))
+            .await;
+        self.spawn_refresh_monitors();
         self.spawn_refresh_models();
         self.spawn_refresh_workspace_context();
         // Automatically check for updates ONLY on Cloud profiles (zero traffic on On-Prem).
@@ -2453,6 +2575,23 @@ impl BackendActor {
             self.enter_voice_standby().await;
         } else {
             self.emit_voice_status().await;
+        }
+
+        // Execute strictly opt-in Startup Routines (respecting `startup_once_per_day` guard).
+        let today = today_date_string();
+        let due_startup: Vec<JarvisRoutine> = self
+            .routines
+            .iter()
+            .filter(|r| {
+                r.enabled
+                    && r.trigger.run_on_startup
+                    && (!r.trigger.startup_once_per_day
+                        || r.last_run_date.as_deref() != Some(today.as_str()))
+            })
+            .cloned()
+            .collect();
+        for routine in due_startup {
+            self.trigger_routine_execution(routine, false, false).await;
         }
     }
 
@@ -2994,6 +3133,28 @@ impl BackendActor {
                                 ),
                             })
                             .await;
+                }
+            },
+            SlashCommand::Routine(query) => match query {
+                None => {
+                    self.spawn_refresh_monitors();
+                    self.bridge
+                        .emit_async(CoreEvent::NavigateToTab("routines"))
+                        .await;
+                }
+                Some(q) => {
+                    if let Some(found) = find_routine_by_query(&q, &self.routines).cloned() {
+                        self.trigger_routine_execution(found, false, false).await;
+                    } else {
+                        self.bridge
+                            .emit_async(CoreEvent::Toast {
+                                level: ToastLevel::Warning,
+                                message: format!(
+                                    "No Jarvis routine matched `{q}`. Type `/routine` to configure routines."
+                                ),
+                            })
+                            .await;
+                    }
                 }
             },
             SlashCommand::PlanTask(task) => {
@@ -5336,6 +5497,24 @@ impl BackendActor {
                         None => trimmed.to_owned(),
                     };
 
+                // Zero-token deterministic voice routine interception: matches user-enrolled
+                // startup/voice routines (e.g. "open my email", "morning setup") immediately
+                // without burning LLM tokens unless the routine includes an explicit briefing step.
+                if let Some(matched) =
+                    match_voice_routine(&effective_prompt, &self.routines).cloned()
+                {
+                    self.bridge
+                        .emit_async(CoreEvent::VoiceTranscriptReady {
+                            text: effective_prompt,
+                            auto_submitted: true,
+                        })
+                        .await;
+                    self.voice_followup_rearm = !from_ptt;
+                    self.trigger_routine_execution(matched, true, !from_ptt)
+                        .await;
+                    return;
+                }
+
                 self.bridge
                     .emit_async(CoreEvent::VoiceTranscriptReady {
                         text: effective_prompt.clone(),
@@ -5537,6 +5716,512 @@ impl BackendActor {
                 .await
             {
                 playback.enqueue_audio(resp.audio_bytes, out_dev, false);
+            }
+        });
+    }
+
+    async fn announce_voice_script_mismatch(&mut self) {
+        if self.config.voice.chimes_enabled {
+            self.voice_playback.play_chime(
+                ChimeKind::ApprovalAlert,
+                self.config.voice.output_device_name.clone(),
+                false,
+            );
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let req = crate::ncx::AudioSpeechRequest {
+            model: self.config.voice.tts_model.clone(),
+            input: "Script integrity mismatch detected. Please review on screen before I run it."
+                .to_owned(),
+            voice: self.config.voice.tts_voice.clone(),
+            response_format: Some("wav".to_owned()),
+            speed: Some(self.config.voice.tts_speed),
+        };
+        let privacy = self.config.inference.privacy_shield;
+        let out_dev = self.config.voice.output_device_name.clone();
+        let playback = Arc::clone(&self.voice_playback);
+        let cancel = self.root_cancel.child_token();
+        self.tracker.spawn(async move {
+            let req_id = format!("ncx-tts-mismatch-{}", Uuid::new_v4());
+            if let Ok(resp) = client
+                .synthesize_speech(&req, privacy, &req_id, &cancel)
+                .await
+            {
+                playback.enqueue_audio(resp.audio_bytes, out_dev, false);
+            }
+        });
+    }
+
+    async fn save_routines_async(&self) {
+        let storage = self.storage.clone();
+        let file = RoutinesFile {
+            schema_version: CURRENT_ROUTINES_SCHEMA_VERSION,
+            routines: self.routines.clone(),
+        };
+        let _ = tokio::task::spawn_blocking(move || storage.save_routines(&file)).await;
+    }
+
+    fn spawn_refresh_monitors(&self) {
+        let bridge = Arc::clone(&self.bridge);
+        self.tracker.spawn(async move {
+            let monitors = tokio::task::spawn_blocking(ncx_sandbox::enumerate_monitors)
+                .await
+                .unwrap_or_default();
+            bridge.emit_async(CoreEvent::MonitorsLoaded(monitors)).await;
+        });
+    }
+
+    fn spawn_capture_desktop_layout(&self) {
+        let bridge = Arc::clone(&self.bridge);
+        self.tracker.spawn(async move {
+            let (monitors, windows) = tokio::task::spawn_blocking(|| {
+                (
+                    ncx_sandbox::enumerate_monitors(),
+                    ncx_sandbox::capture_visible_windows(),
+                )
+            })
+            .await
+            .unwrap_or_default();
+            bridge.emit_async(CoreEvent::MonitorsLoaded(monitors)).await;
+            bridge
+                .emit_async(CoreEvent::DesktopLayoutCaptured(windows))
+                .await;
+        });
+    }
+
+    async fn handle_pin_routine_script(
+        &mut self,
+        routine_id: Uuid,
+        step_index: usize,
+        path: PathBuf,
+    ) {
+        let path_c = path.clone();
+        let hashed = tokio::task::spawn_blocking(move || hash_script_file(&path_c)).await;
+        match hashed {
+            Ok(Ok(digest)) => {
+                if let Some(routine) = self.routines.iter_mut().find(|r| r.id == routine_id)
+                    && let Some(RoutineAction::RunPinnedScript {
+                        path: step_path,
+                        pinned_sha256,
+                        ..
+                    }) = routine.actions.get_mut(step_index)
+                {
+                    *step_path = path.clone();
+                    *pinned_sha256 = digest.clone();
+                    self.save_routines_async().await;
+                    self.bridge
+                        .emit_async(CoreEvent::RoutinesLoaded(self.routines.clone()))
+                        .await;
+                    self.bridge
+                        .emit_async(CoreEvent::Toast {
+                            level: ToastLevel::Success,
+                            message: format!(
+                                "Pinned SHA-256 ({}…) for `{}`.",
+                                &digest[..12],
+                                path.file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("script")
+                            ),
+                        })
+                        .await;
+                }
+            }
+            Ok(Err(e)) => {
+                self.bridge
+                    .emit_async(CoreEvent::Toast {
+                        level: ToastLevel::Error,
+                        message: format!("Could not hash script: {e}"),
+                    })
+                    .await;
+            }
+            Err(e) => {
+                self.bridge
+                    .emit_async(CoreEvent::Toast {
+                        level: ToastLevel::Error,
+                        message: format!("Script hashing task failed: {e}"),
+                    })
+                    .await;
+            }
+        }
+    }
+
+    async fn trigger_routine_execution(
+        &mut self,
+        routine: JarvisRoutine,
+        from_voice: bool,
+        followup_rearm: bool,
+    ) {
+        let today = today_date_string();
+        let now_utc = jiff::Timestamp::now().to_string();
+        if let Some(existing) = self.routines.iter_mut().find(|r| r.id == routine.id) {
+            existing.last_run_date = Some(today);
+            existing.last_run_utc = Some(now_utc);
+        }
+        self.save_routines_async().await;
+        self.bridge
+            .emit_async(CoreEvent::RoutinesLoaded(self.routines.clone()))
+            .await;
+
+        let has_agent_prompt = routine
+            .actions
+            .iter()
+            .any(|a| matches!(a, RoutineAction::RunAgentPrompt { .. }));
+
+        // Speak instant acknowledgment when triggered by voice (or when voice replies are active).
+        let should_speak_ack = from_voice
+            || self.config.voice.always_speak_replies
+            || self.config.voice.wake_word_enabled;
+        let mut started_ack_tts = false;
+        if should_speak_ack
+            && let Some(ack) = routine.spoken_ack.as_ref().filter(|s| !s.trim().is_empty())
+            && self.client.is_some()
+        {
+            self.voice_followup_rearm = followup_rearm && !has_agent_prompt;
+            self.handle_speak_message(ack.clone()).await;
+            started_ack_tts = true;
+        }
+        if from_voice && !started_ack_tts && !has_agent_prompt {
+            self.finish_voice_speaking_or_rearm().await;
+        }
+
+        let bridge = Arc::clone(&self.bridge);
+        let approvals = Arc::clone(&self.approvals);
+        let internal_tx = self.internal_tx.clone();
+        let cancel = self.root_cancel.child_token();
+        let logs_dir = self.storage.logs_dir();
+
+        self.tracker.spawn(async move {
+            let mut results: Vec<String> = Vec::new();
+            let mut had_error = false;
+            let mut trailing_prompts: Vec<(String, bool)> = Vec::new();
+
+            for (step_index, action) in routine.actions.into_iter().enumerate() {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                match action {
+                    RoutineAction::OpenUrl {
+                        url,
+                        browser,
+                        new_window,
+                        monitor_index,
+                        zone,
+                    } => {
+                        let res = tokio::task::spawn_blocking(move || {
+                            launch_url_action(&url, browser, new_window, monitor_index, zone)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(note)) => results.push(note),
+                            Ok(Err(e)) => {
+                                had_error = true;
+                                results.push(format!("URL error: {e}"));
+                            }
+                            Err(e) => {
+                                had_error = true;
+                                results.push(format!("URL task failed: {e}"));
+                            }
+                        }
+                    }
+                    RoutineAction::LaunchApp {
+                        executable,
+                        args,
+                        working_dir,
+                        monitor_index,
+                        zone,
+                    } => {
+                        let res = tokio::task::spawn_blocking(move || {
+                            launch_app_action(
+                                &executable,
+                                &args,
+                                working_dir.as_deref(),
+                                monitor_index,
+                                zone,
+                            )
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(note)) => results.push(note),
+                            Ok(Err(e)) => {
+                                had_error = true;
+                                results.push(format!("App error: {e}"));
+                            }
+                            Err(e) => {
+                                had_error = true;
+                                results.push(format!("App task failed: {e}"));
+                            }
+                        }
+                    }
+                    RoutineAction::PositionSelf {
+                        monitor_index,
+                        zone,
+                    } => {
+                        let res = tokio::task::spawn_blocking(move || {
+                            position_self_action(monitor_index, zone)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(note)) => results.push(note),
+                            Ok(Err(e)) => {
+                                had_error = true;
+                                results.push(format!("Window position error: {e}"));
+                            }
+                            Err(e) => {
+                                had_error = true;
+                                results.push(format!("Window position task failed: {e}"));
+                            }
+                        }
+                    }
+                    RoutineAction::DelayMs { ms } => {
+                        let dur = Duration::from_millis(ms.clamp(100, 15_000));
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(dur) => {}
+                        }
+                    }
+                    RoutineAction::RunPinnedScript {
+                        path,
+                        args,
+                        pinned_sha256,
+                        working_dir,
+                        timeout_secs,
+                    } => {
+                        let path_check = path.clone();
+                        let expected_check = pinned_sha256.clone();
+                        let check = tokio::task::spawn_blocking(move || {
+                            verify_script_pin(&path_check, &expected_check)
+                        })
+                        .await
+                        .unwrap_or_else(|e| ScriptPinCheck::Unreadable(e.to_string()));
+
+                        let approved_to_run = match check {
+                            ScriptPinCheck::Matches => true,
+                            ScriptPinCheck::Missing => {
+                                had_error = true;
+                                results.push(format!(
+                                    "Script not found: '{}'",
+                                    path.display()
+                                ));
+                                false
+                            }
+                            ScriptPinCheck::Unreadable(err) => {
+                                had_error = true;
+                                results.push(format!(
+                                    "Script unreadable '{}': {err}",
+                                    path.display()
+                                ));
+                                false
+                            }
+                            ScriptPinCheck::Mismatch {
+                                expected_sha256,
+                                actual_sha256,
+                                preview,
+                            } => {
+                                let req = ApprovalRequest {
+                                    id: Uuid::new_v4(),
+                                    tool_name: "routine_script".to_owned(),
+                                    source_label: format!("Jarvis Routine: {}", routine.name),
+                                    summary: format!(
+                                        "Script integrity mismatch: '{}'",
+                                        path.display()
+                                    ),
+                                    risk: RiskLevel::HighRisk,
+                                    warnings: vec![
+                                        format!("Expected SHA-256: {expected_sha256}"),
+                                        format!("Current  SHA-256: {actual_sha256}"),
+                                        "This script changed on disk outside NCX-Agent. Click 'Approve Once' to run once, or 'Allow for Session' to run AND update the SHA-256 pin.".to_owned(),
+                                    ],
+                                    preview,
+                                    is_diff: false,
+                                };
+                                let Ok(rx) = approvals.register(req.id) else {
+                                    had_error = true;
+                                    results.push(format!(
+                                        "Blocked modified script '{}' (approval broker unavailable)",
+                                        path.display()
+                                    ));
+                                    continue;
+                                };
+                                bridge.emit_async(CoreEvent::ApprovalRequired(req)).await;
+                                let _ = internal_tx
+                                    .send(InternalEvent::VoiceScriptMismatchAlert)
+                                    .await;
+                                let decision = tokio::select! {
+                                    _ = cancel.cancelled() => ApprovalDecision::Reject("cancelled".to_owned()),
+                                    res = rx => res.unwrap_or_else(|_| ApprovalDecision::Reject("closed".to_owned())),
+                                };
+                                match decision {
+                                    ApprovalDecision::ApproveOnce => true,
+                                    ApprovalDecision::ApproveSession => {
+                                        let _ = internal_tx
+                                            .send(InternalEvent::RoutineScriptRePinned {
+                                                routine_id: routine.id,
+                                                step_index,
+                                                new_sha256: actual_sha256,
+                                            })
+                                            .await;
+                                        true
+                                    }
+                                    ApprovalDecision::Reject(_) => {
+                                        had_error = true;
+                                        results.push(format!(
+                                            "Blocked modified script '{}' (rejected by user)",
+                                            path.display()
+                                        ));
+                                        false
+                                    }
+                                }
+                            }
+                            ScriptPinCheck::Unpinned {
+                                actual_sha256,
+                                preview,
+                            } => {
+                                let req = ApprovalRequest {
+                                    id: Uuid::new_v4(),
+                                    tool_name: "routine_script".to_owned(),
+                                    source_label: format!("Jarvis Routine: {}", routine.name),
+                                    summary: format!(
+                                        "Unpinned routine script: '{}'",
+                                        path.display()
+                                    ),
+                                    risk: RiskLevel::HighRisk,
+                                    warnings: vec![
+                                        format!("Current SHA-256: {actual_sha256}"),
+                                        "This script has no pinned SHA-256 hash yet. Click 'Allow for Session' to run AND pin this SHA-256 hash.".to_owned(),
+                                    ],
+                                    preview,
+                                    is_diff: false,
+                                };
+                                let Ok(rx) = approvals.register(req.id) else {
+                                    had_error = true;
+                                    results.push(format!(
+                                        "Blocked unpinned script '{}' (approval broker unavailable)",
+                                        path.display()
+                                    ));
+                                    continue;
+                                };
+                                bridge.emit_async(CoreEvent::ApprovalRequired(req)).await;
+                                let _ = internal_tx
+                                    .send(InternalEvent::VoiceScriptMismatchAlert)
+                                    .await;
+                                let decision = tokio::select! {
+                                    _ = cancel.cancelled() => ApprovalDecision::Reject("cancelled".to_owned()),
+                                    res = rx => res.unwrap_or_else(|_| ApprovalDecision::Reject("closed".to_owned())),
+                                };
+                                match decision {
+                                    ApprovalDecision::ApproveOnce => true,
+                                    ApprovalDecision::ApproveSession => {
+                                        let _ = internal_tx
+                                            .send(InternalEvent::RoutineScriptRePinned {
+                                                routine_id: routine.id,
+                                                step_index,
+                                                new_sha256: actual_sha256,
+                                            })
+                                            .await;
+                                        true
+                                    }
+                                    ApprovalDecision::Reject(_) => {
+                                        had_error = true;
+                                        results.push(format!(
+                                            "Blocked unpinned script '{}' (rejected by user)",
+                                            path.display()
+                                        ));
+                                        false
+                                    }
+                                }
+                            }
+                        };
+
+                        if approved_to_run {
+                            match execute_verified_script(
+                                &path,
+                                &args,
+                                working_dir.as_deref(),
+                                timeout_secs,
+                                &cancel,
+                            )
+                            .await
+                            {
+                                Ok(out) => {
+                                    let name = path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("script");
+                                    let code = out.exit_code.unwrap_or(-1);
+                                    if code == 0 {
+                                        results.push(format!(
+                                            "Ran `{name}` (exit 0, {} ms)",
+                                            out.duration_ms
+                                        ));
+                                    } else {
+                                        had_error = true;
+                                        results.push(format!(
+                                            "Script `{name}` exited with code {code}"
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    had_error = true;
+                                    results.push(format!("Script error: {e}"));
+                                }
+                            }
+                        }
+                    }
+                    RoutineAction::RunAgentPrompt {
+                        prompt,
+                        speak_response,
+                    } => {
+                        let trimmed = prompt.trim().to_owned();
+                        if !trimmed.is_empty() {
+                            trailing_prompts.push((trimmed, speak_response));
+                        }
+                    }
+                }
+            }
+
+            let summary = if results.is_empty() {
+                if trailing_prompts.is_empty() {
+                    "No actions configured.".to_owned()
+                } else {
+                    "Dispatching spoken NCX briefing.".to_owned()
+                }
+            } else {
+                results.join(" · ")
+            };
+
+            append_rotating_log(
+                &logs_dir,
+                if had_error { "WARN" } else { "INFO" },
+                &format!("Routine `{}` finished: {summary}", routine.name),
+            );
+
+            bridge
+                .emit_async(CoreEvent::RoutineExecuted {
+                    routine_name: routine.name.clone(),
+                    summary: summary.clone(),
+                })
+                .await;
+            bridge
+                .emit_async(CoreEvent::Toast {
+                    level: if had_error {
+                        ToastLevel::Warning
+                    } else {
+                        ToastLevel::Success
+                    },
+                    message: format!("Routine `{}`: {summary}", routine.name),
+                })
+                .await;
+
+            for (prompt, speak_response) in trailing_prompts {
+                let _ = internal_tx
+                    .send(InternalEvent::RoutineAgentPrompt {
+                        prompt,
+                        speak_response,
+                        followup_rearm,
+                    })
+                    .await;
             }
         });
     }

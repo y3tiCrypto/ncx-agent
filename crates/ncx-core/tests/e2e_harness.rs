@@ -2520,3 +2520,238 @@ async fn e2e_jarvis_voice_local_wake_stt_mcp_and_pipelined_tts() {
     api_server.abort();
     let _ = std::fs::remove_dir_all(tmp_dir);
 }
+
+#[test]
+fn e2e_voice_routine_executes_zero_token_and_blocks_tampered_script() {
+    use ncx_core::{
+        CoreEvent, JarvisRoutine, NcxRuntime, RiskLevel, RoutineAction, RoutineTrigger, UiCommand,
+        hash_script_file, match_voice_routine,
+    };
+    use std::time::{Duration, Instant};
+
+    let tmp_dir = std::env::temp_dir().join(format!("ncx_e2e_routine_{}", Uuid::new_v4()));
+    let storage_dir = tmp_dir.join("storage");
+    fs::create_dir_all(&storage_dir).unwrap();
+
+    let marker_path = tmp_dir.join("marker.txt");
+    #[cfg(target_os = "windows")]
+    let (script_path, script_v1, script_v2) = (
+        tmp_dir.join("morning.bat"),
+        "@echo off\r\necho ok_v1>\"%~1\"\r\n",
+        "@echo off\r\necho ok_v2>\"%~1\"\r\n",
+    );
+    #[cfg(not(target_os = "windows"))]
+    let (script_path, script_v1, script_v2) = (
+        tmp_dir.join("morning.sh"),
+        "#!/usr/bin/env bash\necho ok_v1 > \"$1\"\n",
+        "#!/usr/bin/env bash\necho ok_v2 > \"$1\"\n",
+    );
+
+    fs::write(&script_path, script_v1).unwrap();
+    let pinned_v1 = hash_script_file(&script_path).unwrap();
+
+    let routine = JarvisRoutine {
+        id: Uuid::new_v4(),
+        name: "Morning Script".to_owned(),
+        enabled: true,
+        trigger: RoutineTrigger {
+            voice_phrases: vec!["run my morning script".to_owned()],
+            run_on_startup: false,
+            startup_once_per_day: true,
+        },
+        spoken_ack: None,
+        actions: vec![RoutineAction::RunPinnedScript {
+            path: script_path.clone(),
+            args: vec![marker_path.to_string_lossy().into_owned()],
+            pinned_sha256: pinned_v1.clone(),
+            working_dir: Some(tmp_dir.clone()),
+            timeout_secs: 30,
+        }],
+        last_run_date: None,
+        last_run_utc: None,
+    };
+
+    // 1. Voice matcher matches polite phrasing with 0 LLM tokens and ignores normal chat.
+    assert_eq!(
+        match_voice_routine(
+            "Hey Jarvis, please run my morning script",
+            std::slice::from_ref(&routine)
+        )
+        .map(|r| r.id),
+        Some(routine.id)
+    );
+    assert!(
+        match_voice_routine(
+            "Why did my morning script fail yesterday?",
+            std::slice::from_ref(&routine)
+        )
+        .is_none()
+    );
+
+    // 2. Boot a real NcxRuntime with NO API key configured (proves zero LLM/network requirement).
+    let storage = AppStorage::at_dir(storage_dir).unwrap();
+    let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::new());
+    let mut rt = NcxRuntime::start(storage, vault, Arc::new(|| {})).unwrap();
+
+    let drain_until =
+        |rt: &mut NcxRuntime, timeout: Duration, mut pred: Box<dyn FnMut(&CoreEvent) -> bool>| {
+            let deadline = Instant::now() + timeout;
+            let mut events = Vec::new();
+            while Instant::now() < deadline {
+                while let Some(ev) = rt.try_recv_event() {
+                    let done = pred(&ev);
+                    events.push(ev);
+                    if done {
+                        return (true, events);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            (false, events)
+        };
+
+    let (init_ok, _) = drain_until(
+        &mut rt,
+        Duration::from_secs(4),
+        Box::new(|ev| matches!(ev, CoreEvent::Initialized { .. })),
+    );
+    assert!(init_ok, "NcxRuntime should initialize");
+
+    // 3. Save routine and execute while SHA-256 matches -> runs cleanly with ZERO approval prompts.
+    assert!(rt.send(UiCommand::SaveRoutines(vec![routine.clone()])));
+    let (saved_ok, _) = drain_until(
+        &mut rt,
+        Duration::from_secs(3),
+        Box::new(|ev| matches!(ev, CoreEvent::RoutinesLoaded(list) if list.len() == 1)),
+    );
+    assert!(saved_ok, "routines should save cleanly");
+
+    assert!(rt.send(UiCommand::RunRoutine(routine.id)));
+    let (ran_ok, run1_events) = drain_until(
+        &mut rt,
+        Duration::from_secs(6),
+        Box::new(|ev| matches!(ev, CoreEvent::RoutineExecuted { .. })),
+    );
+    assert!(ran_ok, "pinned routine should execute cleanly");
+    assert!(
+        !run1_events
+            .iter()
+            .any(|ev| matches!(ev, CoreEvent::ApprovalRequired(_))),
+        "unmodified SHA-256 pinned script must run without interrupting with an approval prompt"
+    );
+    let marker_v1 = fs::read_to_string(&marker_path).unwrap_or_default();
+    assert!(
+        marker_v1.contains("ok_v1"),
+        "expected pinned script to write ok_v1, got `{marker_v1}`"
+    );
+
+    // 4. Tamper with script outside NCX-Agent -> MUST pause with HighRisk ApprovalRequired!
+    fs::write(&script_path, script_v2).unwrap();
+    let expected_v2_hash = hash_script_file(&script_path).unwrap();
+    assert_ne!(pinned_v1, expected_v2_hash);
+
+    assert!(rt.send(UiCommand::RunRoutine(routine.id)));
+    let mut approval_id = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some(ev) = rt.try_recv_event()
+            && let CoreEvent::ApprovalRequired(req) = ev
+        {
+            assert_eq!(req.risk, RiskLevel::HighRisk);
+            assert!(
+                req.summary.contains("integrity mismatch"),
+                "unexpected approval summary: {}",
+                req.summary
+            );
+            approval_id = Some(req.id);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let req_id = approval_id.expect("modified script MUST raise a HighRisk approval request");
+
+    // Verify script has NOT executed while paused on approval.
+    assert!(
+        fs::read_to_string(&marker_path)
+            .unwrap_or_default()
+            .contains("ok_v1")
+    );
+
+    // Reject -> routine finishes cleanly and blocks execution.
+    assert!(rt.send(UiCommand::ResolveApproval {
+        request_id: req_id,
+        decision: ApprovalDecision::Reject("suspicious change".to_owned()),
+    }));
+    let (blocked_ok, blocked_events) = drain_until(
+        &mut rt,
+        Duration::from_secs(5),
+        Box::new(|ev| matches!(ev, CoreEvent::RoutineExecuted { .. })),
+    );
+    assert!(blocked_ok);
+    assert!(blocked_events.iter().any(|ev| matches!(
+        ev,
+        CoreEvent::RoutineExecuted { summary, .. } if summary.contains("Blocked modified script")
+    )));
+    assert!(
+        fs::read_to_string(&marker_path)
+            .unwrap_or_default()
+            .contains("ok_v1"),
+        "rejected modified script must never execute"
+    );
+
+    // 5. Run again and click Allow for Session -> executes ok_v2 AND updates the SHA-256 pin!
+    assert!(rt.send(UiCommand::RunRoutine(routine.id)));
+    let mut approval_id2 = None;
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline2 {
+        if let Some(ev) = rt.try_recv_event()
+            && let CoreEvent::ApprovalRequired(req) = ev
+        {
+            approval_id2 = Some(req.id);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let req_id2 = approval_id2.expect("expected second approval request before re-pin");
+    assert!(rt.send(UiCommand::ResolveApproval {
+        request_id: req_id2,
+        decision: ApprovalDecision::ApproveSession,
+    }));
+
+    let mut repinned = false;
+    let mut executed = false;
+    let deadline3 = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline3 && !(repinned && executed) {
+        while let Some(ev) = rt.try_recv_event() {
+            match ev {
+                CoreEvent::RoutinesLoaded(list) => {
+                    if let Some(r) = list.iter().find(|r| r.id == routine.id)
+                        && let Some(RoutineAction::RunPinnedScript { pinned_sha256, .. }) =
+                            r.actions.first()
+                        && pinned_sha256 == &expected_v2_hash
+                    {
+                        repinned = true;
+                    }
+                }
+                CoreEvent::RoutineExecuted { .. } => {
+                    executed = true;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(executed, "approved modified script should execute");
+    assert!(
+        repinned,
+        "ApproveSession on modified script should re-pin the new SHA-256 hash"
+    );
+    assert!(
+        fs::read_to_string(&marker_path)
+            .unwrap_or_default()
+            .contains("ok_v2")
+    );
+
+    rt.shutdown();
+    let _ = fs::remove_dir_all(tmp_dir);
+}

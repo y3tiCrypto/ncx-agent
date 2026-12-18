@@ -11,6 +11,7 @@ pub mod error;
 pub mod mcp;
 pub mod memory;
 pub mod ncx;
+pub mod routines;
 pub mod runtime;
 pub mod scheduler;
 pub mod security;
@@ -69,7 +70,19 @@ pub use ncx::{
     select_fallback_image_model, sort_models,
 };
 pub use ncx_sandbox::{
-    SandboxKind, SandboxStatus, SingleInstanceGuard, SingleInstanceOutcome, active_sandbox_status,
+    CapturedWindow, MonitorInfo, SandboxKind, SandboxStatus, SingleInstanceGuard,
+    SingleInstanceOutcome, WindowSnapZone, active_sandbox_status, capture_visible_windows,
+    enumerate_monitors,
+};
+pub use routines::{
+    BrowserTarget, CURRENT_ROUTINES_SCHEMA_VERSION, JarvisRoutine, MAX_ACTIONS_PER_ROUTINE,
+    MAX_ROUTINES, RoutineAction, RoutineTrigger, RoutinesFile, ScriptPinCheck, WindowZone,
+    blank_routine, build_routine_from_captured_windows, execute_verified_script,
+    find_routine_by_query, hash_script_file, launch_app_action, launch_url_action,
+    match_voice_routine, normalize_routine_phrase, position_self_action,
+    preset_morning_workstation_routine, preset_open_email_routine, read_script_preview,
+    resolve_browser_executable, sanitize_routines, today_date_string, validate_routine_url,
+    verify_script_pin,
 };
 
 /// Acquires NCX-Agent's OS-level single-instance lock for the current user session.
