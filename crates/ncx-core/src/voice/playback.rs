@@ -211,6 +211,174 @@ fn ensure_output<'a>(
         .ok_or_else(|| "Audio output sink unavailable".to_owned())
 }
 
+/// Pure-Rust tolerant RIFF/WAVE PCM decoder (`#![forbid(unsafe_code)]`).
+///
+/// Streaming neural TTS servers frequently emit WAV headers with placeholder streaming sizes
+/// (`0xFFFFFFFF` / `0`) or malformed `LIST`/`INFO` metadata subchunks that cause strict demuxers
+/// (`symphonia-format-riff`) to fail with `riff: chunk length exceeds parent (list) chunk length`.
+/// This decoder cleanly extracts `fmt ` + `data` PCM/IEEE-float samples regardless of metadata
+/// chunk quirks, falling back to `rodio::Decoder` for MP3 or compressed audio formats.
+pub fn decode_wav_tolerant(bytes: &[u8]) -> Option<rodio::buffer::SamplesBuffer> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+
+    let mut audio_format: Option<u16> = None;
+    let mut channels: Option<u16> = None;
+    let mut sample_rate: Option<u32> = None;
+    let mut bits_per_sample: Option<u16> = None;
+    let mut data_slice: Option<&[u8]> = None;
+
+    let mut offset = 12usize;
+    while offset + 8 <= bytes.len() {
+        let fourcc = &bytes[offset..offset + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let payload_start = offset + 8;
+
+        if fourcc == b"fmt " {
+            if chunk_size >= 16 && payload_start + 16 <= bytes.len() {
+                let mut fmt = u16::from_le_bytes([bytes[payload_start], bytes[payload_start + 1]]);
+                let ch = u16::from_le_bytes([bytes[payload_start + 2], bytes[payload_start + 3]]);
+                let rate = u32::from_le_bytes([
+                    bytes[payload_start + 4],
+                    bytes[payload_start + 5],
+                    bytes[payload_start + 6],
+                    bytes[payload_start + 7],
+                ]);
+                let bps =
+                    u16::from_le_bytes([bytes[payload_start + 14], bytes[payload_start + 15]]);
+                // WAVE_FORMAT_EXTENSIBLE (0xFFFE): read real SubFormat tag at payload offset 24.
+                if fmt == 0xFFFE && chunk_size >= 40 && payload_start + 26 <= bytes.len() {
+                    fmt =
+                        u16::from_le_bytes([bytes[payload_start + 24], bytes[payload_start + 25]]);
+                }
+                audio_format = Some(fmt);
+                channels = Some(ch);
+                sample_rate = Some(rate);
+                bits_per_sample = Some(bps);
+            }
+        } else if fourcc == b"data" {
+            let end = if chunk_size == 0
+                || chunk_size >= 0x7FFF_0000
+                || payload_start.saturating_add(chunk_size) > bytes.len()
+            {
+                bytes.len()
+            } else {
+                payload_start + chunk_size
+            };
+            data_slice = Some(&bytes[payload_start..end]);
+            break;
+        }
+
+        // Advance past this chunk (padded to even byte boundary). If a corrupt/streaming chunk
+        // declares an out-of-bounds size (e.g. malformed LIST chunk), break to fallback scan.
+        let padded = chunk_size.saturating_add(chunk_size & 1);
+        let Some(next) = payload_start.checked_add(padded) else {
+            break;
+        };
+        if next > bytes.len() || next <= offset {
+            break;
+        }
+        offset = next;
+    }
+
+    // Fallback: if a corrupt LIST/metadata chunk broke sequential walking before `data`,
+    // scan forward after `fmt ` for the `data` subchunk header directly.
+    if data_slice.is_none() && audio_format.is_some() {
+        let search_start = 12usize.min(bytes.len());
+        if let Some(rel) = bytes[search_start..].windows(4).position(|w| w == b"data") {
+            let pos = search_start + rel;
+            if pos + 8 <= bytes.len() {
+                let declared = u32::from_le_bytes([
+                    bytes[pos + 4],
+                    bytes[pos + 5],
+                    bytes[pos + 6],
+                    bytes[pos + 7],
+                ]) as usize;
+                let start = pos + 8;
+                let end = if declared == 0
+                    || declared >= 0x7FFF_0000
+                    || start.saturating_add(declared) > bytes.len()
+                {
+                    bytes.len()
+                } else {
+                    start + declared
+                };
+                data_slice = Some(&bytes[start..end]);
+            }
+        }
+    }
+
+    let fmt = audio_format?;
+    let ch = channels?;
+    let rate = sample_rate?;
+    let bps = bits_per_sample?;
+    let pcm = data_slice?;
+
+    if !(1..=8).contains(&ch) || !(8_000..=192_000).contains(&rate) || pcm.is_empty() {
+        return None;
+    }
+
+    let samples: Vec<f32> = match (fmt, bps) {
+        // Uncompressed 16-bit signed little-endian PCM (most neural TTS engines)
+        (1, 16) => pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f32::from(i16::from_le_bytes(c)) / 32768.0)
+            .collect(),
+        // Uncompressed 8-bit unsigned PCM
+        (1, 8) => pcm
+            .iter()
+            .map(|&b| (f32::from(b) - 128.0) / 128.0)
+            .collect(),
+        // Uncompressed 24-bit signed little-endian PCM
+        (1, 24) => pcm
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&c| {
+                let sign = if c[2] & 0x80 != 0 { 0xFF } else { 0x00 };
+                let val = i32::from_le_bytes([c[0], c[1], c[2], sign]);
+                (val as f32 / 8_388_608.0).clamp(-1.0, 1.0)
+            })
+            .collect(),
+        // Uncompressed 32-bit signed little-endian PCM
+        (1, 32) => pcm
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| {
+                let val = i32::from_le_bytes(c);
+                (val as f64 / 2_147_483_648.0) as f32
+            })
+            .collect(),
+        // IEEE 754 32-bit float PCM
+        (3, 32) => pcm
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c).clamp(-1.0, 1.0))
+            .collect(),
+        _ => return None,
+    };
+
+    if samples.is_empty() {
+        return None;
+    }
+
+    Some(rodio::buffer::SamplesBuffer::new(
+        NonZero::new(ch)?,
+        NonZero::new(rate)?,
+        samples,
+    ))
+}
+
 fn playback_worker_loop(
     cmd_rx: mpsc::Receiver<PlaybackCommand>,
     event_tx: tokio_mpsc::Sender<PlaybackEvent>,
@@ -241,28 +409,38 @@ fn playback_worker_loop(
                     output_device,
                     notify_drain,
                 } => match ensure_output(&mut output, output_device.as_deref()) {
-                    Ok(active) => match rodio::Decoder::new(Cursor::new(bytes)) {
-                        Ok(source) => {
-                            active.player.append(source);
+                    Ok(active) => {
+                        if let Some(wav_source) = decode_wav_tolerant(&bytes) {
+                            active.player.append(wav_source);
                             active.player.play();
                             tracking_active = true;
                             notify_drain_pending |= notify_drain;
                             is_playing.store(true, Ordering::Release);
-                        }
-                        Err(err) => {
-                            let _ = event_tx.try_send(PlaybackEvent::Error(format!(
-                                "Failed to decode NCX TTS audio: {err}"
-                            )));
-                            if active.player.empty() {
-                                tracking_active = false;
-                                is_playing.store(false, Ordering::Release);
-                                if notify_drain || notify_drain_pending {
-                                    notify_drain_pending = false;
-                                    let _ = event_tx.try_send(PlaybackEvent::Drained);
+                        } else {
+                            match rodio::Decoder::new(Cursor::new(bytes)) {
+                                Ok(source) => {
+                                    active.player.append(source);
+                                    active.player.play();
+                                    tracking_active = true;
+                                    notify_drain_pending |= notify_drain;
+                                    is_playing.store(true, Ordering::Release);
+                                }
+                                Err(err) => {
+                                    let _ = event_tx.try_send(PlaybackEvent::Error(format!(
+                                        "Failed to decode NCX TTS audio: {err}"
+                                    )));
+                                    if active.player.empty() {
+                                        tracking_active = false;
+                                        is_playing.store(false, Ordering::Release);
+                                        if notify_drain || notify_drain_pending {
+                                            notify_drain_pending = false;
+                                            let _ = event_tx.try_send(PlaybackEvent::Drained);
+                                        }
+                                    }
                                 }
                             }
                         }
-                    },
+                    }
                     Err(err) => {
                         tracking_active = false;
                         is_playing.store(false, Ordering::Release);
@@ -344,5 +522,53 @@ mod tests {
             assert!(samples.len() > 2_000);
             assert!(samples.iter().all(|s| s.is_finite() && s.abs() <= 0.5));
         }
+    }
+
+    #[test]
+    fn decodes_streaming_wav_with_malformed_list_chunk_and_placeholder_sizes() {
+        use rodio::Source;
+
+        // Reproduce streaming TTS WAV quirk that fails strict symphonia-format-riff with
+        // `riff: chunk length exceeds parent (list) chunk length`.
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // streaming placeholder RIFF size
+        wav.extend_from_slice(b"WAVE");
+
+        // Standard 24 kHz mono 16-bit PCM fmt chunk
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&24_000u32.to_le_bytes()); // 24 kHz
+        wav.extend_from_slice(&(24_000u32 * 2).to_le_bytes()); // byte rate
+        wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+
+        // Malformed LIST chunk (declared size 16, inner ISFT subchunk claims 999 bytes!)
+        wav.extend_from_slice(b"LIST");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(b"INFO");
+        wav.extend_from_slice(b"ISFT");
+        wav.extend_from_slice(&999u32.to_le_bytes()); // exceeds parent LIST chunk!
+        wav.extend_from_slice(b"Lavf");
+
+        // Streaming data chunk with 0xFFFFFFFF placeholder length + 160 PCM16 samples
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        for i in 0..160i16 {
+            wav.extend_from_slice(&(i * 100).to_le_bytes());
+        }
+
+        // Strict rodio/symphonia decoder rejects this WAV header; our tolerant decoder handles it!
+        assert!(rodio::Decoder::new(Cursor::new(wav.clone())).is_err());
+
+        let decoded = decode_wav_tolerant(&wav)
+            .expect("tolerant WAV decoder must recover streaming PCM despite malformed LIST chunk");
+        assert_eq!(decoded.channels().get(), 1);
+        assert_eq!(decoded.sample_rate().get(), 24_000);
+        let collected: Vec<f32> = decoded.collect();
+        assert_eq!(collected.len(), 160);
+        assert!((collected[10] - (1000.0 / 32768.0)).abs() < 1e-4);
     }
 }

@@ -8,7 +8,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.6.1` enhancements.
+- Post-`1.6.2` enhancements.
+
+---
+
+## [1.6.2] - 2026-12-18
+
+Fixes NCX Neural TTS playback failing with `riff: chunk length exceeds parent (list) chunk length` on streaming WAV payloads returned by `/v1/audio/speech`.
+
+### Fixed
+- **Tolerant Pure-Rust Streaming WAV Decoder (`crates/ncx-core/src/voice/playback.rs`)**:
+  - Added `decode_wav_tolerant` (`#![forbid(unsafe_code)]`) ahead of `rodio::Decoder` so streaming WAV responses containing `0xFFFFFFFF` / `0` placeholder chunk sizes or malformed `LIST`/`INFO` metadata subchunks (which cause `symphonia-format-riff` to abort with `riff: chunk length exceeds parent (list) chunk length`) decode cleanly into `rodio::buffer::SamplesBuffer` across PCM 8/16/24/32-bit and IEEE 32-bit float formats, while still falling back to `rodio::Decoder` for MP3/compressed formats.
+  - Added regression test `decodes_streaming_wav_with_malformed_list_chunk_and_placeholder_sizes` proving the exact malformed `LIST` + streaming WAV payload fails `rodio::Decoder` and decodes cleanly with `decode_wav_tolerant`.
+- **Voice Settings Copy Polish (`crates/ncx-gui/src/views/settings.rs`)**:
+  - Removed literal Markdown backticks from Settings → Voice & Audio subtitle strings.
 
 ---
 

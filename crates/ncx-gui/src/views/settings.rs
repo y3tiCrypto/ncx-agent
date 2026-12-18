@@ -2650,7 +2650,7 @@ fn render_voice_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool)
             ui,
             &p,
             "TTS Voice",
-            "Default `fable` (British cadence) or choose any NCX neural voice preset.",
+            "Default: fable (British cadence) or choose any NCX neural voice preset.",
             |ui| {
                 let current_label = VOICE_TTS_PRESETS
                     .iter()
@@ -2679,7 +2679,7 @@ fn render_voice_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool)
             ui,
             &p,
             "Speech Rate & Preview",
-            "Playback speed sent to NCX `/v1/audio/speech` (`0.75×`–`1.50×`).",
+            "Playback speed sent to NCX /v1/audio/speech (0.75x–1.50x).",
             |ui| {
                 ui.horizontal(|ui| {
                     if ui
@@ -2902,7 +2902,7 @@ fn render_voice_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool)
             ui,
             &p,
             "NCX STT & TTS Models",
-            "Whisper speech-to-text (`$0.001/min`) and Neural TTS (`$2/1M chars`).",
+            "Whisper speech-to-text ($0.001/min) and Neural TTS ($2/1M chars).",
             |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
