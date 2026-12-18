@@ -4,7 +4,7 @@
 //! so `ncx-core` and `ncx-gui` retain `#![forbid(unsafe_code)]`.
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Physical display metadata with taskbar/dock-safe work area coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +261,7 @@ mod windows_mon {
     use std::os::windows::ffi::OsStringExt;
     use std::path::Path;
     use std::ptr;
+    use std::time::Instant;
 
     use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Gdi::{

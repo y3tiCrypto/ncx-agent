@@ -708,7 +708,11 @@ pub fn resolve_browser_executable(target: BrowserTarget) -> Option<PathBuf> {
             BrowserTarget::Firefox => &["/Applications/Firefox.app/Contents/MacOS/firefox"],
             BrowserTarget::SystemDefault => &[],
         };
-        candidates.iter().map(PathBuf::from).find(|p| p.is_file())
+        candidates
+            .iter()
+            .copied()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
     }
 
     #[cfg(target_os = "linux")]
@@ -725,7 +729,11 @@ pub fn resolve_browser_executable(target: BrowserTarget) -> Option<PathBuf> {
             BrowserTarget::Firefox => &["/usr/bin/firefox", "/snap/bin/firefox"],
             BrowserTarget::SystemDefault => &[],
         };
-        candidates.iter().map(PathBuf::from).find(|p| p.is_file())
+        candidates
+            .iter()
+            .copied()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -1062,7 +1070,7 @@ fn build_script_command(path: &Path, args: &[String]) -> Result<std::process::Co
 
     #[cfg(not(target_os = "windows"))]
     {
-        let mut cmd = match ext.as_str() {
+        let cmd = match ext.as_str() {
             "sh" => {
                 let mut c = std::process::Command::new("/bin/bash");
                 c.arg(path).args(args);
