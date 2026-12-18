@@ -8,7 +8,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.6.0` enhancements.
+- Post-`1.6.1` enhancements.
+
+---
+
+## [1.6.1] - 2026-12-18
+
+Fixes `DeepSeek Janus Pro 7B` model categorization (moving it cleanly under **IMAGE & VIDEO MODELS**) and updates NCX model pricing badges to parse live `pricing_unit` fields (`per_image`, `per_second`, `per_1m_tokens`, `per_minute`, `per_1m_chars`) with sub-cent precision matching `https://ncx.one/models`.
+
+### Fixed
+- **Janus Pro 7B Categorization & Image Routing (`crates/ncx-core/src/ncx/types.rs`, `crates/ncx-gui/src/views/chat.rs`)**:
+  - Updated `ModelInfo::is_chat_model()` to also exclude `janus` and `pricing_unit` media models (`per_image` / `per_second`), placing **DeepSeek Janus Pro 7B** cleanly under the **`IMAGE & VIDEO MODELS`** divider and inside the **`Image & Video`** filter tab (while preserving its **`Any-to-Any Vision`** badge, `16K ctx` pill, and official description from `https://ncx.one/models`).
+- **Live Per-Unit Model Pricing & Sub-Cent Precision (`crates/ncx-core/src/ncx/types.rs`, `crates/ncx-core/src/agent/harness.rs`, `crates/ncx-gui/src/views/chat.rs`)**:
+  - Added `ModelInfo::pricing_unit` deserialization from `GET /v1/models` and a unified `ModelInfo::formatted_price()` formatter so sub-cent image/media prices no longer round to `$0.00/1M` — now accurately displaying **`$0.004/img`** (`DeepSeek Janus Pro 7B`), **`$0.003/img`** (`FLUX.1 Schnell`), **`$0.01/img`** (`FLUX.2 Klein 4B`), **`$0.09/sec`** (`Wan 2.2 T2V A14B`), and `$0.05/1M`–`$0.33/1M` for token models in both the Model Picker and `<ncx_live_models>`.
+- **Tests**: Added `classifies_janus_under_image_models_and_formats_per_unit_pricing` and updated headless GUI test `model_picker_renders_descriptions_and_filters_by_task_category` to assert `$0.004/img` and placement below `IMAGE & VIDEO MODELS`.
 
 ---
 

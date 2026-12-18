@@ -2961,16 +2961,11 @@ fn render_model_picker_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if let Some(cost) = model.cost_per_1m_tokens {
-                                                let price_str = if model.is_video_model() {
-                                                    format!("${cost:.2}/sec")
-                                                } else {
-                                                    format!("${cost:.2}/1M")
-                                                };
+                                            if let Some(price_str) = model.formatted_price() {
                                                 pill_badge(ui, &price_str, p.bg_code, p.success);
                                             }
-                                            if model.is_chat_model()
-                                                && let Some(c) = model.effective_context_window()
+                                            if let Some(c) = model.effective_context_window()
+                                                && (model.is_chat_model() || c >= 4_096)
                                             {
                                                 pill_badge(
                                                     ui,
@@ -3580,7 +3575,7 @@ mod tests {
     use super::*;
     use ncx_core::ModelInfo;
 
-    fn sample_model(id: &str, name: &str, ctx: u32, cost: f64) -> ModelInfo {
+    fn sample_model(id: &str, name: &str, ctx: u32, cost: f64, pricing_unit: &str) -> ModelInfo {
         ModelInfo {
             id: Arc::from(id),
             object: Some("model".to_owned()),
@@ -3594,6 +3589,7 @@ mod tests {
             max_context_length: Some(ctx),
             vram_required_gb: Some(24.0),
             cost_per_1m_tokens: Some(cost),
+            pricing_unit: Some(pricing_unit.to_owned()),
             supports_system_role: true,
             description: None,
             category: None,
@@ -3609,31 +3605,43 @@ mod tests {
                 "Qwen/Qwen4-35B-A3B",
                 "Qwen 4 35B (A3B MoE)",
                 1_048_576,
-                0.05,
+                0.12,
+                "per_1m_tokens",
             ),
             sample_model(
                 "Qwen/Qwen3-Coder-30B-A3B-Instruct",
                 "Qwen 3 Coder 30B (A3B MoE)",
                 262_144,
                 0.24,
+                "per_1m_tokens",
             ),
             sample_model(
                 "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
                 "DeepSeek R1 Distill 32B",
                 131_072,
                 0.24,
+                "per_1m_tokens",
             ),
             sample_model(
                 "black-forest-labs/FLUX.2-klein-4B",
                 "FLUX.2 Klein 4B",
                 1024,
-                0.15,
+                0.01,
+                "per_image",
+            ),
+            sample_model(
+                "deepseek-ai/Janus-Pro-7B",
+                "DeepSeek Janus Pro 7B",
+                16_384,
+                0.004,
+                "per_image",
             ),
             sample_model(
                 "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
                 "Wan 2.2 T2V A14B (Video MoE)",
                 512,
                 0.09,
+                "per_second",
             ),
         ]);
         app.show_model_picker = true;
@@ -3645,7 +3653,10 @@ mod tests {
             .filter(|m| ModelPickerFilter::Vision.matches(m))
             .map(ModelInfo::display_name)
             .collect();
-        assert_eq!(vision_matches, vec!["Qwen 4 35B (A3B MoE)"]);
+        assert_eq!(
+            vision_matches,
+            vec!["Qwen 4 35B (A3B MoE)", "DeepSeek Janus Pro 7B"]
+        );
 
         let coding_matches: Vec<&str> = app
             .models
@@ -3663,10 +3674,30 @@ mod tests {
             .collect();
         assert_eq!(
             media_matches,
-            vec!["FLUX.2 Klein 4B", "Wan 2.2 T2V A14B (Video MoE)"]
+            vec![
+                "FLUX.2 Klein 4B",
+                "DeepSeek Janus Pro 7B",
+                "Wan 2.2 T2V A14B (Video MoE)"
+            ]
         );
 
-        // Render modal headlessly with all models and with description search active
+        // Verify Janus Pro 7B sorts cleanly inside the IMAGE & VIDEO MODELS section and renders
+        // `$0.004/img` inside the visible Image & Video filter view.
+        let mut all_sorted = app.models.to_vec();
+        ncx_core::sort_models(&mut all_sorted, app.config.model_sort_order);
+        let first_media_pos = all_sorted
+            .iter()
+            .position(|m| !m.is_chat_model())
+            .expect("expected media models section");
+        let janus_pos = all_sorted
+            .iter()
+            .position(|m| m.id.as_ref() == "deepseek-ai/Janus-Pro-7B")
+            .expect("expected Janus Pro 7B");
+        assert!(
+            janus_pos >= first_media_pos && !all_sorted[janus_pos].is_chat_model(),
+            "DeepSeek Janus Pro 7B must sort inside the IMAGE & VIDEO MODELS section"
+        );
+
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -3679,6 +3710,33 @@ mod tests {
         });
         out1.textures_delta.clear();
 
+        app.model_category_filter = ModelPickerFilter::ImageVideo;
+        let mut out_media = ctx.run_ui(raw.clone(), |ui| {
+            render_model_picker_modal(&mut app, ui.ctx());
+        });
+        out_media.textures_delta.clear();
+        let saw_janus_name = out_media.shapes.iter().any(|c| {
+            matches!(
+                &c.shape,
+                egui::epaint::Shape::Text(ts) if ts.galley.text() == "DeepSeek Janus Pro 7B"
+            )
+        });
+        let saw_janus_price = out_media.shapes.iter().any(|c| {
+            matches!(
+                &c.shape,
+                egui::epaint::Shape::Text(ts) if ts.galley.text() == "$0.004/img"
+            )
+        });
+        assert!(
+            saw_janus_name,
+            "expected Janus Pro 7B under Image & Video filter"
+        );
+        assert!(
+            saw_janus_price,
+            "expected Janus Pro 7B to display `$0.004/img`"
+        );
+
+        app.model_category_filter = ModelPickerFilter::All;
         app.model_search = "screenshots".to_owned();
         let mut out2 = ctx.run_ui(raw, |ui| {
             render_model_picker_modal(&mut app, ui.ctx());

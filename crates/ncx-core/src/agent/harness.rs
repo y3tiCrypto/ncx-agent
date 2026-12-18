@@ -3159,10 +3159,7 @@ fn build_system_prompt(
                 .effective_context_window()
                 .map(|c| format!("{c} ctx"))
                 .unwrap_or_else(|| "n/a".to_owned());
-            let price = m
-                .cost_per_1m_tokens
-                .map(|c| format!("${c:.2}/1M"))
-                .unwrap_or_else(|| "n/a".to_owned());
+            let price = m.formatted_price().unwrap_or_else(|| "n/a".to_owned());
             let params = m.param_size_badge().unwrap_or_else(|| "-".to_owned());
             let workers = m.available_workers.unwrap_or(0);
             prompt.push_str(&format!(

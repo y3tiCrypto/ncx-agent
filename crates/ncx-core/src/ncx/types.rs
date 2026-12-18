@@ -33,6 +33,9 @@ pub struct ModelInfo {
     pub vram_required_gb: Option<f64>,
     #[serde(default)]
     pub cost_per_1m_tokens: Option<f64>,
+    /// Pricing unit supplied by `GET /v1/models` (e.g. `"per_1m_tokens"`, `"per_image"`, `"per_second"`).
+    #[serde(default)]
+    pub pricing_unit: Option<String>,
     #[serde(default = "default_true")]
     pub supports_system_role: bool,
     /// Optional human-readable model description supplied by `/v1/models` (if present).
@@ -95,35 +98,94 @@ impl ModelInfo {
         self.context_window.or(self.max_context_length)
     }
 
-    /// Heuristic tag distinguishing chat/coding/reasoning LLMs from diffusion/video models.
+    /// Heuristic tag distinguishing chat/coding/reasoning LLMs from diffusion/image/video models.
     pub fn is_chat_model(&self) -> bool {
         let lower = self.id.to_ascii_lowercase();
         let name_lower = self.display_name().to_ascii_lowercase();
+        let unit_lower = self
+            .pricing_unit
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         !(lower.contains("flux")
             || lower.contains("wan2")
+            || lower.contains("janus")
             || lower.contains("diffusers")
             || name_lower.contains("video moe")
-            || name_lower.contains("flux."))
+            || name_lower.contains("flux.")
+            || matches!(
+                unit_lower.as_str(),
+                "per_image" | "image" | "img" | "per_second" | "second" | "sec"
+            ))
     }
 
     /// Returns true if this NCX model supports image generation (`/v1/images/generations`).
     pub fn is_image_model(&self) -> bool {
         let lower = self.id.to_ascii_lowercase();
         let name_lower = self.display_name().to_ascii_lowercase();
+        let unit_lower = self
+            .pricing_unit
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         lower.contains("flux")
             || lower.contains("sdxl")
             || lower.contains("janus")
             || name_lower.contains("flux.")
+            || matches!(unit_lower.as_str(), "per_image" | "image" | "img")
     }
 
     /// Returns true if this NCX model supports text-to-video generation (`/v1/videos/generations`).
     pub fn is_video_model(&self) -> bool {
         let lower = self.id.to_ascii_lowercase();
         let name_lower = self.display_name().to_ascii_lowercase();
+        let unit_lower = self
+            .pricing_unit
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         lower.contains("wan2")
             || lower.contains("t2v")
             || name_lower.contains("video moe")
             || (lower.contains("diffusers") && !lower.contains("flux"))
+            || matches!(unit_lower.as_str(), "per_second" | "second" | "sec")
+    }
+
+    /// Formats the model's live NCX price with accurate decimal precision and unit suffix matching
+    /// `https://ncx.one/models` (e.g. `$0.004/img`, `$0.003/img`, `$0.01/img`, `$0.09/sec`, `$0.12/1M`).
+    pub fn formatted_price(&self) -> Option<String> {
+        let cost = self.cost_per_1m_tokens?;
+        if !cost.is_finite() || cost < 0.0 {
+            return None;
+        }
+        let suffix = match self
+            .pricing_unit
+            .as_deref()
+            .map(|u| u.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("per_image" | "image" | "img") => "/img",
+            Some("per_second" | "second" | "sec") => "/sec",
+            Some("per_minute" | "minute" | "min") => "/min",
+            Some("per_1m_chars" | "per_million_chars" | "chars") => "/1M chars",
+            Some("per_1m_tokens" | "per_million_tokens" | "tokens") => "/1M",
+            _ if self.is_video_model() => "/sec",
+            _ if self.is_image_model() => "/img",
+            _ => "/1M",
+        };
+        let amount = if cost > 0.0 && cost < 0.01 {
+            // Preserve sub-cent precision ($0.003, $0.004, $0.0005) instead of rounding to $0.00.
+            let raw = format!("{cost:.4}");
+            let trimmed = raw.trim_end_matches('0');
+            if trimmed.len() < 5 {
+                format!("{cost:.3}")
+            } else {
+                trimmed.to_owned()
+            }
+        } else {
+            format!("{cost:.2}")
+        };
+        Some(format!("${amount}{suffix}"))
     }
 
     /// Extracts the total model parameter count in billions (e.g. `360M` -> `0.36`, `0.5B` -> `0.5`,
@@ -594,10 +656,10 @@ fn known_model_catalog_meta(id: &str, display_name: &str) -> Option<KnownModelMe
     }
     if has("janus-pro") || has("janus pro") {
         return Some(KnownModelMeta {
-            category: ModelCategory::MultimodalVision,
-            badge: "Vision",
+            category: ModelCategory::ImageGen,
+            badge: "Any-to-Any Vision",
             supports_vision: true,
-            description: "Compact unified vision model for understanding images, visual Q&A, and lightweight multimodal tasks.",
+            description: "Unified 7B multimodal understanding and image generation model decoupling visual encoding for visual reasoning and synthesis.",
         });
     }
     if has("nemotron-3.5-super") || has("nemotron 3.5 super") {
@@ -1323,6 +1385,7 @@ mod tests {
             max_context_length: None,
             vram_required_gb: vram,
             cost_per_1m_tokens: Some(0.05),
+            pricing_unit: Some("per_1m_tokens".to_owned()),
             supports_system_role: true,
             description: None,
             category: None,
@@ -1475,5 +1538,64 @@ mod tests {
         let unknown = mk_model("onprem/Llama-3.3-70B-Instruct", "Llama 3.3 70B", Some(40.0));
         assert!(!unknown.short_description().is_empty());
         assert_eq!(unknown.catalog_category(), ModelCategory::GeneralChat);
+    }
+
+    #[test]
+    fn classifies_janus_under_image_models_and_formats_per_unit_pricing() {
+        let mut janus = mk_model(
+            "deepseek-ai/Janus-Pro-7B",
+            "DeepSeek Janus Pro 7B",
+            Some(16.0),
+        );
+        janus.cost_per_1m_tokens = Some(0.004);
+        janus.pricing_unit = Some("per_image".to_owned());
+        assert!(
+            !janus.is_chat_model(),
+            "Janus Pro 7B must appear under IMAGE & VIDEO MODELS"
+        );
+        assert!(janus.is_image_model());
+        assert!(janus.supports_vision());
+        assert_eq!(janus.catalog_category(), ModelCategory::ImageGen);
+        assert_eq!(janus.category_badge(), "Any-to-Any Vision");
+        assert_eq!(janus.formatted_price().as_deref(), Some("$0.004/img"));
+
+        let mut flux1 = mk_model(
+            "black-forest-labs/FLUX.1-schnell",
+            "FLUX.1 Schnell",
+            Some(16.0),
+        );
+        flux1.cost_per_1m_tokens = Some(0.003);
+        flux1.pricing_unit = Some("per_image".to_owned());
+        assert_eq!(flux1.formatted_price().as_deref(), Some("$0.003/img"));
+
+        let mut flux2 = mk_model(
+            "black-forest-labs/FLUX.2-klein-4B",
+            "FLUX.2 Klein 4B",
+            Some(13.0),
+        );
+        flux2.cost_per_1m_tokens = Some(0.01);
+        flux2.pricing_unit = Some("per_image".to_owned());
+        assert_eq!(flux2.formatted_price().as_deref(), Some("$0.01/img"));
+
+        let mut wan = mk_model(
+            "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+            "Wan 2.2 T2V A14B (Video MoE)",
+            Some(64.0),
+        );
+        wan.cost_per_1m_tokens = Some(0.09);
+        wan.pricing_unit = Some("per_second".to_owned());
+        assert_eq!(wan.formatted_price().as_deref(), Some("$0.09/sec"));
+
+        let mut qwen = mk_model("Qwen/Qwen4-35B-A3B", "Qwen 4 35B (A3B MoE)", Some(36.0));
+        qwen.cost_per_1m_tokens = Some(0.12);
+        qwen.pricing_unit = Some("per_1m_tokens".to_owned());
+        assert_eq!(qwen.formatted_price().as_deref(), Some("$0.12/1M"));
+
+        // Verify sort_models places Janus Pro 7B after chat models alongside FLUX & Wan.
+        let mut list = vec![janus.clone(), qwen.clone(), flux2.clone()];
+        sort_models(&mut list, ModelSortOrder::ParamsAsc);
+        assert_eq!(list[0].id.as_ref(), "Qwen/Qwen4-35B-A3B");
+        assert_eq!(list[1].id.as_ref(), "black-forest-labs/FLUX.2-klein-4B");
+        assert_eq!(list[2].id.as_ref(), "deepseek-ai/Janus-Pro-7B");
     }
 }
