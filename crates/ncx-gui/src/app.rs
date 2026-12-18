@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke};
 use egui_commonmark::CommonMarkCache;
 use ncx_core::{
-    AppConfig, ApprovalRequest, AudioDeviceList, ConnectionProbe, ConnectionStatusSnapshot,
-    Conversation, ConversationSummary, ConversationTurn, CoreEvent, GitRepoStatus,
-    McpServerSnapshot, MemoryCategory, MemoryEntry, MemoryScope, MemoryStats, ModelInfo,
-    NcxRuntime, NcxSdkUpdateStatus, PlatformStatusResponse, PromptAttachment, QueuedPrompt,
-    ReceiptLookup, RepoMemoryStatus, ScheduledJob, SkillSummary, StatsMetricsResponse,
-    SwarmSnapshot, ThemeMode, ToastLevel, UiCommand, UpdateCheckOutcome, UsageQuery, UsageReport,
-    VoiceState, VoiceStatusSnapshot, WebPageSnapshot, WorkspaceGitDiff,
+    AppConfig, ApprovalRequest, AudioDeviceList, CapturedWindow, ConnectionProbe,
+    ConnectionStatusSnapshot, Conversation, ConversationSummary, ConversationTurn, CoreEvent,
+    GitRepoStatus, JarvisRoutine, McpServerSnapshot, MemoryCategory, MemoryEntry, MemoryScope,
+    MemoryStats, ModelInfo, MonitorInfo, NcxRuntime, NcxSdkUpdateStatus, PlatformStatusResponse,
+    PromptAttachment, QueuedPrompt, ReceiptLookup, RepoMemoryStatus, ScheduledJob, SkillSummary,
+    StatsMetricsResponse, SwarmSnapshot, ThemeMode, ToastLevel, UiCommand, UpdateCheckOutcome,
+    UsageQuery, UsageReport, VoiceState, VoiceStatusSnapshot, WebPageSnapshot, WorkspaceGitDiff,
 };
 use uuid::Uuid;
 
@@ -152,6 +152,7 @@ pub enum SettingsTab {
     Connection,
     Models,
     Voice,
+    Routines,
     Security,
     Appearance,
     About,
@@ -412,6 +413,16 @@ pub struct NcxAgentApp {
     pub audio_devices_loaded: bool,
     pub voice_phrases_input: String,
 
+    // Jarvis Routines & Multi-Monitor Workspaces UI state
+    pub routines: Vec<JarvisRoutine>,
+    pub monitors: Vec<MonitorInfo>,
+    pub monitors_loaded: bool,
+    pub captured_windows_draft: Option<Vec<(bool, CapturedWindow)>>,
+    pub capture_routine_name: String,
+    pub capture_routine_phrase: String,
+    pub editing_routine_id: Option<Uuid>,
+    pub last_routine_summary: Option<(String, String)>,
+
     pub toasts: Vec<ToastItem>,
 }
 
@@ -529,6 +540,14 @@ impl NcxAgentApp {
             audio_devices: AudioDeviceList::default(),
             audio_devices_loaded: false,
             voice_phrases_input: "hi jarvis, hey jarvis, jarvis".to_owned(),
+            routines: Vec::new(),
+            monitors: Vec::new(),
+            monitors_loaded: false,
+            captured_windows_draft: None,
+            capture_routine_name: "Morning Desk".to_owned(),
+            capture_routine_phrase: "morning desk".to_owned(),
+            editing_routine_id: None,
+            last_routine_summary: None,
             toasts: Vec::new(),
         }
     }
@@ -635,6 +654,14 @@ impl NcxAgentApp {
             audio_devices: AudioDeviceList::default(),
             audio_devices_loaded: false,
             voice_phrases_input: "hi jarvis, hey jarvis, jarvis".to_owned(),
+            routines: Vec::new(),
+            monitors: Vec::new(),
+            monitors_loaded: false,
+            captured_windows_draft: None,
+            capture_routine_name: "Morning Desk".to_owned(),
+            capture_routine_phrase: "morning desk".to_owned(),
+            editing_routine_id: None,
+            last_routine_summary: None,
             toasts: Vec::new(),
         }
     }
@@ -653,6 +680,8 @@ impl NcxAgentApp {
             if !self.audio_devices_loaded {
                 self.send(UiCommand::RefreshAudioDevices);
             }
+        } else if tab == SettingsTab::Routines && !self.monitors_loaded {
+            self.send(UiCommand::RefreshMonitors);
         }
     }
 
@@ -1286,12 +1315,16 @@ impl NcxAgentApp {
                 self.last_turn_memory_recalled = 0;
                 self.confirm_wipe_local_data = false;
                 self.voice_status = VoiceStatusSnapshot::default();
+                self.routines.clear();
+                self.editing_routine_id = None;
+                self.captured_windows_draft = None;
             }
             CoreEvent::NavigateToTab(tab) => match tab {
                 "memory" => self.active_tab = ActiveTab::Memory,
                 "skills" => self.active_tab = ActiveTab::Skills,
                 "mcp" => self.active_tab = ActiveTab::Mcp,
                 "usage" => self.open_usage_and_fetch(),
+                "routines" => self.open_settings(SettingsTab::Routines),
                 "settings" => self.open_settings(SettingsTab::General),
                 _ => self.active_tab = ActiveTab::Chat,
             },
@@ -1366,6 +1399,31 @@ impl NcxAgentApp {
                     self.composer_text = text;
                     self.focus_composer_requested = true;
                 }
+            }
+            CoreEvent::RoutinesLoaded(routines) => {
+                self.routines = routines;
+            }
+            CoreEvent::MonitorsLoaded(monitors) => {
+                self.monitors = monitors;
+                self.monitors_loaded = true;
+            }
+            CoreEvent::DesktopLayoutCaptured(windows) => {
+                if windows.is_empty() {
+                    self.push_toast(
+                        ToastLevel::Warning,
+                        "No visible desktop windows were detected to capture.",
+                    );
+                } else {
+                    self.captured_windows_draft =
+                        Some(windows.into_iter().map(|w| (true, w)).collect());
+                    self.open_settings(SettingsTab::Routines);
+                }
+            }
+            CoreEvent::RoutineExecuted {
+                routine_name,
+                summary,
+            } => {
+                self.last_routine_summary = Some((routine_name, summary));
             }
             CoreEvent::Toast { level, message } => {
                 self.push_toast(level, message);

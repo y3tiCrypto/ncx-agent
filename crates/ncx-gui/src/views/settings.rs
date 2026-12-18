@@ -1,9 +1,12 @@
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use ncx_core::config::{CLOUD_GATEWAY_PRESETS, ROUTING_MODES};
 use ncx_core::{
-    AgentMode, ApprovalPolicy, ConnectionProfile, MAX_NUM_CTX, MIN_NUM_CTX, MemoryBudgetPreset,
-    MemorySavePolicy, PrivacyShieldMode, ProfileKind, ReasoningEffort, SecretString, ThemeMode,
-    ToastLevel, UiCommand, VOICE_TTS_PRESETS, VoiceState, WAKE_ENROLLMENT_TARGET,
+    AgentMode, ApprovalPolicy, BrowserTarget, ConnectionProfile, MAX_NUM_CTX, MIN_NUM_CTX,
+    MemoryBudgetPreset, MemorySavePolicy, MonitorInfo, PrivacyShieldMode, ProfileKind,
+    ReasoningEffort, RoutineAction, SecretString, ThemeMode, ToastLevel, UiCommand,
+    VOICE_TTS_PRESETS, VoiceState, WAKE_ENROLLMENT_TARGET, WindowZone, blank_routine,
+    build_routine_from_captured_windows, preset_morning_workstation_routine,
+    preset_open_email_routine,
 };
 use uuid::Uuid;
 
@@ -45,6 +48,12 @@ const SETTINGS_NAV: &[SettingsNavEntry] = &[
         icon: Icon::Waveform,
         label: "Voice & Audio",
         keywords: "voice audio jarvis wake word hi jarvis microphone speaker tts whisper stt speech barge in persona chimes",
+    },
+    SettingsNavEntry {
+        tab: SettingsTab::Routines,
+        icon: Icon::Monitor,
+        label: "Routines & Monitors",
+        keywords: "routines startup scripts voice command triggers email monitors multi-monitor layout workspace capture desktop sha256 jarvis",
     },
     SettingsNavEntry {
         tab: SettingsTab::Security,
@@ -343,6 +352,9 @@ pub fn show_modal(app: &mut NcxAgentApp, ctx: &egui::Context) {
                                         SettingsTab::Voice => {
                                             render_voice_tab(app, ui, &mut config_dirty);
                                         }
+                                        SettingsTab::Routines => {
+                                            render_routines_tab(app, ui);
+                                        }
                                         SettingsTab::Security => {
                                             render_security_tab(app, ui, &mut config_dirty);
                                         }
@@ -389,6 +401,10 @@ fn tab_header(tab: SettingsTab) -> (&'static str, &'static str) {
         SettingsTab::Voice => (
             "Voice & Audio (Jarvis Mode)",
             "Hands-free 100% offline wake-word gate, NCX Whisper v3 Turbo STT, and NCX Neural TTS.",
+        ),
+        SettingsTab::Routines => (
+            "Routines & Multi-Monitor Workspaces",
+            "Startup and voice-triggered workflows, SHA-256 pinned scripts, and multi-display window placement.",
         ),
         SettingsTab::Security => (
             "Security & Privacy",
@@ -3013,6 +3029,1225 @@ fn render_voice_tab(app: &mut NcxAgentApp, ui: &mut Ui, config_dirty: &mut bool)
     });
 }
 
+fn render_monitors_preview_canvas(
+    ui: &mut Ui,
+    p: &crate::theme::ThemePalette,
+    monitors: &[MonitorInfo],
+) {
+    let canvas_w = ui.available_width().max(240.0);
+    let canvas_h = 88.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(canvas_w, canvas_h), egui::Sense::hover());
+    let painter = ui.painter();
+
+    painter.rect_filled(rect, CornerRadius::same(8), p.bg_canvas);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, p.border_subtle),
+        egui::StrokeKind::Inside,
+    );
+
+    if monitors.is_empty() {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Click Refresh Monitors to detect connected displays.",
+            egui::FontId::proportional(11.5),
+            p.text_muted,
+        );
+        return;
+    }
+
+    let min_x = monitors.iter().map(|m| m.work_x).min().unwrap_or(0) as f32;
+    let min_y = monitors.iter().map(|m| m.work_y).min().unwrap_or(0) as f32;
+    let max_x = monitors
+        .iter()
+        .map(|m| m.work_x + m.work_w.max(1))
+        .max()
+        .unwrap_or(1920) as f32;
+    let max_y = monitors
+        .iter()
+        .map(|m| m.work_y + m.work_h.max(1))
+        .max()
+        .unwrap_or(1080) as f32;
+
+    let span_x = (max_x - min_x).max(1.0);
+    let span_y = (max_y - min_y).max(1.0);
+    let pad = 10.0;
+    let inner_w = (rect.width() - pad * 2.0).max(40.0);
+    let inner_h = (rect.height() - pad * 2.0).max(28.0);
+    let scale = (inner_w / span_x).min(inner_h / span_y);
+    let drawn_w = span_x * scale;
+    let drawn_h = span_y * scale;
+    let ox = rect.left() + (rect.width() - drawn_w) * 0.5;
+    let oy = rect.top() + (rect.height() - drawn_h) * 0.5;
+
+    for mon in monitors {
+        let x0 = ox + (mon.work_x as f32 - min_x) * scale + 2.0;
+        let y0 = oy + (mon.work_y as f32 - min_y) * scale + 2.0;
+        let w = (mon.work_w as f32 * scale - 4.0).max(44.0);
+        let h = (mon.work_h as f32 * scale - 4.0).max(28.0);
+        let m_rect = egui::Rect::from_min_size(egui::pos2(x0, y0), egui::vec2(w, h));
+        let fill = if mon.is_primary {
+            p.accent_card_bg
+        } else {
+            p.bg_elevated
+        };
+        let stroke_col = if mon.is_primary {
+            p.accent
+        } else {
+            p.border_strong
+        };
+        painter.rect_filled(m_rect, CornerRadius::same(5), fill);
+        painter.rect_stroke(
+            m_rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+        let title = if mon.is_primary {
+            format!("M{} · Primary", mon.index + 1)
+        } else {
+            format!("Monitor {}", mon.index + 1)
+        };
+        let res_str = format!("{}×{}", mon.total_w, mon.total_h);
+        painter.text(
+            egui::pos2(m_rect.center().x, m_rect.center().y - 7.0),
+            egui::Align2::CENTER_CENTER,
+            title,
+            egui::FontId::proportional(11.0),
+            if mon.is_primary {
+                p.accent
+            } else {
+                p.text_primary
+            },
+        );
+        painter.text(
+            egui::pos2(m_rect.center().x, m_rect.center().y + 7.0),
+            egui::Align2::CENTER_CENTER,
+            res_str,
+            egui::FontId::monospace(10.0),
+            p.text_muted,
+        );
+    }
+}
+
+fn monitor_option_label(monitors: &[MonitorInfo], index: usize) -> String {
+    if let Some(m) = monitors.iter().find(|m| m.index == index) {
+        if m.is_primary {
+            format!("Monitor {} (Primary)", m.index + 1)
+        } else {
+            format!("Monitor {} ({}×{})", m.index + 1, m.total_w, m.total_h)
+        }
+    } else {
+        format!("Monitor {}", index + 1)
+    }
+}
+
+fn render_routines_tab(app: &mut NcxAgentApp, ui: &mut Ui) {
+    let p = app.palette;
+    let mut routines_dirty = false;
+    let mut run_routine_id: Option<Uuid> = None;
+    let mut delete_routine_id: Option<Uuid> = None;
+    let mut pin_script_request: Option<(Uuid, usize, std::path::PathBuf)> = None;
+
+    // 1. Connected Displays Visual Bar + Desktop Capture
+    grouped_settings_box(ui, &p, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Connected Displays")
+                    .size(13.0)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            let mon_count = app.monitors.len();
+            let count_txt = if mon_count == 1 {
+                "1 display detected".to_owned()
+            } else {
+                format!("{mon_count} displays detected")
+            };
+            pill_badge(ui, &count_txt, p.bg_elevated, p.text_secondary);
+        });
+        ui.add_space(6.0);
+        render_monitors_preview_canvas(ui, &p, &app.monitors);
+        ui.add_space(10.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            if ui
+                .add(styled_button(
+                    &p,
+                    "Capture Current Desktop Layout",
+                    ButtonTone::Primary,
+                    214.0,
+                    BTN_HEIGHT_SM,
+                ))
+                .on_hover_text(
+                    "Snapshots your open windows and their current monitor positions into a reusable Startup or Voice Routine.",
+                )
+                .clicked()
+            {
+                app.send(UiCommand::CaptureDesktopLayout);
+            }
+            if ui
+                .add(styled_button(
+                    &p,
+                    "Refresh Monitors",
+                    ButtonTone::Secondary,
+                    128.0,
+                    BTN_HEIGHT_SM,
+                ))
+                .clicked()
+            {
+                app.send(UiCommand::RefreshMonitors);
+            }
+        });
+        if let Some((r_name, summary)) = &app.last_routine_summary {
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Last run ({r_name}): {summary}"))
+                        .size(11.0)
+                        .color(p.text_muted),
+                )
+                .wrap(),
+            );
+        }
+    });
+
+    // 2. Interactive Captured Desktop Layout Wizard (shown after Capture)
+    if app.captured_windows_draft.is_some() {
+        ui.add_space(12.0);
+        let mut save_captured = false;
+        let mut cancel_captured = false;
+        grouped_settings_box(ui, &p, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Save Captured Desktop Layout as Routine")
+                        .size(13.0)
+                        .strong()
+                        .color(p.accent),
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Name:").size(11.5).color(p.text_secondary));
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.capture_routine_name)
+                        .desired_width(160.0)
+                        .hint_text("Morning Desk"),
+                );
+                ui.label(
+                    RichText::new("Voice phrase:")
+                        .size(11.5)
+                        .color(p.text_secondary),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.capture_routine_phrase)
+                        .desired_width(175.0)
+                        .hint_text("morning desk, start work"),
+                );
+            });
+            ui.add_space(8.0);
+            if let Some(draft) = app.captured_windows_draft.as_mut() {
+                for (checked, win) in draft.iter_mut() {
+                    let zone = WindowZone::from_snap_zone(win.zone);
+                    let short_title: String = win.title.chars().take(42).collect();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(checked, "");
+                        ui.label(
+                            RichText::new(&win.process_name)
+                                .size(11.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(format!("— {short_title}"))
+                                .size(11.5)
+                                .color(p.text_secondary),
+                        );
+                        pill_badge(
+                            ui,
+                            &format!("M{} · {}", win.monitor_index + 1, zone.label()),
+                            p.bg_elevated,
+                            p.text_muted,
+                        );
+                    });
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(styled_button(
+                        &p,
+                        "Save as Routine",
+                        ButtonTone::Primary,
+                        136.0,
+                        BTN_HEIGHT_SM,
+                    ))
+                    .clicked()
+                {
+                    save_captured = true;
+                }
+                if ui
+                    .add(styled_button(
+                        &p,
+                        "Cancel",
+                        ButtonTone::Secondary,
+                        88.0,
+                        BTN_HEIGHT_SM,
+                    ))
+                    .clicked()
+                {
+                    cancel_captured = true;
+                }
+            });
+        });
+
+        if save_captured {
+            if let Some(draft) = app.captured_windows_draft.take() {
+                let selected: Vec<ncx_core::CapturedWindow> = draft
+                    .into_iter()
+                    .filter_map(|(checked, w)| if checked { Some(w) } else { None })
+                    .collect();
+                if !selected.is_empty() {
+                    let routine = build_routine_from_captured_windows(
+                        app.capture_routine_name.clone(),
+                        app.capture_routine_phrase.clone(),
+                        &selected,
+                    );
+                    app.editing_routine_id = Some(routine.id);
+                    app.routines.push(routine);
+                    routines_dirty = true;
+                }
+            }
+        } else if cancel_captured {
+            app.captured_windows_draft = None;
+        }
+    }
+
+    ui.add_space(12.0);
+
+    // 3. Starter Presets + Add Routine Bar
+    grouped_settings_box(ui, &p, |ui| {
+        ui.label(
+            RichText::new("Quick Starter Routines")
+                .size(12.5)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.label(
+            RichText::new(
+                "Add a ready-made routine and customize its URLs, apps, pinned scripts, or monitors. Say \"Hi Jarvis, <phrase>\" or run /routine <name> anytime.",
+            )
+            .size(11.5)
+            .color(p.text_secondary),
+        );
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            if ui
+                .add(styled_button(
+                    &p,
+                    "+ Open My Email",
+                    ButtonTone::Secondary,
+                    136.0,
+                    BTN_HEIGHT_SM,
+                ))
+                .clicked()
+            {
+                let r = preset_open_email_routine(&app.monitors);
+                app.editing_routine_id = Some(r.id);
+                app.routines.push(r);
+                routines_dirty = true;
+            }
+            if ui
+                .add(styled_button(
+                    &p,
+                    "+ Morning Workstation",
+                    ButtonTone::Secondary,
+                    168.0,
+                    BTN_HEIGHT_SM,
+                ))
+                .clicked()
+            {
+                let r = preset_morning_workstation_routine(&app.monitors);
+                app.editing_routine_id = Some(r.id);
+                app.routines.push(r);
+                routines_dirty = true;
+            }
+            if ui
+                .add(styled_button(
+                    &p,
+                    "+ Blank Routine",
+                    ButtonTone::Secondary,
+                    124.0,
+                    BTN_HEIGHT_SM,
+                ))
+                .clicked()
+            {
+                let r = blank_routine();
+                app.editing_routine_id = Some(r.id);
+                app.routines.push(r);
+                routines_dirty = true;
+            }
+        });
+    });
+
+    ui.add_space(12.0);
+
+    // 4. Enrolled Routines List + Inline Editor
+    if app.routines.is_empty() {
+        grouped_settings_box(ui, &p, |ui| {
+            ui.label(
+                RichText::new("No Jarvis routines configured yet.")
+                    .size(12.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.label(
+                RichText::new(
+                    "Click a starter preset above or \"Capture Current Desktop Layout\" to build your first Startup or Voice Routine.",
+                )
+                .size(11.5)
+                .color(p.text_muted),
+            );
+        });
+    } else {
+        let monitors_snapshot = app.monitors.clone();
+        let monitor_count = monitors_snapshot.len().max(1);
+        for routine in &mut app.routines {
+            let r_id = routine.id;
+            let is_editing = app.editing_routine_id == Some(r_id);
+            grouped_settings_box(ui, &p, |ui| {
+                // Header Row
+                ui.horizontal_wrapped(|ui| {
+                    if ui.checkbox(&mut routine.enabled, "").changed() {
+                        routines_dirty = true;
+                    }
+                    paint_icon(
+                        ui,
+                        Icon::Play,
+                        11.0,
+                        if routine.enabled {
+                            p.accent
+                        } else {
+                            p.text_muted
+                        },
+                    );
+                    ui.label(RichText::new(&routine.name).size(13.0).strong().color(
+                        if routine.enabled {
+                            p.text_primary
+                        } else {
+                            p.text_muted
+                        },
+                    ));
+                    if routine.trigger.run_on_startup {
+                        let tag = if routine.trigger.startup_once_per_day {
+                            "Startup (1x/day)"
+                        } else {
+                            "Startup"
+                        };
+                        pill_badge(ui, tag, p.accent_card_bg, p.accent);
+                    }
+                    if let Some(first_phrase) = routine.trigger.voice_phrases.first() {
+                        pill_badge(
+                            ui,
+                            &format!("\"{first_phrase}\""),
+                            p.bg_elevated,
+                            p.text_secondary,
+                        );
+                    }
+                    pill_badge(
+                        ui,
+                        &format!("{} step(s)", routine.actions.len()),
+                        p.bg_elevated,
+                        p.text_muted,
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                    if ui
+                        .add(styled_button(
+                            &p,
+                            "Run Now",
+                            ButtonTone::Primary,
+                            88.0,
+                            BTN_HEIGHT_SM,
+                        ))
+                        .clicked()
+                    {
+                        run_routine_id = Some(r_id);
+                    }
+                    if ui
+                        .add(styled_button(
+                            &p,
+                            if is_editing { "Done" } else { "Edit" },
+                            ButtonTone::Secondary,
+                            76.0,
+                            BTN_HEIGHT_SM,
+                        ))
+                        .clicked()
+                    {
+                        app.editing_routine_id = if is_editing { None } else { Some(r_id) };
+                    }
+                    if ui
+                        .add(styled_button(
+                            &p,
+                            "Delete",
+                            ButtonTone::Danger,
+                            76.0,
+                            BTN_HEIGHT_SM,
+                        ))
+                        .clicked()
+                    {
+                        delete_routine_id = Some(r_id);
+                    }
+                });
+
+                if is_editing {
+                    ui.add_space(10.0);
+                    hairline_divider(ui, &p);
+                    ui.add_space(8.0);
+
+                    // Routine Name + Voice Triggers + Spoken Ack + Startup flags
+                    let field_w = (ui.available_width() - 120.0).clamp(160.0, 380.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Routine Name")
+                                .size(11.5)
+                                .color(p.text_secondary),
+                        );
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut routine.name)
+                                    .desired_width(field_w),
+                            )
+                            .changed()
+                        {
+                            routines_dirty = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    let mut phrases_csv = routine.trigger.voice_phrases.join(", ");
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Voice Triggers")
+                                .size(11.5)
+                                .color(p.text_secondary),
+                        );
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut phrases_csv)
+                                    .desired_width(field_w)
+                                    .hint_text("open my email, check my email"),
+                            )
+                            .changed()
+                        {
+                            routine.trigger.voice_phrases = phrases_csv
+                                .split(',')
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            routines_dirty = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    let mut ack_buf = routine.spoken_ack.clone().unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Jarvis Reply")
+                                .size(11.5)
+                                .color(p.text_secondary),
+                        );
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut ack_buf)
+                                    .desired_width(field_w)
+                                    .hint_text("Optional spoken confirmation"),
+                            )
+                            .changed()
+                        {
+                            routine.spoken_ack = if ack_buf.trim().is_empty() {
+                                None
+                            } else {
+                                Some(ack_buf)
+                            };
+                            routines_dirty = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut routine.trigger.run_on_startup,
+                                "Run automatically on NCX-Agent startup",
+                            )
+                            .changed()
+                        {
+                            routines_dirty = true;
+                        }
+                        if routine.trigger.run_on_startup
+                            && ui
+                                .checkbox(
+                                    &mut routine.trigger.startup_once_per_day,
+                                    "Once per day only",
+                                )
+                                .changed()
+                        {
+                            routines_dirty = true;
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Action Steps (executed in order)")
+                            .size(12.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(4.0);
+
+                    let mut remove_step_idx: Option<usize> = None;
+                    let mut move_up_idx: Option<usize> = None;
+                    let step_count = routine.actions.len();
+
+                    for (idx, action) in routine.actions.iter_mut().enumerate() {
+                        Frame::NONE
+                            .fill(p.bg_canvas)
+                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width()).max(220.0));
+                                ui.horizontal_wrapped(|ui| {
+                                    pill_badge(
+                                        ui,
+                                        &format!("{}. {}", idx + 1, action.kind_label()),
+                                        p.bg_elevated,
+                                        p.accent,
+                                    );
+                                    if idx > 0
+                                        && ui
+                                            .add(styled_button(
+                                                &p,
+                                                "Up",
+                                                ButtonTone::Secondary,
+                                                44.0,
+                                                22.0,
+                                            ))
+                                            .clicked()
+                                    {
+                                        move_up_idx = Some(idx);
+                                    }
+                                    if ui
+                                        .add(styled_button(
+                                            &p,
+                                            "Remove",
+                                            ButtonTone::Danger,
+                                            68.0,
+                                            22.0,
+                                        ))
+                                        .clicked()
+                                    {
+                                        remove_step_idx = Some(idx);
+                                    }
+                                });
+                                ui.add_space(6.0);
+
+                                let inner_w = (ui.available_width() - 16.0).clamp(160.0, 440.0);
+                                match action {
+                                    RoutineAction::OpenUrl {
+                                        url,
+                                        browser,
+                                        new_window,
+                                        monitor_index,
+                                        zone,
+                                    } => {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(url)
+                                                    .desired_width(inner_w)
+                                                    .hint_text("https://mail.google.com"),
+                                            )
+                                            .changed()
+                                        {
+                                            routines_dirty = true;
+                                        }
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            egui::ComboBox::from_id_salt((
+                                                "rt_browser",
+                                                r_id,
+                                                idx,
+                                            ))
+                                            .width(126.0)
+                                            .selected_text(browser.label())
+                                            .show_ui(ui, |ui| {
+                                                for &b in BrowserTarget::ALL {
+                                                    if ui
+                                                        .selectable_value(browser, b, b.label())
+                                                        .changed()
+                                                    {
+                                                        routines_dirty = true;
+                                                    }
+                                                }
+                                            });
+
+                                            let mon_label = match monitor_index {
+                                                Some(m) => {
+                                                    monitor_option_label(&monitors_snapshot, *m)
+                                                }
+                                                None => "Any Monitor".to_owned(),
+                                            };
+                                            egui::ComboBox::from_id_salt((
+                                                "rt_url_mon",
+                                                r_id,
+                                                idx,
+                                            ))
+                                            .width(136.0)
+                                            .selected_text(mon_label)
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_value(
+                                                        monitor_index,
+                                                        None,
+                                                        "Any Monitor",
+                                                    )
+                                                    .changed()
+                                                {
+                                                    routines_dirty = true;
+                                                }
+                                                for m_idx in 0..monitor_count {
+                                                    let lbl = monitor_option_label(
+                                                        &monitors_snapshot,
+                                                        m_idx,
+                                                    );
+                                                    if ui
+                                                        .selectable_value(
+                                                            monitor_index,
+                                                            Some(m_idx),
+                                                            lbl,
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        routines_dirty = true;
+                                                    }
+                                                }
+                                            });
+
+                                            egui::ComboBox::from_id_salt((
+                                                "rt_url_zone",
+                                                r_id,
+                                                idx,
+                                            ))
+                                            .width(132.0)
+                                            .selected_text(zone.label())
+                                            .show_ui(ui, |ui| {
+                                                for &z in WindowZone::PRESETS {
+                                                    if ui
+                                                        .selectable_value(zone, z, z.label())
+                                                        .changed()
+                                                    {
+                                                        routines_dirty = true;
+                                                    }
+                                                }
+                                            });
+
+                                            if ui.checkbox(new_window, "New Window").changed() {
+                                                routines_dirty = true;
+                                            }
+                                        });
+                                    }
+                                    RoutineAction::LaunchApp {
+                                        executable,
+                                        args,
+                                        monitor_index,
+                                        zone,
+                                        ..
+                                    } => {
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(executable)
+                                                        .desired_width(
+                                                            (inner_w - 92.0).max(140.0),
+                                                        )
+                                                        .hint_text(
+                                                            r"C:\Program Files\App\app.exe",
+                                                        ),
+                                                )
+                                                .changed()
+                                            {
+                                                routines_dirty = true;
+                                            }
+                                            if ui
+                                                .add(styled_button(
+                                                    &p,
+                                                    "Browse...",
+                                                    ButtonTone::Secondary,
+                                                    82.0,
+                                                    24.0,
+                                                ))
+                                                .clicked()
+                                                && let Some(chosen) =
+                                                    rfd::FileDialog::new().pick_file()
+                                            {
+                                                *executable =
+                                                    chosen.to_string_lossy().into_owned();
+                                                routines_dirty = true;
+                                            }
+                                        });
+                                        let mut args_joined = args.join(" ");
+                                        ui.add_space(4.0);
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut args_joined)
+                                                    .desired_width(inner_w)
+                                                    .hint_text(
+                                                        "Optional launch arguments (space-separated)",
+                                                    ),
+                                            )
+                                            .changed()
+                                        {
+                                            *args = args_joined
+                                                .split_whitespace()
+                                                .map(ToOwned::to_owned)
+                                                .collect();
+                                            routines_dirty = true;
+                                        }
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            let mon_label = match monitor_index {
+                                                Some(m) => {
+                                                    monitor_option_label(&monitors_snapshot, *m)
+                                                }
+                                                None => "Any Monitor".to_owned(),
+                                            };
+                                            egui::ComboBox::from_id_salt((
+                                                "rt_app_mon",
+                                                r_id,
+                                                idx,
+                                            ))
+                                            .width(140.0)
+                                            .selected_text(mon_label)
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_value(
+                                                        monitor_index,
+                                                        None,
+                                                        "Any Monitor",
+                                                    )
+                                                    .changed()
+                                                {
+                                                    routines_dirty = true;
+                                                }
+                                                for m_idx in 0..monitor_count {
+                                                    let lbl = monitor_option_label(
+                                                        &monitors_snapshot,
+                                                        m_idx,
+                                                    );
+                                                    if ui
+                                                        .selectable_value(
+                                                            monitor_index,
+                                                            Some(m_idx),
+                                                            lbl,
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        routines_dirty = true;
+                                                    }
+                                                }
+                                            });
+                                            egui::ComboBox::from_id_salt((
+                                                "rt_app_zone",
+                                                r_id,
+                                                idx,
+                                            ))
+                                            .width(146.0)
+                                            .selected_text(zone.label())
+                                            .show_ui(ui, |ui| {
+                                                for &z in WindowZone::PRESETS {
+                                                    if ui
+                                                        .selectable_value(zone, z, z.label())
+                                                        .changed()
+                                                    {
+                                                        routines_dirty = true;
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    }
+                                    RoutineAction::RunPinnedScript {
+                                        path,
+                                        args,
+                                        pinned_sha256,
+                                        timeout_secs,
+                                        ..
+                                    } => {
+                                        let mut path_str = path.to_string_lossy().into_owned();
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut path_str)
+                                                        .desired_width(
+                                                            (inner_w - 118.0).max(130.0),
+                                                        )
+                                                        .hint_text(
+                                                            "Path to .ps1, .bat, .cmd, .sh, or .py",
+                                                        ),
+                                                )
+                                                .changed()
+                                            {
+                                                *path = std::path::PathBuf::from(path_str.trim());
+                                                pinned_sha256.clear();
+                                                routines_dirty = true;
+                                            }
+                                            if ui
+                                                .add(styled_button(
+                                                    &p,
+                                                    "Browse & Pin",
+                                                    ButtonTone::Secondary,
+                                                    108.0,
+                                                    24.0,
+                                                ))
+                                                .clicked()
+                                                && let Some(chosen) = rfd::FileDialog::new()
+                                                    .add_filter(
+                                                        "Scripts",
+                                                        &["ps1", "bat", "cmd", "sh", "py"],
+                                                    )
+                                                    .pick_file()
+                                            {
+                                                *path = chosen.clone();
+                                                routines_dirty = true;
+                                                pin_script_request = Some((r_id, idx, chosen));
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if pinned_sha256.len() == 64 {
+                                                pill_badge(
+                                                    ui,
+                                                    &format!(
+                                                        "SHA-256 Pinned ({}…)",
+                                                        &pinned_sha256[..10]
+                                                    ),
+                                                    p.bg_elevated,
+                                                    p.success,
+                                                );
+                                            } else {
+                                                pill_badge(
+                                                    ui,
+                                                    "Unpinned — will prompt before running",
+                                                    p.bg_elevated,
+                                                    p.warning,
+                                                );
+                                            }
+                                            if !path.as_os_str().is_empty()
+                                                && ui
+                                                    .add(styled_button(
+                                                        &p,
+                                                        "Re-Pin Hash",
+                                                        ButtonTone::Secondary,
+                                                        92.0,
+                                                        22.0,
+                                                    ))
+                                                    .clicked()
+                                            {
+                                                pin_script_request =
+                                                    Some((r_id, idx, path.clone()));
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(timeout_secs, 5..=300)
+                                                        .suffix(" s")
+                                                        .text("Timeout"),
+                                                )
+                                                .changed()
+                                            {
+                                                routines_dirty = true;
+                                            }
+                                        });
+                                        let mut args_joined = args.join(" ");
+                                        ui.add_space(4.0);
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut args_joined)
+                                                    .desired_width(inner_w)
+                                                    .hint_text("Optional script arguments"),
+                                            )
+                                            .changed()
+                                        {
+                                            *args = args_joined
+                                                .split_whitespace()
+                                                .map(ToOwned::to_owned)
+                                                .collect();
+                                            routines_dirty = true;
+                                        }
+                                    }
+                                    RoutineAction::PositionSelf {
+                                        monitor_index,
+                                        zone,
+                                    } => {
+                                        ui.horizontal_wrapped(|ui| {
+                                            let mon_lbl = monitor_option_label(
+                                                &monitors_snapshot,
+                                                *monitor_index,
+                                            );
+                                            egui::ComboBox::from_id_salt((
+                                                "rt_self_mon",
+                                                r_id,
+                                                idx,
+                                            ))
+                                            .width(150.0)
+                                            .selected_text(mon_lbl)
+                                            .show_ui(ui, |ui| {
+                                                for m_idx in 0..monitor_count {
+                                                    let lbl = monitor_option_label(
+                                                        &monitors_snapshot,
+                                                        m_idx,
+                                                    );
+                                                    if ui
+                                                        .selectable_value(
+                                                            monitor_index,
+                                                            m_idx,
+                                                            lbl,
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        routines_dirty = true;
+                                                    }
+                                                }
+                                            });
+                                            egui::ComboBox::from_id_salt((
+                                                "rt_self_zone",
+                                                r_id,
+                                                idx,
+                                            ))
+                                            .width(150.0)
+                                            .selected_text(zone.label())
+                                            .show_ui(ui, |ui| {
+                                                for &z in WindowZone::PRESETS {
+                                                    if ui
+                                                        .selectable_value(zone, z, z.label())
+                                                        .changed()
+                                                    {
+                                                        routines_dirty = true;
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    }
+                                    RoutineAction::RunAgentPrompt {
+                                        prompt,
+                                        speak_response,
+                                    } => {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::multiline(prompt)
+                                                    .desired_width(inner_w)
+                                                    .desired_rows(2)
+                                                    .hint_text(
+                                                        "Briefing prompt for NCX / MCP (e.g. Check BMC thermals and give a 2-sentence summary)",
+                                                    ),
+                                            )
+                                            .changed()
+                                        {
+                                            routines_dirty = true;
+                                        }
+                                        if ui
+                                            .checkbox(speak_response, "Speak response via Jarvis")
+                                            .changed()
+                                        {
+                                            routines_dirty = true;
+                                        }
+                                    }
+                                    RoutineAction::DelayMs { ms } => {
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(ms, 100..=15_000)
+                                                    .suffix(" ms")
+                                                    .text("Pause before next step"),
+                                            )
+                                            .changed()
+                                        {
+                                            routines_dirty = true;
+                                        }
+                                    }
+                                }
+                            });
+                        if idx + 1 < step_count {
+                            ui.add_space(6.0);
+                        }
+                    }
+
+                    if let Some(up) = move_up_idx
+                        && up > 0
+                        && up < routine.actions.len()
+                    {
+                        routine.actions.swap(up - 1, up);
+                        routines_dirty = true;
+                    }
+                    if let Some(rm) = remove_step_idx
+                        && rm < routine.actions.len()
+                    {
+                        routine.actions.remove(rm);
+                        routines_dirty = true;
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        if ui
+                            .add(styled_button(
+                                &p,
+                                "+ URL",
+                                ButtonTone::Secondary,
+                                64.0,
+                                24.0,
+                            ))
+                            .clicked()
+                        {
+                            routine.actions.push(RoutineAction::OpenUrl {
+                                url: "https://".to_owned(),
+                                browser: BrowserTarget::SystemDefault,
+                                new_window: true,
+                                monitor_index: Some(0),
+                                zone: WindowZone::Maximized,
+                            });
+                            routines_dirty = true;
+                        }
+                        if ui
+                            .add(styled_button(
+                                &p,
+                                "+ App",
+                                ButtonTone::Secondary,
+                                64.0,
+                                24.0,
+                            ))
+                            .clicked()
+                        {
+                            routine.actions.push(RoutineAction::LaunchApp {
+                                executable: String::new(),
+                                args: Vec::new(),
+                                working_dir: None,
+                                monitor_index: Some(0),
+                                zone: WindowZone::Maximized,
+                            });
+                            routines_dirty = true;
+                        }
+                        if ui
+                            .add(styled_button(
+                                &p,
+                                "+ Script",
+                                ButtonTone::Secondary,
+                                78.0,
+                                24.0,
+                            ))
+                            .clicked()
+                        {
+                            routine.actions.push(RoutineAction::RunPinnedScript {
+                                path: std::path::PathBuf::new(),
+                                args: Vec::new(),
+                                pinned_sha256: String::new(),
+                                working_dir: None,
+                                timeout_secs: 60,
+                            });
+                            routines_dirty = true;
+                        }
+                        if ui
+                            .add(styled_button(
+                                &p,
+                                "+ Position NCX",
+                                ButtonTone::Secondary,
+                                110.0,
+                                24.0,
+                            ))
+                            .clicked()
+                        {
+                            routine.actions.push(RoutineAction::PositionSelf {
+                                monitor_index: 0,
+                                zone: WindowZone::LeftHalf,
+                            });
+                            routines_dirty = true;
+                        }
+                        if ui
+                            .add(styled_button(
+                                &p,
+                                "+ Spoken Briefing",
+                                ButtonTone::Secondary,
+                                126.0,
+                                24.0,
+                            ))
+                            .clicked()
+                        {
+                            routine.actions.push(RoutineAction::RunAgentPrompt {
+                                prompt: String::new(),
+                                speak_response: true,
+                            });
+                            routines_dirty = true;
+                        }
+                        if ui
+                            .add(styled_button(
+                                &p,
+                                "+ Delay",
+                                ButtonTone::Secondary,
+                                68.0,
+                                24.0,
+                            ))
+                            .clicked()
+                        {
+                            routine.actions.push(RoutineAction::DelayMs { ms: 800 });
+                            routines_dirty = true;
+                        }
+                    });
+                }
+            });
+            ui.add_space(10.0);
+        }
+    }
+
+    if let Some(del_id) = delete_routine_id {
+        app.routines.retain(|r| r.id != del_id);
+        if app.editing_routine_id == Some(del_id) {
+            app.editing_routine_id = None;
+        }
+        routines_dirty = true;
+    }
+
+    if routines_dirty {
+        app.send(UiCommand::SaveRoutines(app.routines.clone()));
+    }
+    if let Some((routine_id, step_index, path)) = pin_script_request {
+        app.send(UiCommand::PinRoutineScript {
+            routine_id,
+            step_index,
+            path,
+        });
+    }
+    if let Some(run_id) = run_routine_id {
+        app.send(UiCommand::RunRoutine(run_id));
+    }
+
+    ui.add_space(4.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "Security: Routines can only be authored by you here — models and MCP servers cannot edit routines.json. Any tied script modified on disk pauses execution and requires High-Risk on-screen approval.",
+            )
+            .size(11.0)
+            .color(p.text_muted),
+        )
+        .wrap(),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3300,6 +4535,72 @@ mod tests {
         assert!(
             max_text_right <= modal_right_bound - 12.0,
             "Voice settings tab text overflowed modal right edge: {max_text_right:.1} vs bound {modal_right_bound:.1}"
+        );
+    }
+
+    #[test]
+    fn settings_routines_tab_renders_within_modal_width() {
+        let ctx = egui::Context::default();
+        let mut app = NcxAgentApp::new_for_test(&ctx);
+        app.monitors = vec![
+            MonitorInfo {
+                index: 0,
+                name: "Monitor 1 (Primary) · 2560×1440".to_owned(),
+                is_primary: true,
+                work_x: 0,
+                work_y: 0,
+                work_w: 2560,
+                work_h: 1400,
+                total_w: 2560,
+                total_h: 1440,
+            },
+            MonitorInfo {
+                index: 1,
+                name: "Monitor 2 · 1920×1080".to_owned(),
+                is_primary: false,
+                work_x: 2560,
+                work_y: 0,
+                work_w: 1920,
+                work_h: 1040,
+                total_w: 1920,
+                total_h: 1080,
+            },
+        ];
+        app.monitors_loaded = true;
+        let sample = preset_morning_workstation_routine(&app.monitors);
+        app.editing_routine_id = Some(sample.id);
+        app.routines = vec![sample];
+        app.show_settings_modal = true;
+        app.settings_tab = SettingsTab::Routines;
+
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 820.0));
+        let expected_modal_w = (screen.width() - 64.0).clamp(620.0, 900.0);
+        let modal_right_bound = (screen.width() + expected_modal_w) * 0.5;
+
+        let mut saw_heading = false;
+        let mut max_text_right = 0.0f32;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw_input_with(screen, Vec::new()), |ui| {
+                show_modal(&mut app, ui.ctx());
+            });
+            for clipped in &out.shapes {
+                if let egui::epaint::Shape::Text(ts) = &clipped.shape {
+                    let t = ts.galley.text();
+                    if t.contains("Routines & Multi-Monitor Workspaces") {
+                        saw_heading = true;
+                    }
+                    max_text_right = max_text_right.max(ts.visual_bounding_rect().right());
+                }
+            }
+            out.textures_delta.clear();
+        }
+        assert!(
+            saw_heading,
+            "Routines & Multi-Monitor Workspaces header should render"
+        );
+        assert!(
+            max_text_right <= modal_right_bound - 12.0,
+            "Routines settings tab text overflowed modal right edge: {max_text_right:.1} vs bound {modal_right_bound:.1}"
         );
     }
 }

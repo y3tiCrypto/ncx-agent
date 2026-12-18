@@ -39,6 +39,8 @@ pub enum Icon {
     MicOff,
     Volume,
     Waveform,
+    Monitor,
+    Play,
 }
 
 /// Allocates a `size x size` rect and paints the requested geometric icon centered inside.
@@ -545,6 +547,35 @@ pub fn draw_icon_in_rect(painter: &egui::Painter, rect: Rect, icon: Icon, color:
                     [pos2(x, c.y - s * half_h), pos2(x, c.y + s * half_h)],
                     stroke,
                 );
+            }
+        }
+        Icon::Monitor => {
+            // Crisp desktop monitor bezel + stand stem + base
+            let screen =
+                Rect::from_center_size(pos2(c.x, c.y - s * 0.14), Vec2::new(s * 1.48, s * 1.02));
+            painter.rect_stroke(screen, 2.2, thin, egui::StrokeKind::Middle);
+            painter.line_segment(
+                [pos2(c.x, screen.bottom()), pos2(c.x, c.y + s * 0.68)],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.42, c.y + s * 0.68),
+                    pos2(c.x + s * 0.42, c.y + s * 0.68),
+                ],
+                thin,
+            );
+        }
+        Icon::Play => {
+            // Crisp outline play triangle
+            let pts = [
+                pos2(c.x - s * 0.42, c.y - s * 0.56),
+                pos2(c.x + s * 0.58, c.y),
+                pos2(c.x - s * 0.42, c.y + s * 0.56),
+                pos2(c.x - s * 0.42, c.y - s * 0.56),
+            ];
+            for w in pts.windows(2) {
+                painter.line_segment([w[0], w[1]], stroke);
             }
         }
     }

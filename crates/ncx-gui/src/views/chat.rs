@@ -2506,6 +2506,12 @@ const SLASH_MENU_ITEMS: &[SlashMenuEntry] = &[
         description: "Toggle Hands-Free Voice Mode (Jarvis): /voice [on|off|standby|stop|enroll].",
     },
     SlashMenuEntry {
+        icon: Icon::Monitor,
+        name: "routine",
+        insert: "/routine ",
+        description: "Open Jarvis Routines & Multi-Monitor Layouts, or run a named routine immediately.",
+    },
+    SlashMenuEntry {
         icon: Icon::Info,
         name: "chat",
         insert: "/chat",
@@ -3146,6 +3152,16 @@ pub fn render_command_palette_modal(app: &mut NcxAgentApp, ctx: &egui::Context) 
                     "Voice & Audio Settings (Wake-Word & TTS)",
                     "",
                 ),
+                (
+                    "open_routines",
+                    "Open Jarvis Routines & Multi-Monitor Layouts",
+                    "/routine",
+                ),
+                (
+                    "capture_layout",
+                    "Capture Current Multi-Monitor Desktop Layout",
+                    "",
+                ),
                 ("stop_voice", "Stop Voice Playback", "Esc"),
                 ("mode_plan", "Switch to Plan (Read-Only) Mode", "/plan"),
                 ("mode_chat", "Switch to Direct Chat Mode", "/chat"),
@@ -3248,6 +3264,13 @@ pub fn render_command_palette_modal(app: &mut NcxAgentApp, ctx: &egui::Context) 
             }
             "voice_settings" => {
                 app.open_settings(SettingsTab::Voice);
+            }
+            "open_routines" => {
+                app.open_settings(SettingsTab::Routines);
+            }
+            "capture_layout" => {
+                app.open_settings(SettingsTab::Routines);
+                app.send(UiCommand::CaptureDesktopLayout);
             }
             "stop_voice" => {
                 app.send(UiCommand::StopVoicePlayback);
@@ -3765,6 +3788,7 @@ mod tests {
             "run-workflow",
             "turbo",
             "voice",
+            "routine",
         ] {
             assert!(
                 names.contains(&required),

@@ -8,7 +8,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Post-`1.6.2` enhancements.
+- Post-`1.7.0` enhancements.
+
+---
+
+## [1.7.0] - 2026-12-18
+
+Adds **Jarvis Startup & Voice Routines** and native **Multi-Monitor Workspaces** so waking up NCX-Agent (on launch or by voice, e.g. *"Hi Jarvis, open my email"* / *"Hi Jarvis, morning setup"*) can launch apps, open dedicated browser windows, run **SHA-256 hash-pinned local scripts**, snap every window across all connected monitors (including NCX-Agent itself), and optionally speak a live NCX / MCP briefing — with **0 LLM tokens** on instant triggers and **0 new external dependencies (0 CVEs)**.
+
+### Added
+- **Native Multi-Monitor & Window-Placement Engine (`crates/ncx-sandbox/src/monitors.rs`, `crates/ncx-sandbox/Cargo.toml`)**:
+  - Enabled `"Win32_Graphics_Gdi"` on existing `windows-sys 0.101.0` inside `crates/ncx-sandbox` (zero new crates; `ncx-core` and `ncx-gui` remain strictly `#![forbid(unsafe_code)]`).
+  - Added cross-platform `MonitorInfo`, `WindowSnapZone` (`Maximized`, `LeftHalf`, `RightHalf`, `TopHalf`, `BottomHalf`, 4 quadrants, `Center`, `ExactRect`), `CapturedWindow`, taskbar-safe `compute_zone_rect` (supporting negative multi-monitor offsets), `enumerate_monitors` (sorted left-to-right), `capture_visible_windows`, `position_launched_window` (handles both standalone PIDs and single-instance browsers/Electron apps via top-level `HWND` diffing), and `position_current_process_window`.
+- **Routines Engine, Zero-Token Voice Matcher & SHA-256 Script Pinning (`crates/ncx-core/src/{routines,storage,agent/harness,runtime}.rs`)**:
+  - Added human-authored `routines.json` persistence (included in **Wipe All Local Data**, zero LLM/MCP mutation tools), `JarvisRoutine`, `RoutineTrigger` (`voice_phrases`, opt-in `run_on_startup`, `startup_once_per_day`), and `RoutineAction` (`OpenUrl`, `LaunchApp`, `RunPinnedScript`, `PositionSelf`, `RunAgentPrompt`, `DelayMs`).
+  - Added deterministic zero-token voice trigger matching (`match_voice_routine`) that normalizes polite prefixes/suffixes without firing on unrelated chat, strict `http`/`https` URL validation (`validate_routine_url`), shell-free app & `--new-window` browser launching with secret-stripped environments, and streaming **SHA-256 script pinning** (`hash_script_file` / `verify_script_pin`) with automatic `RiskLevel::HighRisk` approval escalation and spoken alert whenever a tied script changes on disk outside NCX-Agent.
+  - Wired opt-in Startup Routine execution in `BackendActor::bootstrap`, zero-token voice interception in `handle_voice_transcription_finished`, and `/routine [name]` slash command.
+- **Antigravity UI — Settings → Routines & Monitors (`crates/ncx-gui/src/{icons,app,views/chat,views/settings}.rs`)**:
+  - Added vector icons `Icon::Monitor` and `Icon::Play`, **Settings → Routines & Monitors** tab featuring a proportional live **Connected Displays** diagram, one-click **Capture Current Desktop Layout** wizard, starter presets (**Open My Email**, **Morning Workstation**, **Blank Routine**), inline step builder with monitor/zone selectors and **Browse & Pin** SHA-256 file pickers, `/routine` in the `/` menu, and routine actions in `Ctrl+K`.
+- **Tests**: Added multi-monitor math & enumeration tests (`ncx-sandbox`), routine voice matcher / URL validator / SHA-256 tamper / capture builder tests (`ncx-core`), end-to-end integration test `e2e_voice_routine_executes_zero_token_and_blocks_tampered_script`, and headless GUI test `settings_routines_tab_renders_within_modal_width`.
 
 ---
 
